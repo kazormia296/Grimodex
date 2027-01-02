@@ -34,6 +34,10 @@ import {
   type RelatedScenesBeginResponse,
 } from "./relatedScenesSearchWire.js";
 import {
+  MAX_REMOVED_FORESHADOW_ID_LENGTH,
+  MAX_REMOVED_FORESHADOW_MARKS,
+} from "./removedForeshadowMarks.js";
+import {
   containsAgentSettingKey,
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
@@ -125,6 +129,7 @@ export type Envelope<T = unknown> =
   | {
       ok: false;
       error: string;
+      kind?: "conflict";
       /** Typed wire for new callers; `error` remains for legacy substring checks. */
       errorInfo?: IpcErrorInfo;
       /**
@@ -942,6 +947,7 @@ export interface NapiBackendLike {
   agentRunFinishFinalizing?(payload: unknown): Promise<string>;
   agentRunFinishWithoutMessages?(payload: unknown): Promise<string>;
   agentRunDiscard?(payload: unknown): Promise<string>;
+  agentRunDiscardUnfinished?(payload: unknown): Promise<string>;
   agentRunClaim?(payload: unknown): Promise<string>;
   agentRunAppendToolCalls?(payload: unknown): Promise<string>;
   agentRunAddAuditExecutionId?(payload: unknown): Promise<string>;
@@ -1098,7 +1104,7 @@ export interface NapiBackendLike {
   eventSetParticipants?(payload: unknown): Promise<string>;
   projectCalendarUpsert?(payload: unknown): Promise<string>;
   authorshipReplaceLane?(payload: unknown): Promise<void>;
-  entityTagsSet?(payload: unknown): Promise<void>;
+  entityTagsSet?(payload: unknown): Promise<number | null>;
   codexRenameUndo?(payload: unknown): Promise<string>;
   codexRenameApply?(payload: unknown): Promise<string>;
   scanStagingProjectCreate?(payload: unknown): Promise<void>;
@@ -1663,11 +1669,17 @@ export interface NapiBackendLike {
     expectedWorkspacePath: string,
     projectId: string,
   ): Promise<string>;
-  semanticIndexStatus?(projectId: string): Promise<string>;
+  semanticVerifyRecall?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    keys: unknown,
+  ): Promise<string>;
+  semanticIndexStatus?(projectId: string, onOpen?: boolean): Promise<string>;
   semanticReindexAll?(
     expectedWorkspacePath: string,
     projectId: string,
     runId?: string | null,
+    onOpen?: boolean,
   ): Promise<string>;
   semanticChunkContext?(
     sceneId: string,
@@ -1684,6 +1696,14 @@ export interface NapiBackendLike {
   plotThreadUpdate(id: string, patch: unknown): Promise<string>;
   plotThreadDelete(payload: unknown): Promise<string>;
   plotThreadList(projectId: string): Promise<string>;
+  plotThreadPlanList?(projectId: string): Promise<string>;
+  plotThreadPlanCreate?(payload: unknown): Promise<string>;
+  plotThreadPlanUpdate?(payload: unknown): Promise<string>;
+  plotThreadPlanDelete?(payload: unknown): Promise<string>;
+  plotThreadPlanAttach?(payload: unknown): Promise<string>;
+  plotThreadPlanDetach?(payload: unknown): Promise<string>;
+  plotThreadPlanDeleteSnapshot?(payload: unknown): Promise<string>;
+  plotThreadPlanRestoreSnapshot?(payload: unknown): Promise<string>;
   plotThreadLinkCreate(payload: unknown): Promise<string>;
   plotThreadBranchCreate?(payload: unknown): Promise<string>;
   plotThreadBranchUpdate?(id: string, patch: unknown): Promise<string>;
@@ -2040,6 +2060,27 @@ function requireString(args: CommandArgs, key: string, cmd: string): string {
   return value;
 }
 
+export class ExternalMountWriteConflict extends Error {
+  readonly kind = "conflict";
+}
+
+export function requireExternalMountWriteArgs(args: CommandArgs): {
+  rootId: string;
+  relPath: string;
+  content: string;
+  expectedContent?: string;
+} {
+  const cmd = "external_mount_write_file";
+  return {
+    rootId: requireString(args, "rootId", cmd),
+    relPath: requireString(args, "relPath", cmd),
+    content: requireString(args, "content", cmd),
+    ...(args.expectedContent !== undefined && {
+      expectedContent: requireString(args, "expectedContent", cmd),
+    }),
+  };
+}
+
 function requireD4DiscardProposalArgs(args: CommandArgs): CommandArgs {
   const command = "narrative_extraction_discard_unreadable_d4_proposal";
   const keys = Object.keys(args).sort();
@@ -2132,6 +2173,36 @@ function requireRecord(
     );
   }
   return value as CommandArgs;
+}
+
+function requireRecallKeys(args: CommandArgs) {
+  const cmd = "semantic_search";
+  requireExactKeys(args, ["expectedWorkspacePath", "projectId", "verify"], cmd);
+  const keys = requireRecord(args, "verify", cmd);
+  requireExactKeys(keys, ["scenes", "messages"], cmd);
+  const scenes = requireArray(keys, "scenes", cmd);
+  const messages = requireArray(keys, "messages", cmd);
+  if (scenes.length + messages.length > 16)
+    throw new Error("Too many recall candidates");
+  for (const items of [scenes, messages]) {
+    for (const item of items) {
+      const key = requireRecord({ item }, "item", cmd);
+      const fields =
+        items === scenes
+          ? ["sceneId", "modelId", "chunkerVersion", "contentHash"]
+          : ["messageId", "sessionId", "contentHash"];
+      requireExactKeys(
+        key,
+        items === scenes ? [...fields, "embeddingDim"] : fields,
+        cmd,
+      );
+      for (const field of fields) requireNonEmptyString(key, field, cmd);
+      if (!/^[0-9a-f]{64}$/.test(String(key.contentHash)))
+        throw new Error("Invalid recall hash");
+      if (items === scenes) requireUnsignedInteger(key, "embeddingDim", cmd);
+    }
+  }
+  return keys;
 }
 
 function requireChronicleTaskResumeCandidatesPayload(
@@ -3071,6 +3142,95 @@ function requireRepairNarrativeDependencyDeclarationsPayload(
   if (apply) {
     requireNonEmptyString(payload, "planDigest", command);
     requireNonEmptyString(payload, "leaseOwner", command);
+  }
+  return payload;
+}
+
+function requirePlanFields(
+  plan: CommandArgs,
+  command: string,
+  history = false,
+): void {
+  rejectUnknownKeys(
+    plan,
+    [
+      "id",
+      "threadId",
+      "note",
+      "phaseType",
+      "sortOrder",
+      "afterNodeId",
+      ...(history ? ["version", "createdAt", "updatedAt"] : []),
+    ],
+    "plan.",
+    command,
+  );
+  for (const key of ["id", "threadId", "sortOrder"])
+    requireNonEmptyString(plan, key, command);
+  requireString(plan, "note", command);
+  if (
+    plan.phaseType != null &&
+    !["introduce", "develop", "turn", "climax", "resolve"].includes(
+      requireString(plan, "phaseType", command),
+    )
+  ) {
+    throw new Error(`invalid plot phase for ${command}`);
+  }
+  if (history) {
+    requireNonNegativeSafeInteger(plan, "version", command);
+    requireNonEmptyString(plan, "createdAt", command);
+    requireNonEmptyString(plan, "updatedAt", command);
+    nullableString(plan, "afterNodeId", command);
+  } else if (plan.afterNodeId != null) {
+    requireNonEmptyString(plan, "afterNodeId", command);
+  }
+}
+
+function requirePlanPayload(
+  args: CommandArgs,
+  op:
+    | "create"
+    | "update"
+    | "delete"
+    | "attach"
+    | "detach"
+    | "delete_snapshot"
+    | "restore_snapshot",
+): CommandArgs {
+  const command = `plot_thread_plan_${op}`;
+  const payload = requireRecord(args, "payload", command);
+  requireCanonicalAuthorityContext(payload, command);
+  if (payload.authorityRoute !== "human-direct")
+    throw new Error(`only human-direct writes are allowed for ${command}`);
+  requirePlotMutationIdentity(payload, command);
+  if (op === "delete_snapshot" || op === "restore_snapshot") {
+    const deletion = requirePlotThreadDeleteSnapshotPayload({
+      payload: payload.deletion,
+    });
+    const thread = requireRecord(deletion, "thread", command);
+    if (
+      deletion.projectId !== payload.projectId ||
+      (deletion.origin !== "human" && deletion.origin !== "redo")
+    ) {
+      throw new Error(`invalid thread deletion for ${command}`);
+    }
+    const plans = requireArray(payload, "plans", command);
+    if (!plans.length) throw new Error(`missing plans for ${command}`);
+    for (const value of plans) {
+      const plan = requirePlotSnapshotRecord(value, "plan", command);
+      requirePlanFields(plan, command, true);
+      if (plan.threadId !== thread.id)
+        throw new Error(`invalid plan thread for ${command}`);
+    }
+  } else {
+    if (op !== "create")
+      requireNonNegativeSafeInteger(payload, "baseVersion", command);
+    if (op === "delete") requireNonEmptyString(payload, "id", command);
+    else requirePlanFields(requireRecord(payload, "plan", command), command);
+    if (op === "attach" || op === "detach")
+      requireNonEmptyString(payload, "nodeId", command);
+    if (op === "detach")
+      requireNonEmptyString(payload, "attachRequestId", command);
   }
   return payload;
 }
@@ -6270,6 +6430,18 @@ function requireTreeNodeCreatePayload(args: CommandArgs): CommandArgs {
     if (Object.hasOwn(payload, key))
       requireNullableStringField(payload, key, command);
   }
+  if (Object.hasOwn(payload, "contextMode")) {
+    const mode = requireString(payload, "contextMode", command);
+    if (
+      nodeType !== "note" ||
+      Object.hasOwn(payload, "restoreState") ||
+      !["hidden", "suppress", "mentioned", "always"].includes(mode)
+    ) {
+      throw new Error(
+        `invalid args \`contextMode\` for command \`${command}\`: expected hidden, suppress, mentioned, or always for a new note`,
+      );
+    }
+  }
   if (Object.hasOwn(payload, "restoreState")) {
     requireTreeNodeRestoreState(payload, command);
   }
@@ -6486,6 +6658,48 @@ function requireMapWritePayload(args: CommandArgs): CommandArgs {
   }
 
   switch (kind) {
+    case "delete-capture":
+    case "restore-capture": {
+      const keys = [
+        ...HUMAN_DIRECT_WRITE_CONTEXT_KEYS,
+        "kind",
+        "projectId",
+        "boardId",
+      ];
+      requireNonEmptyString(payload, "boardId", command);
+      if (replay) {
+        if ((kind === "restore-capture") !== (origin === "undo")) {
+          throw new Error("invalid Map capture replay");
+        }
+        requireNonEmptyString(payload, "captured", command);
+        rejectUnknownKeys(payload, [...keys, "captured"], "payload.", command);
+      } else {
+        const scope = requireString(payload, "targetType", command);
+        const stickyIds = requireMapWriteStringArray(
+          payload,
+          "stickyIds",
+          command,
+        );
+        const positionIds = requireMapWriteStringArray(
+          payload,
+          "positionIds",
+          command,
+        );
+        if (
+          kind !== "delete-capture" ||
+          (scope !== "selection" && scope !== "board") ||
+          (scope === "board") !== (stickyIds.length + positionIds.length === 0)
+        )
+          throw new Error("invalid Map deletion scope");
+        rejectUnknownKeys(
+          payload,
+          [...keys, "targetType", "stickyIds", "positionIds"],
+          "payload.",
+          command,
+        );
+      }
+      break;
+    }
     case "create-board":
       requireSnapshotScalarRow(
         requirePresent(payload, "board", command),
@@ -7521,6 +7735,45 @@ function requireNullableSceneBundleString(
   }
 }
 
+function requireRemovedForeshadowMarks(
+  payload: CommandArgs,
+  command: string,
+): void {
+  if (payload.removedForeshadowMarks === undefined) return;
+  const reject = (key: string, expected: string): never => {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${command}\`: expected ${expected}`,
+    );
+  };
+  if (
+    command !== "save_scene_body_bundle" ||
+    payload.origin !== "human" ||
+    payload.includeSidecars !== true
+  ) {
+    reject("removedForeshadowMarks", "only on the author's own scene saves");
+  }
+  const removed = requireRecord(payload, "removedForeshadowMarks", command);
+  requireExactKeys(removed, ["setupIds", "foreshadowIds"], command);
+  for (const key of ["setupIds", "foreshadowIds"] as const) {
+    const ids = requireArray(removed, key, command);
+    if (
+      ids.length > MAX_REMOVED_FORESHADOW_MARKS ||
+      new Set(ids).size !== ids.length ||
+      !ids.every(
+        (id) =>
+          typeof id === "string" &&
+          id.length > 0 &&
+          id.length <= MAX_REMOVED_FORESHADOW_ID_LENGTH,
+      )
+    ) {
+      reject(
+        `removedForeshadowMarks.${key}`,
+        "a bounded list of distinct non-empty ids",
+      );
+    }
+  }
+}
+
 function requireSceneBodyBundlePayload(
   payload: CommandArgs,
   command:
@@ -7562,6 +7815,7 @@ function requireSceneBodyBundlePayload(
     });
   }
   requireBoolean(payload, "includeSidecars", command);
+  requireRemovedForeshadowMarks(payload, command);
   requireNonEmptyString(payload, "updatedAt", command);
   if (payload.baseVersion !== undefined && payload.baseVersion !== null) {
     const baseVersion = requireNumber(payload, "baseVersion", command);
@@ -11797,12 +12051,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   entity_tags_set: {
     run: async (b, a) => {
-      await requireNapiMethod(
+      const version = await requireNapiMethod(
         b,
         b.entityTagsSet,
         "entityTagsSet",
       )(requireEntityTagsSetPayload(a));
-      return null;
+      if (version === null) return null;
+      if (!Number.isSafeInteger(version) || version <= 0) {
+        throw new Error("entity_tags_set: invalid written version");
+      }
+      return version;
     },
   },
   codex_rename_undo: {
@@ -12687,8 +12945,25 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       ),
   },
   semantic_search: {
-    run: async (b, a) =>
-      parseWire(
+    run: async (b, a) => {
+      if ("verify" in a) {
+        return parseWire(
+          await requireNapiMethod(
+            b,
+            b.semanticVerifyRecall,
+            "semanticVerifyRecall",
+          )(
+            requireNonEmptyString(
+              a,
+              "expectedWorkspacePath",
+              "semantic_search",
+            ),
+            requireNonEmptyString(a, "projectId", "semantic_search"),
+            requireRecallKeys(a),
+          ),
+        );
+      }
+      return parseWire(
         await requireNapiMethod(b, b.semanticSearch, "semanticSearch")(
           requireNonEmptyString(a, "expectedWorkspacePath", "semantic_search"),
           requireString(a, "projectId", "semantic_search"),
@@ -12697,7 +12972,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           optionalString(a, "sceneScope", "semantic_search"),
           optionalBoolean(a, "descriptionMode", "semantic_search"),
         ),
-      ),
+      );
+    },
   },
   related_scenes_begin: {
     run: async (b, a) =>
@@ -13231,7 +13507,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.semanticIndexStatus,
           "semanticIndexStatus",
-        )(requireString(a, "projectId", "semantic_index_status")),
+        )(
+          requireString(a, "projectId", "semantic_index_status"),
+          ...(optionalBoolean(a, "onOpen", "semantic_index_status")
+            ? ([true] as const)
+            : []),
+        ),
       ),
   },
   semantic_reindex_all: {
@@ -13245,6 +13526,9 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           ),
           requireString(a, "projectId", "semantic_reindex_all"),
           optionalOpaqueRunId(a, "runId", "semantic_reindex_all"),
+          ...(optionalBoolean(a, "onOpen", "semantic_reindex_all")
+            ? ([true] as const)
+            : []),
         ),
       ),
   },
@@ -13310,6 +13594,86 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await b.plotThreadList(
           requireString(a, "projectId", "plot_thread_list"),
         ),
+      ),
+  },
+  plot_thread_plan_list: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanList,
+          "plotThreadPlanList",
+        )(requireNonEmptyString(a, "projectId", "plot_thread_plan_list")),
+      ),
+  },
+  plot_thread_plan_create: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanCreate,
+          "plotThreadPlanCreate",
+        )(requirePlanPayload(a, "create")),
+      ),
+  },
+  plot_thread_plan_update: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanUpdate,
+          "plotThreadPlanUpdate",
+        )(requirePlanPayload(a, "update")),
+      ),
+  },
+  plot_thread_plan_delete: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanDelete,
+          "plotThreadPlanDelete",
+        )(requirePlanPayload(a, "delete")),
+      ),
+  },
+  plot_thread_plan_attach: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanAttach,
+          "plotThreadPlanAttach",
+        )(requirePlanPayload(a, "attach")),
+      ),
+  },
+  plot_thread_plan_detach: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanDetach,
+          "plotThreadPlanDetach",
+        )(requirePlanPayload(a, "detach")),
+      ),
+  },
+  plot_thread_plan_delete_snapshot: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanDeleteSnapshot,
+          "plotThreadPlanDeleteSnapshot",
+        )(requirePlanPayload(a, "delete_snapshot")),
+      ),
+  },
+  plot_thread_plan_restore_snapshot: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanRestoreSnapshot,
+          "plotThreadPlanRestoreSnapshot",
+        )(requirePlanPayload(a, "restore_snapshot")),
       ),
   },
   plot_thread_link_create: {
@@ -13667,6 +14031,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     // Option<String> — reinsert 時のみ new_id、その他 null（parseWire で復元）。
     run: async (b, a) => {
       const payload = requireRecord(a, "payload", "foreshadow_resolve_orphan");
+      const action = requireString(
+        payload,
+        "action",
+        "foreshadow_resolve_orphan",
+      );
+      if (!["delete", "discard", "reanchor", "reinsert"].includes(action)) {
+        throw new Error(
+          "invalid args `action` for command `foreshadow_resolve_orphan`: expected delete, discard, reanchor or reinsert",
+        );
+      }
       requireForeshadowBaseVersion(payload, "foreshadow_resolve_orphan");
       requireForeshadowMutationIdentity(payload, "foreshadow_resolve_orphan");
       requireForeshadowRendererAuthority(payload, "foreshadow_resolve_orphan", [
@@ -15102,6 +15476,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_chat_message",
         true,
       );
+      // URL は設定との照合専用で、native へは渡さない。写すと列挙されない呼び出し元の情報が外れる。
+      delete a.expectedOpenaiCompatibleBaseUrl;
       return parseWire(await b.sendChatMessage(a, settings, apiKey));
     },
   },
@@ -15382,6 +15758,21 @@ function assertExplicitOpenaiCompatibleEndpointConfigured(
   cmd: string,
 ): void {
   const requestedEndpointId = args.endpointId;
+  const expectedUrl =
+    cmd === "send_chat_message"
+      ? optionalString(args, "expectedOpenaiCompatibleBaseUrl", cmd)
+      : undefined;
+  if (
+    expectedUrl !== undefined &&
+    (!expectedUrl.trim() ||
+      args.provider !== "openai-compatible" ||
+      typeof requestedEndpointId !== "string" ||
+      !requestedEndpointId.trim())
+  ) {
+    throw new Error(
+      `invalid args \`expectedOpenaiCompatibleBaseUrl\` for command \`${cmd}\``,
+    );
+  }
   if (
     typeof requestedEndpointId !== "string" ||
     requestedEndpointId.trim().length === 0
@@ -15401,30 +15792,34 @@ function assertExplicitOpenaiCompatibleEndpointConfigured(
   if (requestedProvider !== "openai-compatible") return;
 
   const configuredEndpoints = settingsRecord.openaiCompatibleEndpoints;
-  const endpointIsConfigured =
-    Array.isArray(configuredEndpoints) && configuredEndpoints.length > 0
-      ? configuredEndpoints.some(
-          (candidate) =>
-            typeof candidate === "object" &&
-            candidate !== null &&
-            !Array.isArray(candidate) &&
-            (candidate as Record<string, unknown>).id === requestedEndpointId,
-        )
-      : (() => {
-          const legacy = settingsRecord.openaiCompatible;
-          const legacyBaseUrl =
-            typeof legacy === "object" &&
-            legacy !== null &&
-            !Array.isArray(legacy)
-              ? (legacy as Record<string, unknown>).baseUrl
-              : undefined;
-          return (
-            typeof legacyBaseUrl === "string" &&
-            legacyBaseUrl.trim().length > 0 &&
-            requestedEndpointId === "default"
-          );
-        })();
-  if (!endpointIsConfigured) {
+  let endpoint: Record<string, unknown> | undefined;
+  if (Array.isArray(configuredEndpoints) && configuredEndpoints.length > 0) {
+    endpoint = configuredEndpoints.find(
+      (candidate) =>
+        typeof candidate === "object" &&
+        candidate !== null &&
+        !Array.isArray(candidate) &&
+        candidate.id === requestedEndpointId,
+    );
+  } else if (requestedEndpointId === "default") {
+    const legacy = settingsRecord.openaiCompatible;
+    if (
+      typeof legacy === "object" &&
+      legacy !== null &&
+      !Array.isArray(legacy) &&
+      "baseUrl" in legacy &&
+      typeof legacy.baseUrl === "string" &&
+      legacy.baseUrl.trim()
+    ) {
+      endpoint = legacy;
+    }
+  }
+  if (
+    !endpoint ||
+    (expectedUrl !== undefined &&
+      (typeof endpoint.baseUrl !== "string" ||
+        endpoint.baseUrl.trim() !== expectedUrl))
+  ) {
     throw new Error(
       `invalid args \`endpointId\` for command \`${cmd}\`: OpenAI-compatible endpoint is not configured`,
     );
@@ -15685,6 +16080,9 @@ export async function dispatchInvoke(
     }
     return failureEnvelope(unimplementedError(cmd));
   } catch (e) {
+    if (e instanceof ExternalMountWriteConflict) {
+      return { ...failureEnvelope(e.message), kind: e.kind };
+    }
     if (e instanceof WireErrorValue) {
       return failureEnvelope(e.message, e.value);
     }

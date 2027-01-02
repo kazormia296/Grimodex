@@ -288,7 +288,72 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
   });
 }
 
+/** 途中で切れた要約が 3 つ続いた会話。1 つ目は送らない。 */
+const cutSummaries = () =>
+  [1, 2, 3].map((generation) => ({
+    id: String(generation),
+    sessionId: "session-1",
+    summary: `<!-- gen=${generation} source_msg_count=1 last_msg_id=a generated_at=b cut=1 -->\n\n${generation} 世代目の要約`,
+    sourceMessageIds: [`source-${generation}`],
+    sourceMsgCount: 1,
+    generation,
+    createdAt: `2026-01-0${generation}T00:00:00.000Z`,
+  }));
+
 describe("collectSceneContext", () => {
+  it("要約は最新の世代だけを渡し、履歴に並ぶ要約は重ねない", async () => {
+    const summaries = [1, 2].map((generation) => ({
+      id: String(generation),
+      sessionId: "session-1",
+      summary: `${generation} 世代目の要約`,
+      sourceMessageIds: [`source-${generation}`],
+      sourceMsgCount: 1,
+      generation,
+      createdAt: `2026-01-0${generation}T00:00:00.000Z`,
+    }));
+    const collect = async (markerIds: string[]) =>
+      (
+        await collectSceneContext(
+          request({
+            sessionId: "session-1",
+            messages: markerIds.map((id) => ({
+              id,
+              sessionId: "session-1",
+              role: "assistant" as const,
+              content: "要約",
+              createdAt: "2026-01-02T00:00:00.000Z",
+            })),
+          }),
+          { ...phaseDeps([]), listSummaries: async () => summaries },
+        )
+      ).promptInput.conversationSummary;
+    expect(await collect([])).toBe("2 世代目の要約");
+    expect(await collect(["summary-2"])).toBeUndefined();
+    // 途中で切れた要約だけが履歴に並ぶ時は、引き継がれていない前の要約を渡す。
+    summaries[1]!.summary =
+      "<!-- gen=2 source_msg_count=1 last_msg_id=a generated_at=b cut=1 -->\n\n切れた要約";
+    expect(await collect(["summary-2"])).toBe("1 世代目の要約");
+    // 元の行が削除された要約は渡さない。
+    summaries[1]!.sourceMessageIds = [];
+    expect(await collect([])).toBe("1 世代目の要約");
+    summaries[0]!.sourceMessageIds = [];
+    expect(await collect([])).toBeUndefined();
+  });
+
+  it("送る要約に入っていない返答の数を記録し、送る文は変えない", async () => {
+    const { promptInput } = await collectSceneContext(
+      request({ sessionId: "session-1", messages: [] }),
+      { ...phaseDeps([]), listSummaries: async () => cutSummaries() },
+    );
+    const { prompt, contextPlan } = buildSystemPrompt(promptInput);
+    expect(contextPlan?.decisions).toContainEqual(
+      expect.objectContaining({ reason: "missing-from-summary", count: 1 }),
+    );
+    expect(prompt).toBe(
+      buildSystemPrompt({ ...promptInput, contextDecisions: [] }).prompt,
+    );
+  });
+
   it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(
     "読み順と照合の結果を確認する（%s）",
     async (step) => {
@@ -619,6 +684,22 @@ describe("collectSceneContext", () => {
     expect(result).toMatchObject({ diagnostics: [] });
   });
 
+  it("文脈に入れる時点で保存済み本文を照合できない候補は渡さない", async () => {
+    const result = await collectSceneContext(
+      request({
+        purpose: "send",
+        outgoingUserMessage: "Find related material",
+        semanticRecallEnabled: true,
+      }),
+      createSceneContextSourceDeps({
+        fetchSemanticRecall: async () => [
+          { sceneId: "other", sceneTitle: "Other", chunkText: "old", score: 1 },
+        ],
+      }),
+    );
+    expect(result.promptInput.semanticRecall).toBeUndefined();
+  });
+
   it("retains independent optional source failures as deterministic diagnostics", async () => {
     const result = await collectSceneContext(
       request({
@@ -745,6 +826,56 @@ describe("collectSceneContext", () => {
 
     expect(result.scene.content).toBe("");
     expect(result.promptInput.scene.content).toBe("");
+  });
+
+  it("送信対象の設定だけに親文字を残し、hidden・自動除外の設定と除外した場面本文を送らない", async () => {
+    const body = (base: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "新" },
+              { type: "ruby", attrs: { base, annotation: "ルビの読み" } },
+              { type: "text", text: "駅" },
+            ],
+          },
+        ],
+      });
+    const entries = [
+      entry({ id: "open", name: "Open", summary: null, content: body("東京") }),
+      entry({
+        id: "hidden",
+        name: "Hidden",
+        contextMode: "hidden",
+        summary: null,
+        content: body("非公開"),
+      }),
+      entry({
+        id: "skip",
+        name: "Skip",
+        contextMode: "always",
+        summary: null,
+        content: body("自動除外"),
+      }),
+    ];
+    const { promptInput } = await collectSceneContext(
+      request({
+        purpose: "send",
+        entries,
+        inputPinnedEntryIds: ["open", "hidden"],
+        excludedAutoEntryIds: ["skip"],
+        includeBodies: false,
+        sceneContent: "新場面除外駅",
+        sceneContentJson: body("場面除外"),
+      }),
+      phaseDeps([]),
+    );
+    expect(promptInput.codexEntries?.map(({ id }) => id)).toEqual(["open"]);
+    const { prompt } = buildSystemPrompt(promptInput);
+    expect(prompt).not.toMatch(/非公開|自動除外|場面除外|ルビの読み/);
+    expect(prompt).toContain("新東京駅");
   });
 
   it("loads full Codex bodies only after metadata selection", async () => {

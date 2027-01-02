@@ -4,6 +4,7 @@
  * 同じ文は同じ文字列になり、違う内容は違う文字列になる。
  */
 import { describe, expect, it } from "vitest";
+import { createSnippetDraftBase } from "@/features/snippets/snippetDraftRestore";
 import { canonicalStoredBody } from "./storedBodyCompare";
 
 const paragraph = (text: string, marks?: object[]) => ({
@@ -14,6 +15,18 @@ const paragraph = (text: string, marks?: object[]) => ({
 const doc = (...content: object[]) => JSON.stringify({ type: "doc", content });
 
 describe("canonicalStoredBody", () => {
+  it("断片の下書きだけは、タグ例を文字のまま照合する", () => {
+    const content = "<p> は段落、<br> は改行";
+    const escaped = "<p>&lt;p&gt; は段落、&lt;br&gt; は改行</p>";
+    const base = createSnippetDraftBase(
+      { id: "s", projectId: "p", title: "題", content },
+      { kind: "snippet", id: "s" },
+    );
+    expect(base.same("content", escaped)).toBe(true);
+    expect(base.same("content", "<p> は段落、<br> は改行</p>")).toBe(false);
+    expect(canonicalStoredBody(content)).not.toBe(canonicalStoredBody(escaped));
+  });
+
   it("途中の空の段落が違えば違う", () => {
     expect(canonicalStoredBody("甲\n乙")).not.toBe(
       canonicalStoredBody("甲\n\n乙"),

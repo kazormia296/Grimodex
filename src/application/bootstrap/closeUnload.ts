@@ -14,6 +14,7 @@ import {
   captureEditorDraftGenerations,
   discardAllRegisteredEditorDrafts,
 } from "@/features/editor/editorSaveRegistry";
+import { allowAllBeatDiscards } from "@/features/editor/beat/unplacedBeatsStore";
 import { isInlineAiBlockingLeave } from "@/features/editor/inlineAi/pendingGuard";
 import { hasUnresolvedEditorChanges } from "@/lib/editorQuiescence";
 import {
@@ -80,6 +81,7 @@ export function discardCloseDrafts(): void {
   discardQuiescenceProviders();
   discardQuiescenceParticipants();
   discardAllRegisteredEditorDrafts();
+  allowAllBeatDiscards();
 }
 
 export function shouldVetoBeforeUnload(

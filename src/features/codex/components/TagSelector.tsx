@@ -1,4 +1,5 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import { Check } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
@@ -18,16 +19,21 @@ import {
   type EntityTagChange,
   type TaggedEntityKind,
 } from "../entityTagChanges";
+import { aiUpdateReplayVersions } from "../historyVersionLink";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
 
 /**
- * `saved` が true の時だけ、`tags` は保存した後に DB から読んだ集合
- * （表示のほかに保存を続けてよい）。false は表示だけの先回り・巻き戻し。
+ * `version` は Codex の書込みが進めた版。再読失敗時も版だけは渡す。
+ * `saved` が true の時だけ、`tags` は保存後に DB から読んだ集合。
  */
 export type TagsChangeHandler = (
   tags: CodexTag[],
-  meta?: { saved: boolean },
+  meta?: { saved: boolean; version?: number },
 ) => void;
 
 const PRESET_COLORS = [
@@ -123,7 +129,30 @@ export function TagSelector({
   const selectedIds = new Set(selectedTags.map((t) => t.id));
 
   const applyChange = (id: string, change: EntityTagChange) =>
-    applyEntityTagChange(entityKind, id, change);
+    applyEntityTagChange(entityKind, id, change, (version, tags) => {
+      onTagsChange(tags ?? selectedTags, { saved: tags !== null, version });
+    });
+
+  // 途中で別の書込みがあったら、前後の履歴をその版につながない。
+  const tagHistory = (applied: AppliedEntityTagChange) => {
+    const versions =
+      applied.version === undefined
+        ? undefined
+        : aiUpdateReplayVersions(projectId, entryId, {
+            before: applied.version - 1,
+            after: applied.version,
+          });
+    return async (direction: "undo" | "redo", change: EntityTagChange) => {
+      const result = await applyChange(entryId, change);
+      if (
+        result.version !== undefined &&
+        versions?.before(direction) === result.version - 1
+      ) {
+        versions.settle(direction, result.version);
+      }
+      return result;
+    };
+  };
 
   /** 保存に失敗した時の表示。先回りの一覧ではなく、DB の今の集合へ戻す。 */
   const showSaved = async (fallback: CodexTag[]) => {
@@ -135,7 +164,7 @@ export function TagSelector({
 
   /** 読み直せなかった時は、先回りの表示のままにして、続きの保存もしない。 */
   const showApplied = (result: AppliedEntityTagChange) => {
-    if (!result.tags) return;
+    if (!result.tags || result.version !== undefined) return;
     onTagsChange(result.tags, {
       saved: result.added.length + result.removed.length > 0,
     });
@@ -150,19 +179,22 @@ export function TagSelector({
     label: string,
   ) => {
     if (useGlobalHistoryStore.getState().isReplaying) return;
-    const targetId = entryId;
+    const applyHistory = tagHistory(applied);
     let next: EntityTagChange = {
       add: applied.removed,
       remove: applied.added,
     };
-    const replay = async () => {
-      const result = await applyChange(targetId, next);
+    const replay = async (direction: "undo" | "redo") => {
+      const result = await applyHistory(direction, next);
       next = { add: result.removed, remove: result.added };
       showApplied(result);
     };
-    useGlobalHistoryStore
-      .getState()
-      .push({ kind: "tags", label, undo: replay, redo: replay });
+    useGlobalHistoryStore.getState().push({
+      kind: "tags",
+      label,
+      undo: () => replay("undo"),
+      redo: () => replay("redo"),
+    });
   };
 
   const changeTags = async (
@@ -170,18 +202,26 @@ export function TagSelector({
     optimistic: CodexTag[],
     label: string,
   ) => {
+    // 作品の切替をまたいだ続きは、画面と全体の履歴に入れない（DB の行は残す）。
+    // 書き先（applyEntityTagChange）と同じく、呼んだ時点の作品を捕まえる。
+    const authority = captureMutationAuthority(
+      getCurrentProjectId(),
+      getCurrentProjectId,
+    );
     const before = selectedTags;
     onTagsChange(optimistic, { saved: false });
     let applied: AppliedEntityTagChange;
     try {
       applied = await applyChange(entryId, change);
     } catch (err) {
-      await showSaved(before);
+      // 切替後は画面を戻さず、失敗の通知だけを出す。
+      if (isCurrentMutationAuthority(authority)) await showSaved(before);
       toast.error(t("codex.tag.saveFailed"), {
         description: d2aFailureText(err, String(err)),
       });
       return;
     }
+    if (!isCurrentMutationAuthority(authority)) return;
     showApplied(applied);
     if (applied.added.length + applied.removed.length > 0) {
       pushTagAssociation(applied, label);
@@ -213,6 +253,9 @@ export function TagSelector({
 
   const handleCreate = async () => {
     if (!newName.trim()) return;
+    // 作品の切替をまたいだ続きは、一覧と全体の履歴に入れない（DB の行は残す）。
+    const authority = captureMutationAuthority(projectId, getCurrentProjectId);
+    const isCurrent = () => isCurrentMutationAuthority(authority);
     const id = crypto.randomUUID();
     let tag: CodexTag;
     try {
@@ -223,11 +266,15 @@ export function TagSelector({
         color: newColor,
       });
     } catch (err) {
+      // 切替をまたいで読み直しが取り消されたときは、行は元の作品に残っているので失敗として通知しない。
+      if (!isCurrent() && isIpcLifecycleCancellation(err)) return;
       toast.error(t("codex.tag.createFailed"), {
         description: d2aFailureText(err, String(err)),
       });
       return;
     }
+    // 切替後の関連付けは切替先の作品を書き先にするので、ここで止める。
+    if (!isCurrent()) return;
     setAllTags((prev) => [...prev, tag]);
     const before = selectedTags;
     onTagsChange([...selectedTags, tag], { saved: false });
@@ -238,15 +285,18 @@ export function TagSelector({
       // Tag is created (DB row exists, allTags includes it). Roll back the
       // optimistic association only and skip the history push — the tag
       // creation itself is a valid standalone outcome.
-      await showSaved(before);
+      const current = isCurrent();
+      if (current) await showSaved(before);
       toast.error(t("codex.tag.linkFailed"), {
         description: d2aFailureText(err, String(err)),
       });
+      if (!current) return;
       setNewName("");
       setNewColor(PRESET_COLORS[0]);
       setShowCreate(false);
       return;
     }
+    if (!isCurrent()) return;
     showApplied(applied);
     setNewName("");
     setNewColor(PRESET_COLORS[0]);
@@ -256,9 +306,9 @@ export function TagSelector({
     // Undo removes the association, and the definition too unless it has
     // since been attached elsewhere.
     if (!useGlobalHistoryStore.getState().isReplaying) {
+      const applyHistory = tagHistory(applied);
       const cap = {
         tag: { ...tag },
-        entryId,
         // この段がこの項目に付けた時だけ、取り消しで外す。
         attached: applied.added.includes(tag.id),
       };
@@ -266,15 +316,16 @@ export function TagSelector({
         kind: "tags",
         label: t("codex.tag.historyCreate"),
         async undo() {
-          const result = await applyChange(cap.entryId, {
+          const result = await applyHistory("undo", {
             remove: cap.attached ? [cap.tag.id] : [],
           });
           // 後から別の項目や断片にも付いていれば、定義は残す。
           if (!(await isCodexTagAttached(cap.tag.id))) {
             await deleteCodexTag(cap.tag.id);
+            if (!isCurrent()) return;
             setAllTags((prev) => prev.filter((t) => t.id !== cap.tag.id));
           }
-          showApplied(result);
+          if (isCurrent()) showApplied(result);
         },
         async redo() {
           const defined = await listCodexTags(cap.tag.projectId);
@@ -288,11 +339,13 @@ export function TagSelector({
                 ? JSON.parse(cap.tag.typeFilter)
                 : undefined,
             });
+            if (!isCurrent()) return;
             setAllTags((prev) => [...prev, cap.tag]);
           }
-          const redone = await applyChange(cap.entryId, { add: [cap.tag.id] });
+          if (!isCurrent()) return;
+          const redone = await applyHistory("redo", { add: [cap.tag.id] });
           cap.attached = redone.added.includes(cap.tag.id);
-          showApplied(redone);
+          if (isCurrent()) showApplied(redone);
         },
       });
     }

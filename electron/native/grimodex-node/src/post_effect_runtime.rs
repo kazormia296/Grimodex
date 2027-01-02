@@ -103,81 +103,6 @@ fn rejection(error: PostEffectReject) -> napi::Error {
     )
 }
 
-impl Backend {
-    // 製品の start はまだ従来の worker を使う。受理済み run 用の Rust 内部口のみ。
-    #[allow(dead_code)]
-    pub(crate) fn prepare_post_effect_send(
-        &self,
-        run_id: &str,
-        input: grimodex_post_effect::StartPostEffectRunMultiArgs,
-        settings: grimodex_ai::AiSettings,
-        expected_path: &str,
-        caller: CallerIdentity,
-    ) -> napi::Result<String> {
-        let dispatch = crate::begin_profile_egress_dispatch(&self.state, Some(&caller))?;
-        let runtime = NodePostEffectRuntime::new_scoped(
-            Arc::clone(&self.state),
-            expected_path,
-            dispatch.clone(),
-        )
-        .map_err(crate::app_err_to_napi)?;
-        let db = runtime
-            .pinned_database()
-            .ok_or_else(|| rejection(PostEffectReject::OwnerInvalid))?;
-        let participant = runtime
-            ._participant
-            .clone()
-            .ok_or_else(|| rejection(PostEffectReject::OwnerInvalid))?;
-        // AppState → registry → AppState の強参照の環を作らない。
-        let state = Arc::downgrade(&self.state);
-        self.state
-            .post_effect_sends
-            .prepare(&runtime, run_id, input, settings, move |identity| {
-                let _lease = &participant;
-                let Some(state) = state.upgrade() else {
-                    return false;
-                };
-                let Ok(workspace) = active_workspace_snapshot(&state.ws) else {
-                    return false;
-                };
-                Arc::ptr_eq(workspace.db(), &db)
-                    // 保存口では開始時の caller、送信では引数の caller も照合する。
-                    && identity.is_none_or(|identity| {
-                        serde_json::from_value::<CallerIdentity>(identity.clone())
-                            .is_ok_and(|current| current == caller)
-                    })
-                    && crate::reauthorize_profile_egress_workspace(
-                        &state,
-                        &dispatch,
-                        Some(&caller),
-                        &workspace,
-                    )
-                    .is_ok()
-            })
-            .map_err(rejection)
-    }
-}
-
-#[napi]
-impl Backend {
-    #[napi]
-    pub async fn send_post_effect_request(
-        &self,
-        owner: String,
-        scene_key: String,
-        args: Value,
-        settings: Value,
-        api_key: String,
-    ) -> napi::Result<String> {
-        let runtime = NodePostEffectRuntime::new(Arc::clone(&self.state));
-        self.state
-            .post_effect_sends
-            .send(&runtime, &owner, &scene_key, args, settings, &api_key)
-            .await
-            .map_err(rejection)
-    }
-}
-
 impl PostEffectRuntime for NodePostEffectRuntime {
     fn pin_database(&self) -> Result<Self, AppError> {
         if self.db.is_some() {
@@ -257,24 +182,11 @@ impl NodePostEffectAiClient {
     }
 
     fn resolve_api_key(&self, settings: &grimodex_ai::AiSettings) -> anyhow::Result<String> {
-        use grimodex_ai::AiProvider;
-
-        // Tauri keyring resolverはこの2 providerでストアに触れない。main側の
-        // snapshot取得が失敗していても、不要なsecret errorは観測しない。
-        if matches!(settings.provider, AiProvider::Ollama | AiProvider::Cli) {
-            return Ok(String::new());
-        }
-        if let Some(error) = &self.api_key_error {
-            anyhow::bail!(error.clone());
-        }
-        if let Some(key) = &self.api_key {
-            return Ok(key.clone());
-        }
-        // ローカルLLM等のkey無しendpointを許容する既存契約。
-        if matches!(settings.provider, AiProvider::OpenaiCompatible) {
-            return Ok(String::new());
-        }
-        anyhow::bail!("No API key configured for {}", settings.provider)
+        grimodex_post_effect::send::dispatch::resolve_api_key(
+            settings,
+            self.api_key.as_deref(),
+            self.api_key_error.as_deref(),
+        )
     }
 }
 
@@ -366,118 +278,6 @@ impl PostEffectAiClient for NodePostEffectAiClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn send_post_effect_request_checks_owner_then_pinned_caller() -> anyhow::Result<()> {
-        use serde_json::json;
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&root)?;
-        let path = root.to_string_lossy();
-        let backend = crate::Backend {
-            state: Arc::new(AppState::new(&path, &path)?),
-        };
-        let error = backend
-            .send_post_effect_request(
-                "unregistered".into(),
-                "scene".into(),
-                serde_json::Value::Null,
-                serde_json::Value::Null,
-                "fixture-key".into(),
-            )
-            .await
-            .unwrap_err();
-        let rejection: serde_json::Value = serde_json::from_str(&error.reason)?;
-        assert_eq!(rejection["kind"], "owner_invalid");
-        assert!(!error.reason.contains("unregistered"));
-        assert!(!error.reason.contains("fixture-key"));
-
-        let workspace = root.join("workspace");
-        std::fs::create_dir_all(&workspace)?;
-        let db = Database::new(&workspace.join("grimodex.db"))?;
-        db.migrate()?;
-        db.with_conn(|conn| Ok(conn.execute_batch(
-            "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
-                 VALUES ('s', 'default-project', 'scene', 'Scene', 'a0');
-             INSERT INTO post_effect_runs (id, project_id, effect_type, scope_type, scope_target_id,
-                 model, prompt_version, input_hash, status, started_at)
-                 VALUES ('r', 'default-project', 'review', 'scene', 's', 'test', 'v1', 'hash', 'running', datetime('now'));"
-        )?))?;
-        let db = grimodex_db::WorkspaceAuthority::from_database_for_test(db, workspace.clone())?;
-        crate::install_test_workspace(&backend.state, db.clone());
-        let mut caller = json!({"profileId":"p", "callerId":"c", "callerEpoch":1,
-            "sessionId":"session", "senderId":1, "workspaceId":workspace});
-        let settings = grimodex_ai::AiSettings {
-            provider: grimodex_ai::AiProvider::Ollama,
-            ollama_endpoint: "http://127.0.0.1:1".into(),
-            model: "test".into(),
-            ..Default::default()
-        };
-        let input = serde_json::from_value(json!({
-            "project_id":"default-project", "effect_type":"review", "scope_type":"scene",
-            "scope_target_id":"s", "model":"test", "prompt_version":"v1", "input_hash":"hash",
-            "scenes":[{"scene_id":"s", "scene_text":"scene", "codex_payload_json":"[]"}],
-            "system_prompt":"review"
-        }))?;
-        let owner = backend
-            .prepare_post_effect_send(
-                "r",
-                input,
-                settings.clone(),
-                &workspace.to_string_lossy(),
-                serde_json::from_value(caller.clone())?,
-            )
-            .unwrap();
-        caller["senderId"] = json!(2);
-        let error = backend.send_post_effect_request(owner.clone(), "s".into(), json!({
-            "callerIdentity":caller, "messages":[{"role":"system","content":"review"}, {"role":"user","content":"scene"}]
-        }), json!(settings), "fixture-key".into()).await.unwrap_err();
-        assert_eq!(
-            serde_json::from_str::<Value>(&error.reason)?["kind"],
-            "permit_rejected"
-        );
-        let audit = db.read_ai_audit_snapshot("default-project", None, None, None)?;
-        assert_eq!(audit.events[1].event_type, "execution.failed");
-        assert!(!json!(audit.events).to_string().contains(&owner));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn result_methods_reject_an_unregistered_owner() -> anyhow::Result<()> {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&root)?;
-        let path = root.to_string_lossy();
-        let backend = Backend {
-            state: Arc::new(AppState::new(&path, &path)?),
-        };
-        let owner = "unregistered";
-        for error in [
-            backend
-                .save_post_effect_scene_result(owner.into(), "scene".into(), Value::Null)
-                .await
-                .unwrap_err(),
-            backend
-                .finish_post_effect_failure(owner.into(), None, "worker".into(), "failure".into())
-                .await
-                .unwrap_err(),
-            backend
-                .append_post_effect_scene_audit(
-                    owner.into(),
-                    "scene".into(),
-                    "raw".into(),
-                    Some("model".into()),
-                    None,
-                )
-                .await
-                .unwrap_err(),
-        ] {
-            assert_eq!(
-                serde_json::from_str::<Value>(&error.reason)?["kind"],
-                "owner_invalid"
-            );
-            assert!(!error.reason.contains(owner));
-        }
-        Ok(())
-    }
 
     fn client(
         provider: grimodex_ai::AiProvider,

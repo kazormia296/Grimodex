@@ -111,9 +111,9 @@ describe("readOpenForeshadowWire", () => {
         abandoned: false,
       });
       expect(wire.foreshadows[0]!.updatedAt).toBeInstanceOf(Date);
-      // fs-1 has four setups and secret fs-2 has fsu-4. Archived setups remain in this wire.
+      // MCP と同じく、アーカイブされた場面の仕掛けは AI の集計に渡さない。
+      expect(wire.setups.map((s) => s.sceneId)).not.toContain("n-arch");
       expect(wire.setups.map((s) => s.foreshadowId).sort()).toEqual([
-        "fs-1",
         "fs-1",
         "fs-1",
         "fs-1",

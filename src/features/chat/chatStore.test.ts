@@ -2,6 +2,7 @@ import {
   describe,
   it,
   expect,
+  assert,
   beforeEach,
   afterEach,
   beforeAll,
@@ -9,6 +10,11 @@ import {
   vi,
 } from "vitest";
 import { loadToolCatalog } from "./agent/toolCatalog";
+import { chatInputDraftKey } from "./chatInputDraftStorage";
+import {
+  queuedInputReturn,
+  resetChatInputReturnsForTests,
+} from "./chatInputReturns";
 
 // 道具の一覧は送信の前に読み込まれる。この試験は読み込み後の状態で、送信と同じ道具を使う。
 beforeAll(async () => {
@@ -27,6 +33,7 @@ import {
 } from "./chatStore";
 import {
   getChatInputDraftPurges,
+  resetChatInputDraftPurgesForTests,
   hashChatInputDraftWorkspace,
 } from "./chatInputDraftPurge";
 import { useAiSettingsStore, DEFAULT_AI_SETTINGS } from "./store";
@@ -38,12 +45,14 @@ import {
   getCurrentImeWorkspaceIdentity,
   setCurrentImeWorkspaceIdentity,
 } from "@/features/ime/workspaceScope";
-import type { ChatMessage, ChatSession } from "./chatTypes";
+import type { ChatState } from "@/application/chat/chatStoreTypes";
+import type { ChatMessage, ChatSession, ChatSummary } from "./chatTypes";
 import type { AiModel } from "./types";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { collectQuiescenceProviderRecovery } from "@/lib/quiescenceProviders";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
+import { enqueueSessionMutation } from "@/application/chat/chatSessionAuthority";
 import {
   createChatUserQuestionRuntime,
   createChatUserQuestionStoreActions,
@@ -54,6 +63,7 @@ import { IpcInvokeError } from "@/lib/tauri";
 import { DrizzleQueryError } from "drizzle-orm/errors";
 import { D2A_RESTRICTED_DB_EXECUTE_DENIAL } from "@/lib/d2aRestrictedGenericSql.testSupport";
 import { rootCause } from "@/lib/debugLog";
+import { createCliLineAdapter } from "@/../electron/main/cliAdapters";
 import { AGENT_RUN_NOTIFY_COMMAND } from "@/../electron/shared/agentRunLifecycleWire";
 import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
 import {
@@ -131,21 +141,8 @@ vi.mock("./chatApi", () => ({
   deleteSession: vi.fn(),
   clearProjectChatHistory: vi.fn(),
   listMessages: vi.fn(),
-  listSummaries: vi.fn(() => Promise.resolve([])),
-  getSummaryGeneration: vi.fn(() => Promise.resolve(1)),
-  addSummary: vi.fn(() =>
-    Promise.resolve({
-      id: "summary-1",
-      sessionId: "session-1",
-      summary: "summary",
-      sourceMessageIds: [],
-      tokenCount: 1,
-      generation: 1,
-      sourceMsgCount: 1,
-      lastMsgId: null,
-      createdAt: "2026-01-01T00:00:00.000Z",
-    }),
-  ),
+  listSummaries: vi.fn(),
+  addSummary: vi.fn(),
   markMessagesSummarized: vi.fn(() => Promise.resolve()),
   addMessage: vi.fn(),
   deleteMessage: vi.fn(() => Promise.resolve()),
@@ -201,6 +198,7 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
 
 vi.mock("@/features/codex/prosemirrorTextExtractor", () => ({
   extractPlainText: vi.fn(() => ""),
+  extractTextNodesOnly: vi.fn(() => ""),
 }));
 
 vi.mock("@/features/tree/treeStore", async (importOriginal) => {
@@ -344,7 +342,8 @@ vi.mock("@/features/map/mapApi", () => ({
   listAiBranches: vi.fn(() => Promise.resolve([])),
 }));
 
-vi.mock("@/features/codex/codexMatcher", () => ({
+vi.mock("@/features/codex/codexMatcher", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/codex/codexMatcher")>()),
   findMentionedEntries: vi.fn(() => []),
 }));
 
@@ -364,10 +363,10 @@ vi.mock("@/features/codex/rustMatcher", () => ({
   findMentionedEntriesAsync: vi.fn(() => Promise.resolve([])),
 }));
 
-// semantic 検索は drizzle/IPC 直なので test では既定で空。buildPreviewPrompt の
-// テストでだけ mockResolvedValueOnce でヒットを差し込む。
+// 意味検索は既定で空。プレビューとコピーでは pastSceneHit で照合できる候補を用意する。
 vi.mock("@/features/semantic-search/api", () => ({
   semanticSearch: vi.fn(() => Promise.resolve([])),
+  verifySemanticRecall: vi.fn(),
   semanticIndexStatus: vi.fn(() => Promise.resolve(null)),
   semanticReindexAll: vi.fn(() => Promise.resolve(0)),
   chatMessageSearch: vi.fn(() => Promise.resolve([])),
@@ -387,11 +386,14 @@ import {
   registerDynamicModelCaps,
 } from "./agent/dynamicModelCaps";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import { getAgentControlPrompts } from "@/prompts/index";
 import * as projectApi from "@/features/project/api";
 const mockSendChatMessageStream = vi.mocked(chatApi.sendChatMessageStream);
 
 async function pastSceneHit(score: number) {
   const { loadSceneContents } = await import("@/features/tree/api");
+  const { verifySemanticRecall } =
+    await import("@/features/semantic-search/api");
   const sceneId = "other-scene";
   const chunkText = "関連する過去の抜粋";
   const content = JSON.stringify({
@@ -403,8 +405,20 @@ async function pastSceneHit(score: number) {
   vi.mocked(loadSceneContents).mockResolvedValueOnce(
     new Map([[sceneId, content]]),
   );
+  vi.mocked(verifySemanticRecall).mockImplementationOnce(async () => ({
+    sceneIds: getCurrentImeWorkspaceIdentity() ? [sceneId] : [],
+    messageIds: [],
+    repairSceneIds: [],
+  }));
   return {
     sceneId,
+    indexKey: {
+      sceneId,
+      modelId: "m",
+      embeddingDim: 2,
+      chunkerVersion: "v1",
+      contentHash: "a".repeat(64),
+    },
     sceneTitle: "過去シーン",
     chunkText,
     charStart: 0,
@@ -435,11 +449,14 @@ registerChatContextPreparation(chatContextPreparationComposition);
 /**
  * Helper: set up sendChatMessageStream mock to immediately call onTextDelta + onDone.
  */
-function mockStreamResponse(text: string) {
+function mockStreamResponse(
+  text: string,
+  completion = { stopReason: "end_turn" },
+) {
   mockSendChatMessageStream.mockImplementation(
     async (_messages, _params, callbacks: StreamCallbacks) => {
       callbacks.onTextDelta(text);
-      callbacks.onDone({ stopReason: "end_turn" });
+      callbacks.onDone(completion);
       return () => {};
     },
   );
@@ -612,7 +629,7 @@ const msg1: ChatMessage = {
   sessionId: "session-1",
   role: "user",
   content: "こんにちは",
-  createdAt: "2025-01-01T00:00:00Z",
+  createdAt: "2025-01-01T00:00:00.000Z",
 };
 
 const msg2: ChatMessage = {
@@ -620,8 +637,33 @@ const msg2: ChatMessage = {
   sessionId: "session-1",
   role: "assistant",
   content: "こんにちは！お手伝いします。",
-  createdAt: "2025-01-01T00:00:01Z",
+  createdAt: "2025-01-01T00:00:01.000Z",
 };
+
+/** 要約の無い保存先にする。DB と同じく、保存した要約を次の読取りで返す。 */
+function resetSavedSummaries() {
+  const savedSummaries: ChatSummary[] = [];
+  vi.mocked(chatApi.listSummaries).mockImplementation(async (sessionId) =>
+    savedSummaries.filter((row) => row.sessionId === sessionId),
+  );
+  vi.mocked(chatApi.addSummary).mockImplementation(
+    async (sessionId, summary, sourceMessageIds, options) => {
+      const row: ChatSummary = {
+        id: `summary-${savedSummaries.length + 1}`,
+        sessionId,
+        summary,
+        sourceMessageIds,
+        tokenCount: options?.tokenCount ?? null,
+        generation: options?.generation ?? 1,
+        sourceMsgCount: options?.sourceMsgCount ?? sourceMessageIds.length,
+        lastMsgId: options?.lastMsgId ?? null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+      savedSummaries.push(row);
+      return row;
+    },
+  );
+}
 
 function configurePlainCaptureTurn(baseUrl = "http://127.0.0.1:12345/v1") {
   const activeSession = { ...session1, model: "local-test-model" };
@@ -799,6 +841,9 @@ describe("useChatStore", () => {
     mockListAiModels.mockResolvedValue([]);
     // 再生成の保存は、元の user 行が DB にあるかを一覧で確かめる。
     mockListMessages.mockResolvedValue([]);
+    resetSavedSummaries();
+    const previousWorkspace = getCurrentImeWorkspaceIdentity();
+    onTestFinished(() => setCurrentImeWorkspaceIdentity(previousWorkspace));
     setCurrentImeWorkspaceIdentity({
       path: "/workspace/chat-store-test",
       openRevision: 1,
@@ -2084,6 +2129,45 @@ describe("useChatStore", () => {
       }
     });
 
+    it("順番待ちも送信する直前にその文で capture する", async () => {
+      const previousSettings = useAiSettingsStore.getState().settings;
+      configurePlainCaptureTurn();
+      const captured: string[] = [];
+      installChatCaptureBridge(async (command, args) => {
+        if (command !== "capture_current_chat_input")
+          return { ok: true, value: [] };
+        captured.push((args?.submission as { content: string }).content);
+        return { ok: true, value: { status: "legacy-only" } };
+      });
+      const first = deferred<StreamCallbacks>();
+      mockStreamResponse("返事");
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_, __, callbacks) => {
+          first.resolve(callbacks);
+          return () => {};
+        },
+      );
+      const chat = useChatStore.getState;
+      try {
+        const sending = chat().sendMessage("最初");
+        const stream = await first.promise;
+        await chat().sendMessage("次");
+        expect(captured).toEqual(["最初"]);
+        stream.onTextDelta("返事");
+        stream.onDone({ stopReason: "end_turn" });
+        await sending;
+        await vi.waitFor(() => {
+          expect(captured).toEqual(["最初", "次"]);
+          expect(mockSendChatMessageStream).toHaveBeenCalledTimes(2);
+          expect(chat().isStreaming).toBe(false);
+        });
+      } finally {
+        if (chat().isStreaming) chat().stopGeneration();
+        useAiSettingsStore.setState({ settings: previousSettings });
+        vi.unstubAllGlobals();
+      }
+    });
+
     it("fails closed when Native rejects the capture", async () => {
       const previousSettings = useAiSettingsStore.getState().settings;
       configurePlainCaptureTurn();
@@ -2986,6 +3070,642 @@ describe("useChatStore", () => {
     });
   });
 
+  describe("会話の選択と送信履歴", () => {
+    const chat = useChatStore.getState;
+    const historyA = [
+      makeMessage("user", "Aの依頼", "A0"),
+      makeMessage("assistant", "Aの返答", "A1"),
+      makeMessage("user", "Aの別の依頼", "A2"),
+      makeMessage("assistant", "削除対象", "A3"),
+    ];
+    const historyB = [
+      makeMessage("user", "Bの依頼", "B0"),
+      // 行 ID だけでは別の会話を変更できないことも確かめる。
+      makeMessage("assistant", "Bの返答", "A3"),
+    ].map((row) => ({ ...row, sessionId: session2.id }));
+
+    beforeEach(() => {
+      useChatStore.setState({
+        sessions: [session1, session2],
+        activeSessionId: session1.id,
+        messages: historyA,
+        ragEnabled: false,
+      });
+      mockListMessages.mockImplementation(async (id) =>
+        id === session2.id ? historyB : historyA,
+      );
+      mockStreamResponse("新回答");
+    });
+
+    function sentContents() {
+      expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+      return mockSendChatMessageStream.mock.calls[0][0]
+        .filter(({ role }) => role !== "system")
+        .map(({ content }) => content);
+    }
+
+    it.each([
+      ["A3", ["A3"]],
+      ["A2", ["A2", "A3"]],
+    ] as const)(
+      "%s からの削除が会話Bの読込みより遅くても、Bの送信にAを入れない",
+      async (id, ids) => {
+        const gate = deferred<void>();
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+        const deletion = chat().deleteMessage(id);
+        expect(chatApi.deleteMessages).toHaveBeenCalledWith(ids);
+        await chat().selectSession(session2.id);
+        expect(chat().messages).toEqual(historyB);
+        gate.resolve();
+        await deletion;
+        expect(chat().activeSessionId).toBe(session2.id);
+        expect(chat().messages).toBe(historyB);
+        await chat().sendMessage("Bの追加");
+        expect(chat().error).toBeNull();
+        expect(mockAddMessage.mock.calls.at(-1)?.[0]).toBe(session2.id);
+        expect(sentContents()).toEqual(["Bの依頼", "Bの返答", "Bの追加"]);
+      },
+    );
+
+    it("会話が未選択なら残っている行を新規の会話に引き継がない", async () => {
+      useChatStore.setState({ activeSessionId: null });
+      await chat().sendMessage("別の依頼");
+      expect(mockCreateSession).not.toHaveBeenCalled();
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      expect(chat().messages).toEqual([]);
+    });
+
+    it.each(["会話", "シーン"])(
+      "%sを往復した後は削除済みの返答だけが一覧と次の送信から消える",
+      async (via) => {
+        const gate = deferred<void>();
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+        const deletion = chat().deleteMessage("A3");
+        if (via === "会話") {
+          await chat().selectSession(session2.id);
+        } else {
+          chat().setActiveSceneId("scene-2");
+          chat().setActiveSceneId("scene-1");
+        }
+        const kept = [
+          historyA[0],
+          historyA[1],
+          { ...historyA[2], content: "更新後" },
+        ];
+        mockListMessages.mockResolvedValueOnce([...kept, { ...historyA[3] }]);
+        await chat().selectSession(session1.id);
+        const draft = { messageId: "draft", content: "書きかけ" };
+        useChatStore.setState({ streamingDraft: draft });
+        gate.resolve();
+        await deletion;
+        expect(chat().activeSessionId).toBe(session1.id);
+        expect(chat().streamingDraft).toBe(draft);
+        expect.soft(chat().messages).toEqual(kept);
+        await chat().sendMessage("Aの追加");
+        expect(sentContents()).toEqual([
+          "Aの依頼",
+          "Aの返答",
+          "更新後",
+          "Aの追加",
+        ]);
+      },
+    );
+
+    function startDeletion(edit: boolean) {
+      const gate = deferred<void>();
+      vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+      if (edit)
+        expect(chat().editUserMessage("A2").content).toBe("Aの別の依頼");
+      const done = edit ? gate.promise : chat().deleteMessage("A3");
+      expect(chatApi.deleteMessages).toHaveBeenCalledExactlyOnceWith(
+        edit ? ["A2", "A3"] : ["A3"],
+      );
+      return () => {
+        gate.resolve();
+        return done;
+      };
+    }
+
+    async function loadWhileDeleting(
+      rows: ChatMessage[],
+      finishDeletion: () => Promise<void>,
+    ) {
+      const summaries = deferred<[]>();
+      const readingSummaries = deferred<void>();
+      mockListMessages.mockResolvedValueOnce(rows);
+      vi.mocked(chatApi.listSummaries).mockImplementationOnce(() => {
+        readingSummaries.resolve();
+        return summaries.promise;
+      });
+      const { sessionId } = rows[0];
+      const loading = chat().selectSession(sessionId);
+      await readingSummaries.promise;
+      try {
+        expect(mockListMessages).toHaveBeenLastCalledWith(sessionId);
+        expect(chat().isLoadingMessages).toBe(true);
+        expect(chat().messages).toEqual([]);
+        await finishDeletion();
+      } finally {
+        summaries.resolve([]);
+        await loading;
+      }
+    }
+
+    it.each(["編集", "返答削除", "Agentで編集"])(
+      "%s：旧行の取得後、要約の読込み中に削除が完了したら一覧にも送信にも残さない",
+      async (operation) => {
+        const edit = operation !== "返答削除";
+        const agentMode = operation === "Agentで編集";
+        if (agentMode) {
+          const { settings } = useAiSettingsStore.getState();
+          onTestFinished(() => useAiSettingsStore.setState({ settings }));
+          useAiSettingsStore.setState({
+            settings: {
+              ...DEFAULT_AI_SETTINGS,
+              provider: "openrouter",
+              model: session1.model,
+            },
+          });
+          useChatStore.setState({ agentMode });
+          mockSendAgentMessage.mockResolvedValueOnce({
+            blocks: [{ type: "text", content: "新回答" }],
+            stopReason: "end_turn",
+          });
+        }
+        const finish = startDeletion(edit);
+        await chat().selectSession(session2.id);
+        await loadWhileDeleting(historyA, finish);
+        const kept = historyA.slice(0, edit ? 2 : 3);
+        expect.soft(chat().messages).toEqual(kept);
+        const prompt = edit ? "編集後の依頼" : "Aの追加";
+        await chat().sendMessage(prompt);
+        const send = agentMode
+          ? mockSendAgentMessage
+          : mockSendChatMessageStream;
+        expect(send).toHaveBeenCalledOnce();
+        expect(
+          send.mock.calls[0][0]
+            .filter(({ role }) => role !== "system")
+            .map(({ content }) => content),
+        ).toEqual([...kept.map(({ content }) => content), prompt]);
+      },
+    );
+
+    it.each(["読込み済みの作品だけ", "表示中の作品", "作業場", "会話"])(
+      "編集の削除中に%sが替わったら、読込み先の同じ ID の行を残す",
+      async (change) => {
+        const finish = startDeletion(true);
+        if (change === "読込み済みの作品だけ") {
+          useProjectStore.setState({ currentProjectId: "proj-2" });
+        } else if (change === "表示中の作品") {
+          useChatStore.setState({ activeProjectId: "proj-2", sessions: [] });
+        } else if (change === "作業場") {
+          setCurrentImeWorkspaceIdentity({
+            path: "/workspace/chat-store-test",
+            openRevision: 2,
+          });
+        }
+        const current =
+          change === "会話"
+            ? historyB
+            : [{ ...historyA[3], content: "切替後の返答" }];
+        await loadWhileDeleting(current, finish);
+        expect(chat().messages).toBe(current);
+      },
+    );
+
+    it("編集の削除完了後、読込み済みの作品だけが替わっても旧一覧を反映しない", async () => {
+      const finish = startDeletion(true);
+      const current = [{ ...historyA[3], content: "別作品の返答" }];
+      await loadWhileDeleting(historyA, async () => {
+        await finish();
+        useProjectStore.setState({ currentProjectId: "proj-2" });
+        useChatStore.setState({ messages: current });
+      });
+      expect(chat().messages).toBe(current);
+      expect(chat().isLoadingMessages).toBe(false);
+    });
+
+    it("Aの編集の削除を待たずにBの履歴だけで送信できる", async () => {
+      const finish = startDeletion(true);
+      await chat().selectSession(session2.id);
+      try {
+        await chat().sendMessage("Bの追加");
+        expect(sentContents()).toEqual(["Bの依頼", "Bの返答", "Bの追加"]);
+        expect(mockAddMessage.mock.calls.at(-1)?.[0]).toBe(session2.id);
+      } finally {
+        await finish();
+      }
+      expect(chat().messages.slice(0, 2)).toEqual(historyB);
+    });
+
+    it("編集して送るときは再選択後も削除を待ち、元の依頼と返答を送らない", async () => {
+      const gate = deferred<void>();
+      vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+      expect(chat().editUserMessage("A2").content).toBe("Aの別の依頼");
+      expect(chatApi.deleteMessages).toHaveBeenCalledWith(["A2", "A3"]);
+      await chat().selectSession(session2.id);
+      await chat().selectSession(session1.id);
+      expect(chat().messages).toEqual(historyA);
+      const sending = chat().sendMessage("編集後の依頼");
+      expect(chat().isStreaming).toBe(false);
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      gate.resolve();
+      await sending;
+      expect(sentContents()).toEqual(["Aの依頼", "Aの返答", "編集後の依頼"]);
+    });
+
+    it.each([
+      ["A3", ["Aの依頼", "Aの返答", "Aの別の依頼", "Aの追加"]],
+      ["A2", ["Aの依頼", "Aの返答", "Aの追加"]],
+    ] as const)(
+      "%s からの削除が終わる前に送っても、削除を待って、消した行を送らない",
+      async (id, sent) => {
+        const gate = deferred<void>();
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+        const deletion = chat().deleteMessage(id);
+        const sending = chat().sendMessage("Aの追加");
+        await Promise.resolve();
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        gate.resolve();
+        await Promise.all([deletion, sending]);
+        expect(sentContents()).toEqual(sent);
+      },
+    );
+
+    it("待つ間に始めた削除も待って、どちらの行も送らない", async () => {
+      const gates = [deferred<void>(), deferred<void>()];
+      for (const gate of gates)
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+      const first = chat().deleteMessage("A3");
+      const sending = chat().sendMessage("Aの追加");
+      const second = chat().deleteMessage("A1");
+      gates[0].resolve();
+      await first;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      gates[1].resolve();
+      await Promise.all([second, sending]);
+      expect(sentContents()).toEqual(["Aの依頼", "Aの別の依頼", "Aの追加"]);
+    });
+
+    describe("送信の準備を待つ間に始めた削除", () => {
+      /** 準備を待たせたまま送り、`start` で削除を始めてから、準備を進める。 */
+      async function sendAround<T>(
+        start: () => T,
+        send = () => chat().sendMessage("Aの追加"),
+      ) {
+        const preparing = deferred<void>();
+        const gate = deferred<void>();
+        onTestFinished(() => {
+          preparing.resolve();
+          gate.resolve();
+        });
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+        void enqueueSessionMutation(() => preparing.promise);
+        const sending = send();
+        const deletion = start();
+        expect(chatApi.deleteMessages).toHaveBeenCalledOnce();
+        return { preparing, gate, sending, deletion };
+      }
+
+      it.each([
+        ["A3", "準備", ["Aの依頼", "Aの返答", "Aの別の依頼", "Aの追加"]],
+        ["A3", "削除", ["Aの依頼", "Aの返答", "Aの別の依頼", "Aの追加"]],
+        ["A2", "準備", ["Aの依頼", "Aの返答", "Aの追加"]],
+        ["A2", "削除", ["Aの依頼", "Aの返答", "Aの追加"]],
+      ] as const)(
+        "%s からの削除：%sが先に終わっても、残した行だけを送る",
+        async (id, first, sent) => {
+          const { preparing, gate, sending, deletion } = await sendAround(() =>
+            chat().deleteMessage(id),
+          );
+          for (const one of first === "準備"
+            ? [preparing, gate]
+            : [gate, preparing]) {
+            expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+            one.resolve();
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          await Promise.all([deletion, sending]);
+          expect(sentContents()).toEqual(sent);
+          expect(chat().messages.map(({ content }) => content)).toEqual([
+            ...sent,
+            "新回答",
+          ]);
+        },
+      );
+
+      it("返答の削除に失敗したら、一覧に見えている行のまま送る", async () => {
+        const { preparing, gate, sending, deletion } = await sendAround(() =>
+          chat().deleteMessage("A3"),
+        );
+        preparing.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        gate.reject(new Error("delete failed"));
+        await Promise.all([deletion, sending]);
+        expect(sentContents()).toEqual([
+          ...historyA.map(({ content }) => content),
+          "Aの追加",
+        ]);
+      });
+
+      it("準備し直す間に始めた削除も待って、どちらの行も送らない", async () => {
+        const { preparing, gate, sending, deletion } = await sendAround(() =>
+          chat().deleteMessage("A3"),
+        );
+        preparing.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const again = deferred<void>();
+        const next = deferred<void>();
+        onTestFinished(() => {
+          again.resolve();
+          next.resolve();
+        });
+        void enqueueSessionMutation(() => again.promise);
+        gate.resolve();
+        await deletion;
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(next.promise);
+        const second = chat().deleteMessage("A1");
+        again.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        next.resolve();
+        await Promise.all([second, sending]);
+        expect(sentContents()).toEqual(["Aの依頼", "Aの別の依頼", "Aの追加"]);
+      });
+
+      it("準備し直しても、モデルを変えた知らせを残す", async () => {
+        useAiSettingsStore.setState({ chatModelOverride: "another-model" });
+        onTestFinished(() =>
+          useAiSettingsStore.setState({ chatModelOverride: null }),
+        );
+        useChatStore.setState({
+          _lastCachedModel: "previous-model",
+          cacheInvalidatedReason: null,
+        });
+        const { preparing, gate, sending, deletion } = await sendAround(() =>
+          chat().deleteMessage("A3"),
+        );
+        preparing.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        gate.resolve();
+        await Promise.all([deletion, sending]);
+        expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+        expect(chat().cacheInvalidatedReason).toBe("model");
+        expect(chat()._lastCachedModel).toBe("another-model");
+      });
+
+      it("削除を待つ間に停止したら、送信も行の追加もしない", async () => {
+        const { preparing, gate, sending, deletion } = await sendAround(() =>
+          chat().deleteMessage("A3"),
+        );
+        preparing.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        chat().stopGeneration();
+        gate.resolve();
+        await Promise.all([deletion, sending]);
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(mockAddMessage).not.toHaveBeenCalled();
+        expect(chat().messages).toEqual(historyA.slice(0, 3));
+      });
+
+      it.each([
+        "会話",
+        "場面の選択",
+        "Agent",
+        "資料の検索",
+        "モデル",
+        "作業場の開き直し",
+        "伏線の焦点",
+      ])(
+        "削除を待つ間に%sが変わったら、送信も行の追加もしない",
+        async (change) => {
+          if (change === "伏線の焦点") {
+            useChatStore.setState({
+              threadFocusOverride: { threadId: "thread", title: "伏線" },
+            });
+            onTestFinished(() =>
+              useChatStore.setState({ threadFocusOverride: null }),
+            );
+          }
+          const { preparing, gate, sending, deletion } = await sendAround(() =>
+            chat().deleteMessage("A3"),
+          );
+          preparing.resolve();
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          if (change === "会話") await chat().selectSession(session2.id);
+          else if (change === "場面の選択")
+            useChatStore.setState({ activeSceneId: "scene-2" });
+          else if (change === "Agent")
+            useChatStore.setState({ agentMode: !chat().agentMode });
+          else if (change === "資料の検索")
+            useChatStore.setState({ ragEnabled: !chat().ragEnabled });
+          else if (change === "伏線の焦点")
+            useChatStore.setState({ threadFocusOverride: null });
+          else if (change === "作業場の開き直し")
+            setCurrentImeWorkspaceIdentity({
+              path: "/workspace/chat-store-test",
+              openRevision: 2,
+            });
+          else
+            useAiSettingsStore.setState({ chatModelOverride: "another-model" });
+          gate.resolve();
+          await Promise.all([deletion, sending]);
+          expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+          expect(mockSendAgentMessage).not.toHaveBeenCalled();
+          expect(mockAddMessage).not.toHaveBeenCalled();
+          expect(chat().isStreaming).toBe(false);
+          // 前の作業場で始めた削除は、開き直した後の一覧を変えない。
+          expect(chat().messages).toEqual(
+            change === "会話"
+              ? historyB
+              : change === "作業場の開き直し"
+                ? historyA
+                : historyA.slice(0, 3),
+          );
+        },
+      );
+
+      it("作り直す返答が消えたら、送信も行の追加もしない", async () => {
+        const { preparing, gate, sending, deletion } = await sendAround(
+          () => chat().deleteMessage("A3"),
+          () =>
+            chat().sendMessage("Aの別の依頼", undefined, {
+              _replaceAssistantMessageId: "A3",
+              _sourceUserMessage: historyA[2],
+            }),
+        );
+        preparing.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        gate.resolve();
+        await Promise.all([deletion, sending]);
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(mockAddMessage).not.toHaveBeenCalled();
+        expect(chat().messages).toEqual(historyA.slice(0, 3));
+      });
+
+      it("編集の削除に失敗したら、送信も行の追加もしない", async () => {
+        const { preparing, gate, sending } = await sendAround(() =>
+          chat().editUserMessage("A2"),
+        );
+        preparing.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        gate.reject(new Error("delete failed"));
+        await sending;
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(mockAddMessage).not.toHaveBeenCalled();
+        expect(chat().messages).toEqual(historyA);
+        expect(chat().isStreaming).toBe(false);
+      });
+    });
+
+    it("削除に失敗した時は知らせて、一覧に見えている行のまま送る", async () => {
+      const gate = deferred<void>();
+      vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+      const deletion = chat().deleteMessage("A3");
+      const sending = chat().sendMessage("Aの追加");
+      gate.reject(new Error("delete failed"));
+      await Promise.all([deletion, sending]);
+      expect(toast.error).toHaveBeenCalled();
+      expect(chat().messages.slice(0, 4)).toEqual(historyA);
+      expect(sentContents()).toEqual([
+        "Aの依頼",
+        "Aの返答",
+        "Aの別の依頼",
+        "削除対象",
+        "Aの追加",
+      ]);
+    });
+
+    it("依頼の削除が終わる前に返答を作り直しても、消した依頼を送らず、行も作らない", async () => {
+      const gate = deferred<void>();
+      vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+      const deletion = chat().deleteMessage("A2");
+      const regeneration = chat().regenerate("A3");
+      // 待たない作りなら、この間に送信が始まる。
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      gate.resolve();
+      await Promise.all([deletion, regeneration]);
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      expect(mockAddMessage).not.toHaveBeenCalled();
+      expect(chat().messages).toEqual(historyA.slice(0, 2));
+    });
+
+    it("会話の読込み中に作り直しの置き換えが終わったら、元の返答を一覧に並べない", async () => {
+      const started = deferred<StreamCallbacks>();
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_messages, _params, callbacks: StreamCallbacks) => {
+          started.resolve(callbacks);
+          return () => {};
+        },
+      );
+      const regeneration = chat().regenerate("A3");
+      const stream = await started.promise;
+      await loadWhileDeleting(historyA, async () => {
+        stream.onTextDelta("新回答");
+        stream.onDone({ stopReason: "end_turn" });
+        await regeneration;
+        expect(chatApi.deleteMessage).toHaveBeenCalledWith("A3");
+      });
+      expect(chat().messages.map(({ content }) => content)).toEqual([
+        "Aの依頼",
+        "Aの返答",
+        "Aの別の依頼",
+        "新回答",
+      ]);
+    });
+
+    it("作り直しの置き換えの間に設定を替えても、消えた元の返答を一覧に残さない", async () => {
+      const { settings } = useAiSettingsStore.getState();
+      onTestFinished(() => useAiSettingsStore.setState({ settings }));
+      const gate = deferred<void>();
+      const deleting = deferred<void>();
+      vi.mocked(chatApi.deleteMessage).mockImplementationOnce(() => {
+        deleting.resolve();
+        return gate.promise;
+      });
+      mockStreamResponse("新回答");
+      const regeneration = chat().regenerate("A3");
+      await deleting.promise;
+      useAiSettingsStore.setState({
+        settings: { ...DEFAULT_AI_SETTINGS, model: "other/model" },
+      });
+      gate.resolve();
+      await regeneration;
+      expect(chat().messages.map(({ content }) => content)).toEqual([
+        "Aの依頼",
+        "Aの返答",
+        "Aの別の依頼",
+        "新回答",
+      ]);
+    });
+
+    it.each([false, true])(
+      "編集の削除に失敗したら送信せず、元の一覧にだけ行を戻す（再選択=%s）",
+      async (reselect) => {
+        const gate = deferred<void>();
+        vi.mocked(chatApi.deleteMessages).mockReturnValueOnce(gate.promise);
+        chat().editUserMessage("A2");
+        const reloaded = historyA.slice(0, 2);
+        if (reselect) {
+          mockListMessages.mockResolvedValueOnce(reloaded);
+          await chat().selectSession(session1.id);
+        }
+        const sending = chat().sendMessage("編集後の依頼");
+        gate.reject(new Error("delete failed"));
+        await sending;
+        expect(chat().messages).toEqual(reselect ? reloaded : historyA);
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([false, true])(
+      "送信の準備中に別会話の行が入っても送らない（Agent=%s）",
+      async (agentMode) => {
+        useChatStore.setState({ agentMode });
+        vi.mocked(chatApi.listSummaries).mockImplementationOnce(async () => {
+          useChatStore.setState({
+            messages: [...chat().messages, historyB[0]],
+          });
+          return [];
+        });
+        const accepted = vi.fn();
+        await chat().sendMessage("Aの追加", undefined, {
+          _onAccepted: accepted,
+        });
+        expect(accepted).not.toHaveBeenCalled();
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(mockSendAgentMessage).not.toHaveBeenCalled();
+        expect(mockAddMessage).not.toHaveBeenCalled();
+        expect(mockListMessages).toHaveBeenCalledExactlyOnceWith(session1.id);
+        expect(chat().isStreaming).toBe(false);
+        expect(chat().messages).toEqual(historyA);
+      },
+    );
+
+    it.each([false, true])(
+      "別会話の行があれば受理せず選択先を読み直す（Agent=%s）",
+      async (agentMode) => {
+        useChatStore.setState({
+          activeSessionId: session2.id,
+          messages: [...historyB, historyA[0]],
+          agentMode,
+        });
+        const accepted = vi.fn();
+        await chat().sendMessage("Bの追加", undefined, {
+          _onAccepted: accepted,
+        });
+        expect(accepted).not.toHaveBeenCalled();
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(mockSendAgentMessage).not.toHaveBeenCalled();
+        expect(mockAddMessage).not.toHaveBeenCalled();
+        expect(mockListMessages).toHaveBeenCalledExactlyOnceWith(session2.id);
+        expect(chat().messages).toEqual(historyB);
+      },
+    );
+  });
+
   describe("selectSession", () => {
     it("does not stop or switch an active stream", async () => {
       useChatStore.setState({
@@ -3702,7 +4422,8 @@ describe("useChatStore", () => {
       expect(mockAddMessage).toHaveBeenCalledWith(
         linkedSession.id,
         "system",
-        expect.stringContaining(session1.title),
+        // AI にも送る行なので、題名と番号のほかは入れない。
+        `前セッション「${session1.title}」(ID: ${session1.id}) を参照して新しいセッションを開始しました。`,
       );
       expect(useChatStore.getState()).toMatchObject({
         sessions: [linkedSession, session1],
@@ -4265,6 +4986,290 @@ describe("useChatStore", () => {
   });
 
   // --- sendMessage tests ---
+
+  describe("送信の順番待ち", () => {
+    const chat = useChatStore.getState;
+    const streams: StreamCallbacks[] = [];
+    const returned = (sessionId = session1.id) =>
+      queuedInputReturn?.(
+        chatInputDraftKey({
+          workspacePath: "/workspace/chat-store-test",
+          projectId: "proj-1",
+          sessionId,
+          scopeSlot: "scene:scene-1::",
+        }),
+      );
+    const finish = (index: number) => {
+      streams[index].onTextDelta(`返事${index}`);
+      streams[index].onDone({ stopReason: "end_turn" });
+    };
+    let first: Promise<void>;
+    beforeEach(async () => {
+      resetChatInputReturnsForTests();
+      resetChatInputDraftPurgesForTests();
+      streams.length = 0;
+      useChatStore.setState({
+        sessions: [session1, session2],
+        activeSessionId: session1.id,
+        threadFocusOverride: null,
+      });
+      mockSendChatMessageStream.mockImplementation(async (_, __, callbacks) => {
+        streams.push(callbacks);
+        return () => {};
+      });
+      useProjectStore.setState({ currentProjectId: "proj-1" });
+      first = chat().sendMessage("最初");
+      await vi.waitFor(() => expect(streams).toHaveLength(1), {
+        timeout: 10000,
+      });
+    });
+    afterEach(async () => {
+      if (chat().isStreaming) chat().stopGeneration();
+      await first;
+      resetChatInputReturnsForTests();
+    });
+
+    it("取消分を除き、返答の後に一件ずつ送る", async () => {
+      for (const text of ["次", "取消", "最後"]) await chat().sendMessage(text);
+      expect(chat().queuedMessages?.map((m) => m.content)).toEqual([
+        "次",
+        "取消",
+        "最後",
+      ]);
+      chat().cancelQueuedMessage(chat().queuedMessages[1].id);
+      expect(streams).toHaveLength(1);
+      expect(mockAddMessage).not.toHaveBeenCalled();
+      finish(0);
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      expect(chat().messages.map((m) => m.content)).toContain("次");
+      expect(chat().queuedMessages.map((m) => m.content)).toEqual(["最後"]);
+      finish(1);
+      await vi.waitFor(() => expect(streams).toHaveLength(3));
+      finish(2);
+      await vi.waitFor(() => expect(chat().isStreaming).toBe(false));
+      expect(
+        chat()
+          .messages.filter((m) => m.role === "user")
+          .map((m) => m.content),
+      ).toEqual(["最初", "次", "最後"]);
+    });
+
+    it("表示先が変わったら元の会話だけに戻し、排他中の別会話には積まない", async () => {
+      await chat().sendMessage("元の続き");
+      await chat().selectSession(session2.id);
+      expect(chat().activeSessionId).toBe(session2.id);
+      const accepted = vi.fn();
+      await chat().sendMessage("別の会話", undefined, {
+        _onAccepted: accepted,
+      });
+      expect(accepted).not.toHaveBeenCalled();
+      finish(0);
+      await first;
+      expect(streams).toHaveLength(1);
+      expect(returned()).toBe("元の続き");
+      expect(returned(session2.id)).toBeUndefined();
+      expect(chat().queuedMessages).toEqual([]);
+    });
+
+    it.each(["停止", "失敗", "確認了承", "方針", "利用制限", "本文変更"])(
+      "%s で残りを保存も送信もせずに戻す",
+      async (reason) => {
+        const { useLicenseStore } = await import("@/features/license/store");
+        const previous = useLicenseStore.getState();
+        try {
+          await chat().sendMessage("次");
+          await chat().sendMessage("その次");
+          if (reason === "停止") chat().stopGeneration();
+          else if (reason === "失敗") streams[0].onError("network error");
+          else if (reason === "確認了承") {
+            const decision = confirmStopActiveTurn(
+              "switch",
+              "workspace_switch",
+            );
+            useChatStopConfirmStore.getState().request?.answer(true);
+            expect(canProceedAfterChatStop(await decision)).toBe(true);
+          } else {
+            if (reason === "方針") disableProjectChat();
+            if (reason === "利用制限")
+              useLicenseStore.setState({
+                licensingEnabled: true,
+                status: "revoked",
+              });
+            if (reason === "本文変更")
+              useChatStore.setState({ activeSceneId: "scene-2" });
+            finish(0);
+          }
+          await first;
+          await vi.waitFor(() => expect(returned()).toBe("次\n\nその次"));
+          expect(streams).toHaveLength(1);
+          expect(
+            mockAddMessage.mock.calls.some(([, , text]) => text.includes("次")),
+          ).toBe(false);
+        } finally {
+          useLicenseStore.setState(previous);
+        }
+      },
+    );
+
+    it("会話一覧の再読込中に返答が終わっても、列を保ち読込後に送る", async () => {
+      const list = deferred<ChatSession[]>();
+      mockListSessions.mockReturnValueOnce(list.promise);
+      await chat().sendMessage("続き");
+      const loading = chat().loadSessions("scene-1");
+      try {
+        expect(chat().isLoadingSessions).toBe(true);
+        finish(0);
+        await first;
+        expect(returned()).toBeUndefined();
+        expect(chat().hasQueuedSend).toBe(true);
+        expect(streams).toHaveLength(1);
+      } finally {
+        list.resolve([session1, session2]);
+        await loading;
+      }
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      finish(1);
+      await vi.waitFor(() => expect(chat().isStreaming).toBe(false));
+      expect(returned()).toBeUndefined();
+    });
+
+    it("列の送信準備中に一覧を開いても、再読込が済めば続ける", async () => {
+      const ready = deferred<boolean>();
+      const list = deferred<ChatSession[]>();
+      mockListSessions.mockReturnValueOnce(list.promise);
+      await chat().sendMessage("続き", undefined, {
+        _prepareQueued: () => ready.promise,
+      });
+      finish(0);
+      await first;
+      const loading = chat().loadSessions("scene-1");
+      ready.resolve(true);
+      await ready.promise;
+      list.resolve([session1, session2]);
+      await loading;
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      expect(returned()).toBeUndefined();
+    });
+
+    it("次の返答の準備中に押した送信も列に積む", async () => {
+      const session = deferred<typeof session1>();
+      mockGetSessionForProject.mockReturnValueOnce(session.promise);
+      await chat().sendMessage("次");
+      finish(0);
+      await first;
+      await vi.waitFor(() => expect(chat().isStreaming).toBe(true));
+      const queued = vi.fn();
+      await chat().sendMessage("後続", undefined, { _onQueued: queued });
+      session.resolve(session1);
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      expect(queued).toHaveBeenCalledOnce();
+      expect(chat().queuedMessages.map((item) => item.content)).toEqual([
+        "後続",
+      ]);
+    });
+
+    it("列から送った二件目が失敗したら後続だけを戻す", async () => {
+      await chat().sendMessage("次");
+      await chat().sendMessage("後続");
+      finish(0);
+      await vi.waitFor(() => expect(streams).toHaveLength(2));
+      streams[1].onError("network error");
+      await vi.waitFor(() => expect(returned()).toBe("後続"));
+      expect(streams).toHaveLength(2);
+      expect(chat().hasQueuedSend).toBe(false);
+    });
+
+    it.each(["方針", "利用制限"])(
+      "正常終了後の列の準備中に%sが変わったら送らない",
+      async (reason) => {
+        const { useLicenseStore } = await import("@/features/license/store");
+        const previous = useLicenseStore.getState();
+        const ready = deferred<boolean>();
+        const prepare = vi.fn(() => ready.promise);
+        try {
+          await chat().sendMessage("次", undefined, {
+            _prepareQueued: prepare,
+          });
+          await chat().sendMessage("後続");
+          finish(0);
+          await first;
+          expect(prepare).toHaveBeenCalledOnce();
+          if (reason === "方針") disableProjectChat();
+          else
+            useLicenseStore.setState({
+              licensingEnabled: true,
+              status: "revoked",
+            });
+          ready.resolve(true);
+          await vi.waitFor(() => expect(returned()).toBe("次\n\n後続"));
+          expect(streams).toHaveLength(1);
+        } finally {
+          useLicenseStore.setState(previous);
+        }
+      },
+    );
+
+    it("列の送信準備の例外を通知して文を戻す", async () => {
+      await chat().sendMessage("次", undefined, {
+        _prepareQueued: async () => {
+          throw new Error("保存エラー");
+        },
+      });
+      finish(0);
+      await first;
+      await vi.waitFor(() => expect(returned()).toBe("次"));
+      expect(toast.error).toHaveBeenCalledWith(
+        expect.stringContaining("保存エラー"),
+      );
+      expect(streams).toHaveLength(1);
+    });
+
+    it("先頭の送信準備中に切り替えて戻っても、送信を再開しない", async () => {
+      const ready = deferred<boolean>();
+      const prepare = vi.fn(() => ready.promise);
+      await chat().sendMessage("先頭", undefined, { _prepareQueued: prepare });
+      await chat().sendMessage("後続");
+      finish(0);
+      await first;
+      expect(prepare).toHaveBeenCalledOnce();
+      await chat().selectSession(session2.id);
+      await chat().selectSession(session1.id);
+      ready.resolve(true);
+      await ready.promise;
+      expect(returned()).toBe("先頭\n\n後続");
+      expect(chat().isStreaming).toBe(false);
+      expect(streams).toHaveLength(1);
+    });
+
+    it("返事の途中に開いた終了確認を、次の送信の準備中に了承しても送らない", async () => {
+      const ready = deferred<boolean>();
+      await chat().sendMessage("準備中", undefined, {
+        _prepareQueued: () => ready.promise,
+      });
+      const decision = confirmStopActiveTurn("close", "window_close");
+      finish(0);
+      await first;
+      useChatStopConfirmStore.getState().request?.answer(true);
+      expect(canProceedAfterChatStop(await decision)).toBe(true);
+      ready.resolve(true);
+      await ready.promise;
+      expect(returned()).toBe("準備中");
+      expect(chat().isStreaming).toBe(false);
+    });
+
+    it("添付つきは受け取らない", async () => {
+      const accepted = vi.fn();
+      await chat().sendMessage("添付", undefined, {
+        mentionedSceneIds: ["scene-1"],
+        _onAccepted: accepted,
+      });
+      finish(0);
+      await first;
+      expect(accepted).not.toHaveBeenCalled();
+      expect(streams).toHaveLength(1);
+      expect(chat().queuedMessages ?? []).toEqual([]);
+    });
+  });
 
   describe("sendMessage", () => {
     it("keeps legacy authority while the first Mastra turn waits for scene writes", async () => {
@@ -6355,6 +7360,275 @@ describe("useChatStore", () => {
       }
     });
 
+    it("保存の再試行のあいだも、途中で切れた返事の時刻は最初の試行と同じ", async () => {
+      let assistantPersistenceAvailable = false;
+      let transportCalls = 0;
+      const assistantAttemptTimes: string[] = [];
+      let durableAssistantTime: string | undefined;
+      mockAddMessage.mockImplementation(
+        async (sessionId, role, content, extra) => {
+          const createdAt = extra?.createdAt ?? "2026-07-30T00:00:00.000Z";
+          if (role === "assistant" && content === "partial answer") {
+            assistantAttemptTimes.push(createdAt);
+            if (!assistantPersistenceAvailable) {
+              // 試行のあいだに時刻が進むよう、少し待ってから失敗させる。
+              await new Promise((resolve) => setTimeout(resolve, 5));
+              throw new Error("assistant persistence unavailable");
+            }
+            durableAssistantTime = createdAt;
+          }
+          return {
+            id: extra?.id ?? crypto.randomUUID(),
+            sessionId,
+            role,
+            content,
+            model: extra?.model ?? null,
+            tokensIn: extra?.tokensIn ?? null,
+            tokensOut: extra?.tokensOut ?? null,
+            durationMs: extra?.durationMs ?? null,
+            metadata: extra?.metadata ?? null,
+            createdAt,
+          };
+        },
+      );
+      mockSendChatMessageStream.mockImplementation(
+        async (_messages, _params, callbacks: StreamCallbacks) => {
+          transportCalls += 1;
+          if (transportCalls === 1) {
+            callbacks.onTextDelta("partial answer");
+            callbacks.onDone({ stopReason: "max_tokens" });
+          } else {
+            callbacks.onTextDelta("answer 2");
+            callbacks.onDone({ stopReason: "end_turn" });
+          }
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+      });
+
+      await expect(
+        useChatStore.getState().sendMessage("question 1"),
+      ).resolves.toBeUndefined();
+      await expect(
+        useChatStore.getState().sendMessage("question 2"),
+      ).rejects.toMatchObject({ name: "ChatTurnPersistenceError" });
+      assistantPersistenceAvailable = true;
+      await expect(
+        useChatStore.getState().sendMessage("question 3"),
+      ).resolves.toBeUndefined();
+
+      expect(assistantAttemptTimes.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(assistantAttemptTimes).size).toBe(1);
+      expect(durableAssistantTime).toBe(assistantAttemptTimes[0]);
+    });
+
+    it("途中で切れた作り直しは、後ろに行がある元の返事の直後に並び、次の送信の履歴に入らない", async () => {
+      const msg3: ChatMessage = {
+        id: "msg-3",
+        sessionId: "session-1",
+        role: "user",
+        content: "question 2",
+        createdAt: "2025-01-01T00:00:02Z",
+      };
+      const savedRows: Array<{
+        id: string;
+        role: string;
+        content: string;
+        createdAt: string;
+      }> = [];
+      const sentHistories: string[] = [];
+      let transportCalls = 0;
+      mockAddMessage.mockImplementation(
+        async (sessionId, role, content, extra) => {
+          const createdAt = extra?.createdAt ?? "2026-07-30T00:00:00.000Z";
+          const id = extra?.id ?? crypto.randomUUID();
+          savedRows.push({ id, role, content, createdAt });
+          return {
+            id,
+            sessionId,
+            role,
+            content,
+            model: extra?.model ?? null,
+            tokensIn: extra?.tokensIn ?? null,
+            tokensOut: extra?.tokensOut ?? null,
+            durationMs: extra?.durationMs ?? null,
+            metadata: extra?.metadata ?? null,
+            createdAt,
+          };
+        },
+      );
+      mockSendChatMessageStream.mockImplementation(
+        async (messages, _params, callbacks: StreamCallbacks) => {
+          transportCalls += 1;
+          sentHistories.push(JSON.stringify(messages));
+          if (transportCalls === 1) {
+            callbacks.onTextDelta("partial answer");
+            callbacks.onDone({ stopReason: "max_tokens" });
+          } else {
+            callbacks.onTextDelta("answer 3");
+            callbacks.onDone({ stopReason: "end_turn" });
+          }
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [msg1, msg2, msg3],
+      });
+
+      await useChatStore.getState().regenerate(msg2.id);
+
+      const partial = useChatStore
+        .getState()
+        .messages.find((message) => message.content === "partial answer");
+      expect(partial).toBeDefined();
+      expect(Date.parse(partial!.createdAt)).toBeGreaterThan(
+        Date.parse(msg2.createdAt),
+      );
+      expect(Date.parse(partial!.createdAt)).toBeLessThan(
+        Date.parse(msg3.createdAt),
+      );
+      expect(
+        useChatStore.getState().messages.map((message) => message.content),
+      ).toEqual([msg1.content, msg2.content, "partial answer", msg3.content]);
+
+      const stored = [
+        msg1,
+        msg2,
+        msg3,
+        ...savedRows.filter(
+          (row) => row.role === "assistant" && row.content === "partial answer",
+        ),
+      ].sort((a, b) =>
+        a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0,
+      );
+      expect(stored.map((row) => row.content)).toEqual([
+        msg1.content,
+        msg2.content,
+        "partial answer",
+        msg3.content,
+      ]);
+
+      await useChatStore.getState().sendMessage("question 3");
+      expect(sentHistories[1]).not.toContain("partial answer");
+    });
+
+    it("後ろの行との差が 1ms 以下で真ん中が取れない途中の返事は、同じ時刻になっても送信の履歴に入らない", async () => {
+      const msg3: ChatMessage = {
+        id: "msg-3",
+        sessionId: "session-1",
+        role: "user",
+        content: "question 2",
+        createdAt: "2025-01-01T00:00:01.001Z",
+      };
+      const sentHistories: string[] = [];
+      let transportCalls = 0;
+      mockAddMessage.mockImplementation(
+        async (sessionId, role, content, extra) => {
+          const createdAt = extra?.createdAt ?? "2026-07-30T00:00:00.000Z";
+          return {
+            id: extra?.id ?? crypto.randomUUID(),
+            sessionId,
+            role,
+            content,
+            model: extra?.model ?? null,
+            tokensIn: extra?.tokensIn ?? null,
+            tokensOut: extra?.tokensOut ?? null,
+            durationMs: extra?.durationMs ?? null,
+            metadata: extra?.metadata ?? null,
+            createdAt,
+          };
+        },
+      );
+      mockSendChatMessageStream.mockImplementation(
+        async (messages, _params, callbacks: StreamCallbacks) => {
+          transportCalls += 1;
+          sentHistories.push(JSON.stringify(messages));
+          if (transportCalls === 3) {
+            callbacks.onTextDelta("answer 3");
+            callbacks.onDone({ stopReason: "end_turn" });
+          } else {
+            callbacks.onTextDelta(`partial ${transportCalls}`);
+            callbacks.onDone({ stopReason: "max_tokens" });
+          }
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [msg1, msg2, msg3],
+      });
+
+      await useChatStore.getState().regenerate(msg2.id);
+      await useChatStore.getState().regenerate(msg2.id);
+      await useChatStore.getState().sendMessage("question 3");
+
+      expect(transportCalls).toBe(3);
+      const last = sentHistories.at(-1) ?? "";
+      expect(last).toContain("question 3");
+      expect(last).not.toContain("partial 1");
+      expect(last).not.toContain("partial 2");
+    });
+
+    it("途中で切れた作り直しは、後ろに行が無い元の返事なら、並びの最後に残る", async () => {
+      const savedRows: Array<{
+        role: string;
+        content: string;
+        createdAt: string;
+      }> = [];
+      mockAddMessage.mockImplementation(
+        async (sessionId, role, content, extra) => {
+          const createdAt = extra?.createdAt ?? "2026-07-30T00:00:00.000Z";
+          savedRows.push({ role, content, createdAt });
+          return {
+            id: extra?.id ?? crypto.randomUUID(),
+            sessionId,
+            role,
+            content,
+            model: extra?.model ?? null,
+            tokensIn: extra?.tokensIn ?? null,
+            tokensOut: extra?.tokensOut ?? null,
+            durationMs: extra?.durationMs ?? null,
+            metadata: extra?.metadata ?? null,
+            createdAt,
+          };
+        },
+      );
+      mockSendChatMessageStream.mockImplementation(
+        async (_messages, _params, callbacks: StreamCallbacks) => {
+          callbacks.onTextDelta("partial answer");
+          callbacks.onDone({ stopReason: "max_tokens" });
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [msg1, msg2],
+      });
+
+      await useChatStore.getState().regenerate(msg2.id);
+
+      const messages = useChatStore.getState().messages;
+      expect(messages.map((message) => message.content)).toEqual([
+        msg1.content,
+        msg2.content,
+        "partial answer",
+      ]);
+      const partial = messages[2]!;
+      expect(partial.createdAt > msg2.createdAt).toBe(true);
+      expect(
+        savedRows.some(
+          (row) => row.role === "assistant" && row.content === "partial answer",
+        ),
+      ).toBe(true);
+    });
+
     it("retries an older completed turn before accepting the next send", async () => {
       let assistantPersistenceAvailable = false;
       let transportCalls = 0;
@@ -6609,6 +7883,359 @@ describe("useChatStore", () => {
       }
     });
 
+    it.each(["eos", "tool_use", "missing_terminal"])(
+      "%s の本文だけを題名生成と次の送信に使う",
+      async (stopReason) => {
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [],
+        });
+        mockGenerateSessionTitle.mockResolvedValueOnce("題名");
+        mockUpdateSessionTitleIfAutomatic.mockResolvedValueOnce(true);
+        mockStreamResponse("受信した本文", { stopReason });
+        await useChatStore.getState().sendMessage("質問");
+        expect(mockGenerateSessionTitle.mock.calls[0]?.slice(0, 2)).toEqual([
+          "質問",
+          "受信した本文",
+        ]);
+        await vi.waitFor(() =>
+          expect(useChatStore.getState().sessions[0]?.title).toBe("題名"),
+        );
+        const copy = await useChatStore
+          .getState()
+          .buildPromptForCopy("次の質問");
+        expect(copy.split("\n\n---\n\n").slice(-3)).toEqual([
+          "[user]\n質問",
+          "[assistant]\n受信した本文",
+          "[user]\n次の質問",
+        ]);
+        mockStreamResponse("次の返答");
+        await useChatStore.getState().sendMessage("次の質問");
+        expect(
+          mockSendChatMessageStream.mock.calls
+            .at(-1)?.[0]
+            .filter((m) => m.role === "assistant"),
+        ).toEqual([{ role: "assistant", content: "受信した本文" }]);
+      },
+    );
+
+    it.each([
+      "eos",
+      "tool_use",
+      "error",
+      "missing_terminal",
+      "length",
+      "max_tokens",
+      "stopped",
+    ])(
+      "再生成が %s のときは両方を残し、次の送信には元の返答だけを使う",
+      async (stopReason) => {
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [msg1, msg2],
+        });
+        mockStreamResponse("別の返答", { stopReason });
+        await useChatStore.getState().regenerate(msg2.id);
+        expect(useChatStore.getState().messages.map((m) => m.content)).toEqual([
+          msg1.content,
+          msg2.content,
+          "別の返答",
+        ]);
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        mockStreamResponse("次の返答");
+        await useChatStore.getState().sendMessage("次の質問");
+        expect(
+          mockSendChatMessageStream.mock.calls
+            .at(-1)?.[0]
+            .filter((m) => m.role === "assistant"),
+        ).toEqual([{ role: "assistant", content: msg2.content }]);
+      },
+    );
+
+    it.each([
+      ["通常送信", null, "", "missing_terminal"],
+      ["再生成", null, "", "missing_terminal"],
+      ["再生成", "null", "", "missing_terminal"],
+      ["再生成", "", "", "missing_terminal"],
+      ["再生成", null, "data: [DONE]", "end_turn"],
+      [
+        "再生成",
+        null,
+        'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: {"choices":[{"delta":{"content":"追加"}}]}\n\ndata: {"error":{}}',
+        "missing_terminal",
+      ],
+      [
+        "再生成",
+        null,
+        'data: {"choices":[{"finish_reason":"future_reason"}]}\n\ndata: [DONE]',
+        "future_reason",
+      ],
+    ] as const)(
+      "互換 SSE の%sで本文を保存し、正常終了したときだけ元の返答を置き換える（finish_reason=%j、末尾=%j、%s）",
+      async (operation, reason, terminal, stopReason) => {
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [msg1, msg2],
+        });
+        const { createBrowserAiTransport } = await import("@/lib/browser-ai");
+        const frame = JSON.stringify({
+          choices: [{ delta: { content: "受信した" }, finish_reason: reason }],
+        });
+        const fetch = vi
+          .spyOn(globalThis, "fetch")
+          .mockResolvedValueOnce(
+            new Response(
+              `data: ${frame}\n\ndata: {"choices":[{"delta":{"content":"本文"}}]}\n\n${terminal}`,
+              { headers: { "content-type": "text/event-stream" } },
+            ),
+          );
+        onTestFinished(() => {
+          fetch.mockRestore();
+        });
+        const done = vi.fn();
+        mockSendChatMessageStream.mockImplementationOnce(
+          async (messages, _params, callbacks) => {
+            await createBrowserAiTransport().stream?.(
+              {
+                operation: "chat",
+                streamId: "compat-stream",
+                provider: "openai-compatible",
+                baseUrl: "http://localhost:1234/v1",
+                model: "test",
+                messages,
+              },
+              {
+                text: callbacks.onTextDelta,
+                done: (info) => {
+                  done(info);
+                  callbacks.onDone(info);
+                },
+              },
+            );
+            return () => {};
+          },
+        );
+
+        if (operation === "再生成")
+          await useChatStore.getState().regenerate(msg2.id);
+        else await useChatStore.getState().sendMessage("次の質問");
+
+        const { messages, isStreaming, error } = useChatStore.getState();
+        expect(error).toBeNull();
+        expect(isStreaming).toBe(false);
+        if (stopReason === "end_turn") {
+          expect(chatApi.deleteMessage).toHaveBeenCalledExactlyOnceWith(
+            msg2.id,
+          );
+          expect(messages.some((message) => message.id === msg2.id)).toBe(
+            false,
+          );
+        } else {
+          expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+          expect(messages).toContainEqual(msg2);
+        }
+        expect(done).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ stopReason }),
+        );
+        const saved = mockAddMessage.mock.calls.find(
+          ([, role]) => role === "assistant",
+        );
+        expect(saved).toEqual([
+          session1.id,
+          "assistant",
+          "受信した本文",
+          expect.objectContaining({ id: messages.at(-1)?.id }),
+        ]);
+        const metadata =
+          stopReason === "missing_terminal"
+            ? JSON.stringify({ missing_terminal: true })
+            : stopReason === "future_reason"
+              ? JSON.stringify({ stop_reason: "other" })
+              : undefined;
+        expect(saved?.[3]?.metadata).toBe(metadata);
+        expect(messages.at(-1)?.metadata ?? undefined).toBe(metadata);
+        expect(messages.at(-1)?.content).toBe("受信した本文");
+      },
+    );
+
+    it.each([
+      ["codex", "app-server", "completed", false],
+      ["opencode", "exec", "stop", false],
+      ["codex", "exec", "end_turn", false],
+      ["claude", "exec", "end_turn", false],
+      ["claude", "exec", "stop_sequence", false],
+      ["claude", "exec", "end_turn", true],
+      ["claude", "exec", "stop_sequence", true],
+      ["claude", "exec", "completed", true],
+      ["claude", "exec", "stop", true],
+    ] as const)(
+      "%s (%s) の再生成は正常終了時だけ保存後に元の返答を置き換える（%s、is_error=%s）",
+      async (kind, codexTransport, stopReason, isError) => {
+        const previous = useAiSettingsStore.getState().settings;
+        onTestFinished(() =>
+          useAiSettingsStore.setState({ settings: previous }),
+        );
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "cli",
+            model: "test",
+            cli: { kind, binaryPath: kind, model: "test", codexTransport },
+          },
+        });
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [msg1, msg2],
+        });
+        const text = isError ? "API Error: 400" : "新しい返答";
+        const finish = (callbacks: StreamCallbacks) => {
+          callbacks.onTextDelta(text);
+          if (kind === "claude") {
+            const [result] = createCliLineAdapter(kind).parseLine(
+              JSON.stringify({
+                type: "result",
+                is_error: isError,
+                stop_reason: stopReason,
+              }),
+            );
+            assert(result?.type === "done");
+            callbacks.onDone({ stopReason: result.stopReason });
+          } else {
+            callbacks.onDone({ stopReason });
+          }
+          return () => {};
+        };
+        if (codexTransport === "app-server") {
+          mockSendCodexAppTurn.mockImplementationOnce(async (_, callbacks) =>
+            finish(callbacks),
+          );
+        } else {
+          const send = vi
+            .spyOn(await import("./cliApi"), "sendCliChatStream")
+            .mockImplementationOnce(async (_, _context, callbacks) =>
+              finish(callbacks),
+            );
+          onTestFinished(() => {
+            send.mockRestore();
+          });
+        }
+
+        await useChatStore.getState().regenerate(msg2.id);
+
+        const { messages, error } = useChatStore.getState();
+        expect(error).toBeNull();
+        const reply = messages.at(-1);
+        expect(reply?.content).toBe(text);
+        const saved = mockAddMessage.mock.calls.findIndex(
+          ([, role]) => role === "assistant",
+        );
+        expect(mockAddMessage.mock.calls[saved]).toEqual([
+          session1.id,
+          "assistant",
+          text,
+          expect.objectContaining({ id: reply?.id }),
+        ]);
+        const metadata = mockAddMessage.mock.calls[saved][3]?.metadata;
+        expect(reply?.metadata ?? undefined).toBe(metadata);
+        expect(JSON.parse(metadata ?? "{}")).toEqual(
+          codexTransport === "app-server"
+            ? {
+                runtime: "codex-app-server",
+                usage_source: "app-server",
+                stop_reason: stopReason,
+              }
+            : isError
+              ? { runtime_error: "error" }
+              : {},
+        );
+        if (isError) {
+          expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+          expect(messages).toContainEqual(msg2);
+          return;
+        }
+        expect(chatApi.deleteMessage).toHaveBeenCalledExactlyOnceWith(msg2.id);
+        expect(mockAddMessage.mock.invocationCallOrder[saved]).toBeLessThan(
+          vi.mocked(chatApi.deleteMessage).mock.invocationCallOrder[0],
+        );
+        expect(messages.some((message) => message.id === msg2.id)).toBe(false);
+      },
+    );
+
+    it.each([
+      "error",
+      "length",
+      "max_tokens",
+      "stopped",
+      "missing_terminal",
+      "tool_use",
+      "tool_calls",
+      "tool-calls",
+      "function_call",
+      "content_filter",
+      "content-filter",
+      "model_context_window_exceeded",
+      "schema_enforcement_failed",
+      "pause_turn",
+      "refusal",
+      "interrupted",
+      "cancelled",
+      "canceled",
+      "failed",
+      "other",
+      "future_reason",
+      "",
+      " ",
+      "null",
+      null,
+      undefined,
+    ])(
+      "再生成が %j で終わったときは元の返答と受信した本文を残す",
+      async (stopReason) => {
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [msg1, msg2],
+        });
+        // 型契約に反して終了理由が欠けた通知でも、元の行を消さない。
+        mockStreamResponse("途中の返答", { stopReason: stopReason as string });
+
+        await useChatStore.getState().regenerate(msg2.id);
+
+        const { messages } = useChatStore.getState();
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        expect(messages).toContainEqual(msg2);
+        expect(messages.at(-1)?.content).toBe("途中の返答");
+        const metadata = mockAddMessage.mock.calls.find(
+          ([, role]) => role === "assistant",
+        )?.[3]?.metadata;
+        expect(messages.at(-1)?.metadata ?? undefined).toBe(metadata);
+        if (stopReason === "length" || stopReason === "max_tokens") {
+          expect(metadata).toBe(JSON.stringify({ output_truncated: true }));
+        } else if (
+          stopReason === "stopped" ||
+          stopReason === "missing_terminal"
+        ) {
+          expect(metadata).toBe(JSON.stringify({ [stopReason]: true }));
+        } else if (stopReason === "error") {
+          expect(metadata).toBe(JSON.stringify({ runtime_error: "error" }));
+        } else if (!stopReason?.trim() || stopReason === "null") {
+          expect(metadata).toBe(JSON.stringify({ missing_terminal: true }));
+        } else {
+          expect(metadata).toBe(JSON.stringify({ stop_reason: "other" }));
+        }
+        expect(mockAddMessage).toHaveBeenCalledWith(
+          session1.id,
+          "assistant",
+          "途中の返答",
+          expect.objectContaining({ id: messages.at(-1)?.id }),
+        );
+      },
+    );
+
     it("deletes a regenerated answer only after its replacement persists", async () => {
       useChatStore.setState({
         sessions: [session1],
@@ -6759,6 +8386,66 @@ describe("useChatStore", () => {
       useAiSettingsStore.setState({ settings: null });
     });
 
+    it("Codex の返事中に HTTP に切り替えても、切替先に題名を送らない", async () => {
+      const { settings } = useAiSettingsStore.getState();
+      const { activeWorkspacePath } = useWorkspaceStore.getState();
+      onTestFinished(registerChatTurnContextFixture());
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+        useAiSettingsStore.setState({ settings });
+        useWorkspaceStore.setState({ activeWorkspacePath });
+      });
+      useWorkspaceStore.setState({
+        activeWorkspacePath: "/workspace/chat-store-test",
+      });
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "codex",
+            model: "gpt-5",
+            codexTransport: "app-server",
+          },
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        ragEnabled: false,
+      });
+      const bridge = installChatCaptureBridge(async () => ({
+        ok: true,
+        value: {},
+      }));
+      mockGenerateSessionTitle.mockImplementationOnce(generateSessionTitle);
+      mockSendCodexAppTurn.mockImplementationOnce(async (_, stream) => {
+        stream.onTextDelta("返事");
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "openai",
+            model: "gpt-4o",
+          },
+        });
+        stream.onDone({ stopReason: "completed" });
+        return () => {};
+      });
+      await useChatStore.getState().sendMessage("質問");
+      expect(mockSendCodexAppTurn).toHaveBeenCalledOnce();
+      expect(mockGenerateSessionTitle).toHaveBeenCalledOnce();
+      await mockGenerateSessionTitle.mock.results[0]!.value;
+      expect(bridge.mock.calls.map(([cmd]) => cmd)).not.toContain(
+        "send_chat_message",
+      );
+      expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledExactlyOnceWith(
+        session1.id,
+        "質問",
+      );
+    });
+
     it.each([
       ["policy", "during reply"],
       ["license", "during reply"],
@@ -6767,6 +8454,7 @@ describe("useChatStore", () => {
       ["allowed", "completed"],
       ["allowed", "user stop"],
       ["題の同期の失敗", "completed"],
+      ["題名ロールなし", "completed"],
     ])("Codex title IPC: %s / %s", async (cause, timing) => {
       const { useLicenseStore } = await import("@/features/license/store");
       const { useSettingsStore } =
@@ -6789,7 +8477,7 @@ describe("useChatStore", () => {
       useSettingsStore.setState({
         cache: {
           ...cache,
-          "aiModel.role.cheap": "gpt-4o-mini",
+          "aiModel.role.cheap": cause === "題名ロールなし" ? "" : "gpt-4o-mini",
           "aiModel.roleProviders": JSON.stringify({
             cheap: { provider: "openai" },
           }),
@@ -6839,7 +8527,7 @@ describe("useChatStore", () => {
 
       const question = "Codex question longer than thirty characters";
       await useChatStore.getState().sendMessage(question);
-      const generated = timing !== "during reply";
+      const generated = timing !== "during reply" && cause !== "題名ロールなし";
       const bridge = await checkTitle(generated, question.slice(0, 30));
       if (generated) {
         expect(bridge).toHaveBeenCalledWith(
@@ -6869,16 +8557,123 @@ describe("useChatStore", () => {
       const names = bridge.mock.calls.filter(
         ([cmd]) => cmd === "codex_app_set_thread_name",
       );
-      expect(names).toHaveLength(cause === "allowed" ? 1 : 0);
-      if (cause === "allowed") {
+      const canSync = cause === "allowed" || cause === "題名ロールなし";
+      expect(names).toHaveLength(canSync ? 1 : 0);
+      if (canSync) {
         expect(names[0]?.[1]).toEqual({
           projectId: "proj-1",
           sessionId: session1.id,
           expectedWorkspacePath: "/workspace/chat-store-test",
-          name: "generated title",
+          name: generated ? "generated title" : question.slice(0, 30),
         });
       }
     });
+
+    it.each([
+      "ロールなし",
+      "ロールなしの Codex exec",
+      "既定を変更",
+      "題名ロールを変更",
+      "題名ロールを後から追加",
+    ])(
+      "CLI は開始時の題名ロール以外には送らず、生成できなければ仮題を付ける（%s）",
+      async (change) => {
+        onTestFinished(registerChatTurnContextFixture());
+        const cliApi = await import("./cliApi");
+        const { useSettingsStore } =
+          await import("@/features/settings/settingsStore");
+        const { cache } = useSettingsStore.getState();
+        const { settings } = useAiSettingsStore.getState();
+        const { activeWorkspacePath } = useWorkspaceStore.getState();
+        const setRole = (provider: string) =>
+          useSettingsStore.setState({
+            cache: {
+              ...cache,
+              "aiModel.role.cheap": "title-model",
+              "aiModel.roleProviders": JSON.stringify({ cheap: { provider } }),
+            },
+          });
+        if (change === "既定を変更" || change === "題名ロールを変更")
+          setRole("openai");
+        const send = vi
+          .spyOn(cliApi, "sendCliChatStream")
+          .mockImplementation(async (_, _context, stream) => {
+            stream.onTextDelta("返事");
+            if (change === "既定を変更") {
+              useAiSettingsStore.setState({ settings: DEFAULT_AI_SETTINGS });
+            } else if (change.startsWith("題名ロール")) setRole("anthropic");
+            stream.onDone({ stopReason: "end_turn" });
+            return () => {};
+          });
+        onTestFinished(() => {
+          send.mockRestore();
+          vi.unstubAllGlobals();
+          useSettingsStore.setState({ cache });
+          useAiSettingsStore.setState({ settings });
+          useWorkspaceStore.setState({ activeWorkspacePath });
+        });
+        useWorkspaceStore.setState({
+          activeWorkspacePath: "/workspace/chat-store-test",
+        });
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "cli",
+            cli:
+              change === "ロールなしの Codex exec"
+                ? {
+                    kind: "codex",
+                    binaryPath: "codex",
+                    model: "gpt-5",
+                    codexTransport: "exec",
+                  }
+                : { kind: "claude", binaryPath: "claude", model: "sonnet" },
+          },
+        });
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          agentMode: false,
+          ragEnabled: false,
+        });
+        mockGenerateSessionTitle.mockImplementationOnce(generateSessionTitle);
+        mockUpdateSessionTitleIfAutomatic.mockResolvedValueOnce(true);
+        const bridge = installChatCaptureBridge(async () => ({
+          ok: true,
+          value: {
+            blocks: [{ type: "text", content: "題" }],
+            stopReason: "end_turn",
+          },
+        }));
+        await useChatStore.getState().sendMessage("質問");
+        expect(send).toHaveBeenCalledOnce();
+        expect(mockGenerateSessionTitle).toHaveBeenCalledOnce();
+        const generated = await mockGenerateSessionTitle.mock.results[0]!.value;
+        const titles = bridge.mock.calls.filter(
+          ([cmd]) => cmd === "send_chat_message",
+        );
+        if (change === "既定を変更") {
+          expect(titles).toEqual([
+            [
+              "send_chat_message",
+              expect.objectContaining({
+                provider: "openai",
+                model: "title-model",
+              }),
+            ],
+          ]);
+        } else {
+          expect(titles).toEqual([]);
+          expect(generated).toBeNull();
+          expect(
+            mockUpdateSessionTitleIfAutomatic,
+          ).toHaveBeenCalledExactlyOnceWith(session1.id, "質問");
+          await vi.waitFor(() =>
+            expect(useChatStore.getState().sessions[0]?.title).toBe("質問"),
+          );
+        }
+      },
+    );
 
     it("does not publish a generated title after a manual rename wins during Codex generation", async () => {
       useAiSettingsStore.setState({
@@ -7045,6 +8840,73 @@ describe("useChatStore", () => {
       }
     });
 
+    it("要約の印が 2 つある会話でも、App Server の履歴の版を進める", async () => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "/usr/bin/codex",
+            model: "gpt-5",
+            codexTransport: "app-server",
+          },
+        },
+      });
+      onTestFinished(() => useAiSettingsStore.setState({ settings: null }));
+      const marker = (generation: number): ChatMessage => ({
+        ...makeMessage(
+          "assistant",
+          `<!-- gen=${generation} source_msg_count=1 last_msg_id=a generated_at=b -->\n\n要約`,
+          `summary-${generation}`,
+        ),
+        metadata: JSON.stringify({ summary_id: String(generation) }),
+      });
+      vi.mocked(chatApi.listSummaries).mockResolvedValue(
+        [1, 2].map((generation) => ({
+          id: String(generation),
+          sessionId: session1.id,
+          summary: "要約",
+          sourceMessageIds: [`source-${generation}`],
+          sourceMsgCount: 1,
+          generation,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        })),
+      );
+      onTestFinished(() => {
+        vi.mocked(chatApi.listSummaries).mockResolvedValue([]);
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [
+          marker(1),
+          marker(2),
+          makeMessage("user", "前の質問", "prev-user"),
+          makeMessage("assistant", "前の回答", "prev-assistant"),
+        ],
+        agentMode: false,
+        ragEnabled: false,
+      });
+      mockSendCodexAppTurn.mockImplementation(async (_payload, callbacks) => {
+        callbacks.onTurnStarted?.({ threadId: "thread", turnId: "turn" });
+        callbacks.onTextDelta("返答");
+        callbacks.onDone({ stopReason: "completed" });
+        return () => {};
+      });
+      for (const question of ["質問 1", "質問 2"])
+        await useChatStore.getState().sendMessage(question);
+      expect(mockAdvanceCodexHistoryRevision).toHaveBeenCalledTimes(2);
+      const payloads = mockSendCodexAppTurn.mock.calls.map(
+        ([payload]) => payload,
+      );
+      expect(payloads[0]?.bootstrapHistory?.split("<!-- gen=")).toHaveLength(2);
+      expect(payloads[1]?.historyRevision).toBe(
+        mockAdvanceCodexHistoryRevision.mock.calls[0]?.[0].nextHistoryRevision,
+      );
+    });
+
     it("keeps the current user message out of App Server bootstrap after summarization", async () => {
       useAiSettingsStore.setState({
         settings: {
@@ -7074,6 +8936,7 @@ describe("useChatStore", () => {
         agentMode: false,
         ragEnabled: false,
       });
+      mockListMessages.mockResolvedValue(history);
       vi.mocked(contextBuilder.allocateLayerBudgets).mockReturnValueOnce({
         responseReservation: 1,
         l1: 1,
@@ -8687,6 +10550,716 @@ describe("useChatStore", () => {
         vi.mocked(chatApi.addMessage).mockReset();
         mockAgentCreateSnippet.mockReset();
       });
+      // 読み直しの並び。chatApi.listMessages は created_at の順で、同じ時刻は挿入の順（rowid）。
+      const reloadedMessages = (seed: ChatMessage[]): ChatMessage[] => {
+        const byId = new Map<string, ChatMessage>(
+          seed.map((message) => [message.id, message]),
+        );
+        for (const [sessionId, role, content, extra] of vi.mocked(
+          chatApi.addMessage,
+        ).mock.calls) {
+          if (!extra?.id) continue;
+          byId.set(extra.id, {
+            id: extra.id,
+            sessionId,
+            role: role as ChatMessage["role"],
+            content,
+            createdAt: extra.createdAt ?? "",
+            ...(extra.metadata ? { metadata: extra.metadata } : {}),
+          });
+        }
+        for (const [messageId] of vi.mocked(chatApi.deleteMessage).mock.calls)
+          byId.delete(messageId);
+        return [...byId.values()].sort((a, b) =>
+          a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0,
+        );
+      };
+
+      it("作り直しが正常に終わったときは元の返事を新しい返事に置き換える", async () => {
+        const { rows } = setupAgentTurn();
+        rows.set(msg1.id, { role: "user", content: msg1.content });
+        rows.set(msg2.id, { role: "assistant", content: msg2.content });
+        useChatStore.setState({ messages: [msg1, msg2] });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "新しい回答" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().regenerate(msg2.id);
+        const contents = useChatStore
+          .getState()
+          .messages.map((message) => message.content);
+        expect(contents).toContain("新しい回答");
+        expect(contents).not.toContain(msg2.content);
+        expect(chatApi.deleteMessage).toHaveBeenCalledWith(msg2.id);
+      });
+
+      it("作り直しが利用者の停止で終わったときは元の返事を残し、次の送信は元の返事だけを使う", async () => {
+        const { rows } = setupAgentTurn();
+        rows.set(msg1.id, { role: "user", content: msg1.content });
+        rows.set(msg2.id, { role: "assistant", content: msg2.content });
+        useChatStore.setState({ messages: [msg1, msg2] });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [
+            { type: "text", content: "途中の本文" },
+            {
+              type: "tool_use",
+              id: "tu-stop",
+              name: "unknown_probe_tool",
+              input: {},
+            },
+          ],
+          stopReason: "tool_use",
+        } as never);
+        mockSendAgentMessage.mockImplementationOnce(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          useChatStore.getState().stopGeneration();
+          throw new Error("AI_REQUEST_STOPPED_BY_USER");
+        });
+        await useChatStore.getState().regenerate(msg2.id);
+        const contents = useChatStore
+          .getState()
+          .messages.map((message) => message.content);
+        expect(contents).toContain(msg2.content);
+        expect(contents).toContain("途中の本文");
+        expect(
+          vi
+            .mocked(chatApi.addMessage)
+            .mock.calls.some(
+              (args) => args[1] === "assistant" && args[2] === "途中の本文",
+            ),
+        ).toBe(true);
+        expect(chatApi.deleteMessage).not.toHaveBeenCalledWith(msg2.id);
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "次の返事" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().sendMessage("次の質問");
+        const sent = (mockSendAgentMessage.mock.calls.at(-1)?.[0] ?? []) as {
+          role: string;
+          content: unknown;
+        }[];
+        const turns = sent.filter((message) => message.role !== "system");
+        expect(turns.map((message) => message.role)).toEqual([
+          "user",
+          "assistant",
+          "user",
+        ]);
+        expect(
+          turns.filter((message) => message.content === msg2.content),
+        ).toHaveLength(1);
+        expect(JSON.stringify(sent)).not.toContain("途中の本文");
+      });
+
+      it("書込みの出典の行がある回は、途中で止めても新しい返事に置き換える", async () => {
+        const { rows } = setupAgentTurn();
+        const user2: ChatMessage = {
+          id: "msg-3",
+          sessionId: "session-1",
+          role: "user",
+          content: "二つ目の質問",
+          createdAt: "2025-01-01T00:00:02Z",
+        };
+        const reply2: ChatMessage = {
+          id: "msg-4",
+          sessionId: "session-1",
+          role: "assistant",
+          content: "二つ目の返事",
+          createdAt: "2025-01-01T00:00:03Z",
+        };
+        const seed = [msg1, msg2, user2, reply2];
+        for (const message of seed)
+          rows.set(message.id, {
+            role: message.role,
+            content: message.content,
+          });
+        useChatStore.setState({ messages: seed });
+        const shownContents = () =>
+          useChatStore.getState().messages.map((message) => message.content);
+        mockSendAgentMessage
+          .mockImplementationOnce(async (...args: unknown[]) => {
+            const chatMessageId =
+              (args[2] as { chatMessageId?: string }).chatMessageId ?? "";
+            return {
+              blocks: [
+                { type: "text", content: "途中の本文" },
+                {
+                  type: "tool_use",
+                  id: "tool-1",
+                  name: "create_snippet",
+                  input: { title: "t" },
+                },
+              ],
+              stopReason: "tool_use",
+              agentAuthorityCapabilities: {
+                "tool-1": {
+                  capability: "cap-1",
+                  executionId: "exec-1",
+                  chatMessageId,
+                  mainOwnedProvenanceId: "prov-1",
+                },
+              },
+            } as never;
+          })
+          .mockImplementationOnce(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            useChatStore.getState().stopGeneration();
+            throw new Error("AI_REQUEST_STOPPED_BY_USER");
+          });
+        mockAgentCreateSnippet.mockResolvedValueOnce({
+          id: "snippet-1",
+          title: "t",
+        });
+
+        await useChatStore.getState().regenerate(msg2.id);
+
+        expect(chatApi.deleteMessage).toHaveBeenCalledWith(msg2.id);
+        expect(shownContents()).toEqual([
+          msg1.content,
+          "途中の本文",
+          user2.content,
+          reply2.content,
+        ]);
+        // 新しい返事は、元の返事の直後の時刻で保存される（master と同じ）。
+        const saved = vi
+          .mocked(chatApi.addMessage)
+          .mock.calls.find(
+            ([, role, content]) =>
+              role === "assistant" && content === "途中の本文",
+          );
+        expect(saved?.[3]?.createdAt).toBe("2025-01-01T00:00:01.001Z");
+        // 読み直した並びと画面は同じで、読み直した後の次の送信は新しい返事を使う。
+        const reloaded = reloadedMessages(seed);
+        expect(reloaded.map((message) => message.content)).toEqual(
+          shownContents(),
+        );
+        useChatStore.setState({ messages: reloaded });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "次の返事" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().sendMessage("次の質問");
+        const sent = (mockSendAgentMessage.mock.calls.at(-1)?.[0] ?? []) as {
+          role: string;
+          content: unknown;
+        }[];
+        expect(
+          sent
+            .filter((message) => message.role !== "system")
+            .map((message) => message.content),
+        ).toEqual([
+          msg1.content,
+          "途中の本文",
+          user2.content,
+          reply2.content,
+          "次の質問",
+        ]);
+      });
+
+      it("作り直しが出力の途中切れで終わったときは元の返事を画面と保存に残し、次の送信は元の返事だけを使う", async () => {
+        const { rows } = setupAgentTurn();
+        rows.set(msg1.id, { role: "user", content: msg1.content });
+        rows.set(msg2.id, { role: "assistant", content: msg2.content });
+        useChatStore.setState({ messages: [msg1, msg2] });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "長い本文" }],
+          stopReason: "max_tokens",
+        } as never);
+        await useChatStore.getState().regenerate(msg2.id);
+        expect(chatApi.deleteMessage).not.toHaveBeenCalledWith(msg2.id);
+        const shown = useChatStore
+          .getState()
+          .messages.map((message) => message.content);
+        expect(shown).toContain(msg2.content);
+        expect(shown).toContain("長い本文");
+        expect(
+          vi
+            .mocked(chatApi.addMessage)
+            .mock.calls.some(
+              (args) => args[1] === "assistant" && args[2] === "長い本文",
+            ),
+        ).toBe(true);
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "次の返事" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().sendMessage("次の質問");
+        const sent = (mockSendAgentMessage.mock.calls.at(-1)?.[0] ?? []) as {
+          role: string;
+          content: unknown;
+        }[];
+        const turns = sent.filter((message) => message.role !== "system");
+        expect(turns.map((message) => message.role)).toEqual([
+          "user",
+          "assistant",
+          "user",
+        ]);
+        expect(turns[1]?.content).toBe(msg2.content);
+        expect(JSON.stringify(sent)).not.toContain("長い本文");
+      });
+
+      it("途中で切れた作り直しの後に、元の返事をもう一度作り直して正常に終わると、新しい返事が元の位置に入り、途中の返事は記録として残る", async () => {
+        const { rows } = setupAgentTurn();
+        rows.set(msg1.id, { role: "user", content: msg1.content });
+        rows.set(msg2.id, { role: "assistant", content: msg2.content });
+        useChatStore.setState({ messages: [msg1, msg2] });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "途中の本文" }],
+          stopReason: "max_tokens",
+        } as never);
+        await useChatStore.getState().regenerate(msg2.id);
+        const partial = useChatStore
+          .getState()
+          .messages.find(
+            (message) =>
+              message.role === "assistant" && message.content === "途中の本文",
+          );
+        expect(partial).toBeTruthy();
+        rows.set(partial!.id, { role: "assistant", content: "途中の本文" });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "新しい回答" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().regenerate(msg2.id);
+        const contents = useChatStore
+          .getState()
+          .messages.map((message) => message.content);
+        expect(contents).not.toContain(msg2.content);
+        expect(contents).toContain("新しい回答");
+        expect(contents).toContain("途中の本文");
+        expect(chatApi.deleteMessage).toHaveBeenCalledWith(msg2.id);
+        expect(chatApi.deleteMessage).not.toHaveBeenCalledWith(partial!.id);
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "次の返事" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().sendMessage("次の質問");
+        const sent = (mockSendAgentMessage.mock.calls.at(-1)?.[0] ?? []) as {
+          role: string;
+          content: unknown;
+        }[];
+        const turns = sent.filter((message) => message.role !== "system");
+        expect(turns.map((message) => message.content)).toEqual([
+          msg1.content,
+          "新しい回答",
+          "次の質問",
+        ]);
+      });
+
+      it("元の返事が残る作り直しが途中で切れたときは、続行の釦を出さない", async () => {
+        const { rows } = setupAgentTurn();
+        rows.set(msg1.id, { role: "user", content: msg1.content });
+        rows.set(msg2.id, { role: "assistant", content: msg2.content });
+        useChatStore.setState({ messages: [msg1, msg2] });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "途中の本文" }],
+          stopReason: "max_tokens",
+        } as never);
+        await useChatStore.getState().regenerate(msg2.id);
+        expect(useChatStore.getState().agentContinuation).toBeNull();
+        expect(
+          useChatStore.getState().messages.map((message) => message.content),
+        ).toContain(msg2.content);
+      });
+
+      it("途中で切れた作り直しは、後ろに行があれば元の返事の直後に入り、元の返事を作り直すと元の位置に入る。読み直した並びと画面は同じで、読み直した後の次の送信は途中の返事を送らない", async () => {
+        const { rows } = setupAgentTurn();
+        const user2: ChatMessage = {
+          id: "msg-3",
+          sessionId: "session-1",
+          role: "user",
+          content: "二つ目の質問",
+          createdAt: "2025-01-01T00:00:02.000Z",
+        };
+        const reply2: ChatMessage = {
+          id: "msg-4",
+          sessionId: "session-1",
+          role: "assistant",
+          content: "二つ目の返事",
+          createdAt: "2025-01-01T00:00:03.000Z",
+        };
+        const seed = [msg1, msg2, user2, reply2];
+        for (const message of seed)
+          rows.set(message.id, {
+            role: message.role,
+            content: message.content,
+          });
+        useChatStore.setState({ messages: seed });
+        const shownContents = () =>
+          useChatStore.getState().messages.map((message) => message.content);
+        const expectReloadSameAsScreen = () =>
+          expect(shownContents()).toEqual(
+            reloadedMessages(seed).map((message) => message.content),
+          );
+
+        // 元の返事を作り直すと途中で切れる。後ろに行があるので、途中の返事は元の返事の直後に入る（2 回続けても同じ）。
+        for (const partialText of ["途中の本文", "途中の本文 2"]) {
+          mockSendAgentMessage.mockResolvedValueOnce({
+            blocks: [{ type: "text", content: partialText }],
+            stopReason: "max_tokens",
+          } as never);
+          await useChatStore.getState().regenerate(msg2.id);
+        }
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        expect(shownContents()).toEqual([
+          msg1.content,
+          msg2.content,
+          "途中の本文",
+          "途中の本文 2",
+          user2.content,
+          reply2.content,
+        ]);
+        expectReloadSameAsScreen();
+
+        // 正常に終わると、元の返事の位置に新しい返事が入り、途中の返事は記録として残る。
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "新しい回答" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().regenerate(msg2.id);
+        expect(chatApi.deleteMessage).toHaveBeenCalledWith(msg2.id);
+        expect(shownContents()).toEqual([
+          msg1.content,
+          "新しい回答",
+          "途中の本文",
+          "途中の本文 2",
+          user2.content,
+          reply2.content,
+        ]);
+        expectReloadSameAsScreen();
+
+        // 読み直した後の次の送信は、途中の返事を送らず、置き換えた新しい返事を使う。
+        useChatStore.setState({ messages: reloadedMessages(seed) });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "次の返事" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().sendMessage("次の質問");
+        const sent = (mockSendAgentMessage.mock.calls.at(-1)?.[0] ?? []) as {
+          role: string;
+          content: unknown;
+        }[];
+        expect(
+          sent
+            .filter((message) => message.role !== "system")
+            .map((message) => message.content),
+        ).toEqual([
+          msg1.content,
+          "新しい回答",
+          user2.content,
+          reply2.content,
+          "次の質問",
+        ]);
+      });
+
+      it("停止した作り直しは、後ろに行があれば元の返事の直後に入り、読み直した並びも同じになる", async () => {
+        const { rows } = setupAgentTurn();
+        const user2: ChatMessage = {
+          ...msg1,
+          id: "msg-3",
+          content: "二つ目の質問",
+          createdAt: "2025-01-01T00:00:02.000Z",
+        };
+        const reply2: ChatMessage = {
+          ...msg2,
+          id: "msg-4",
+          content: "二つ目の返事",
+          createdAt: "2025-01-01T00:00:03.000Z",
+        };
+        const seed = [msg1, msg2, user2, reply2];
+        for (const { id, role, content } of seed)
+          rows.set(id, { role, content });
+        useChatStore.setState({ messages: seed });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [
+            { type: "text", content: "途中の本文" },
+            {
+              type: "tool_use",
+              id: "tu-stop",
+              name: "unknown_probe_tool",
+              input: {},
+            },
+          ],
+          stopReason: "tool_use",
+        } as never);
+        mockSendAgentMessage.mockImplementationOnce(async () => {
+          await vi.waitFor(() => {
+            const { messages, streamingDraft } = useChatStore.getState();
+            expect(
+              [...messages, streamingDraft].map((item) => item?.content),
+            ).toContain("途中の本文");
+          });
+          useChatStore.getState().stopGeneration();
+          throw new Error("AI_REQUEST_STOPPED_BY_USER");
+        });
+        await useChatStore.getState().regenerate(msg2.id);
+
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        const shown = useChatStore.getState().messages;
+        expect(shown.map(({ content }) => content)).toEqual([
+          msg1.content,
+          msg2.content,
+          "途中の本文",
+          user2.content,
+          reply2.content,
+        ]);
+        expect(shown[2]!.createdAt).toBe("2025-01-01T00:00:01.500Z");
+        expect(reloadedMessages(seed).map(({ id }) => id)).toEqual(
+          shown.map(({ id }) => id),
+        );
+      });
+
+      it("旧い経路で上限（呼び出し回数）に達した作り直しも、普通に答え終わったら元の返事を置き換える", async () => {
+        const { rows } = setupAgentTurn();
+        rows.set(msg1.id, { role: "user", content: msg1.content });
+        rows.set(msg2.id, { role: "assistant", content: msg2.content });
+        useChatStore.setState({ messages: [msg1, msg2] });
+        let calls = 0;
+        let limitNotices = 0;
+        const { callLimitMessage } = getAgentControlPrompts("ja");
+        // 上限の知らせが届くまで道具を呼び続け、届いたら普通に答える。
+        mockSendAgentMessage.mockImplementation(async (messages) => {
+          calls += 1;
+          if (calls > 40) throw new Error("上限の知らせが届かない");
+          const limited = JSON.stringify(messages).includes(
+            JSON.stringify(callLimitMessage),
+          );
+          if (limited) limitNotices += 1;
+          return {
+            blocks: [
+              { type: "text", content: "上限の本文" },
+              ...(limited
+                ? []
+                : [
+                    {
+                      type: "tool_use",
+                      id: `tu-${calls}`,
+                      name: "unknown_probe_tool",
+                      input: {},
+                    },
+                  ]),
+            ],
+            stopReason: limited ? "end_turn" : "tool_use",
+          } as never;
+        });
+        onTestFinished(() => {
+          mockSendAgentMessage.mockReset();
+        });
+        await useChatStore.getState().regenerate(msg2.id);
+        expect(calls).toBeGreaterThan(1);
+        expect(limitNotices).toBe(1);
+        expect(chatApi.deleteMessage).toHaveBeenCalledWith(msg2.id);
+        const shown = useChatStore
+          .getState()
+          .messages.map((message) => message.content);
+        expect(shown).not.toContain(msg2.content);
+        expect(shown.some((content) => content.includes("上限の本文"))).toBe(
+          true,
+        );
+      });
+
+      it.each([
+        ["断り", "refusal"],
+        ["長さの上限", "max_tokens"],
+        ["内容の制限", "content_filter"],
+        ["途中の中断", "pause_turn"],
+        ["上限の後の道具の呼び出し", "tool_use"],
+      ])(
+        "普通に答え終わらない作り直し（%s）は、元の返事を残して直後に並べ、次の送信に入れない",
+        async (_, stopReason) => {
+          const { rows } = setupAgentTurn();
+          onTestFinished(() => {
+            mockSendAgentMessage.mockReset();
+          });
+          const user2: ChatMessage = {
+            ...msg1,
+            id: "msg-3",
+            content: "二つ目の質問",
+            createdAt: "2025-01-01T00:00:02.000Z",
+          };
+          const reply2: ChatMessage = {
+            ...msg2,
+            id: "msg-4",
+            content: "二つ目の返事",
+            createdAt: "2025-01-01T00:00:03.000Z",
+          };
+          const seed = [msg1, msg2, user2, reply2];
+          for (const { id, role, content } of seed)
+            rows.set(id, { role, content });
+          useChatStore.setState({ messages: seed, agentContinuation: null });
+          let calls = 0;
+          mockSendAgentMessage.mockImplementation(async () => {
+            calls += 1;
+            if (calls > 40) throw new Error("上限で止まらない");
+            return {
+              blocks: [
+                { type: "text", content: "途中の本文" },
+                ...(stopReason === "tool_use"
+                  ? [
+                      {
+                        type: "tool_use",
+                        id: `tu-${calls}`,
+                        name: "unknown_probe_tool",
+                        input: {},
+                      },
+                    ]
+                  : []),
+              ],
+              stopReason,
+            } as never;
+          });
+          await useChatStore.getState().regenerate(msg2.id);
+
+          expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+          const shown = useChatStore.getState().messages;
+          const partial = shown[2]!;
+          expect(partial.content).toContain("途中の本文");
+          expect(shown.map(({ id }) => id)).toEqual([
+            msg1.id,
+            msg2.id,
+            partial.id,
+            user2.id,
+            reply2.id,
+          ]);
+          expect(reloadedMessages(seed).map(({ id }) => id)).toEqual(
+            shown.map(({ id }) => id),
+          );
+          expect(JSON.parse(partial.metadata!)).toMatchObject(
+            stopReason === "max_tokens"
+              ? { output_truncated: true }
+              : { stop_reason: "other" },
+          );
+          expect(useChatStore.getState().agentContinuation).toBeNull();
+
+          useChatStore.setState({ messages: reloadedMessages(seed) });
+          mockSendAgentMessage.mockReset().mockResolvedValueOnce({
+            blocks: [{ type: "text", content: "次の返事" }],
+            stopReason: "end_turn",
+          } as never);
+          await useChatStore.getState().sendMessage("次の質問");
+          const sent = (mockSendAgentMessage.mock.calls.at(-1)?.[0] ?? []) as {
+            role: string;
+            content: unknown;
+          }[];
+          expect(
+            sent
+              .filter((message) => message.role !== "system")
+              .map((message) => message.content),
+          ).toEqual([
+            msg1.content,
+            msg2.content,
+            user2.content,
+            reply2.content,
+            "次の質問",
+          ]);
+        },
+      );
+
+      it.each([
+        ["断り", "refusal", null],
+        ["内容の制限", "content_filter", null],
+        ["途中の中断", "pause_turn", null],
+        ["上限の後の道具の呼び出し", "tool_use", "limit"],
+      ])(
+        "作り直しでない回が普通に答え終わらない時（%s）は、終わり方の印を付けず、続行の釦も変えない",
+        async (_, stopReason, continuation) => {
+          setupAgentTurn();
+          useChatStore.setState({ agentContinuation: null });
+          onTestFinished(() => {
+            mockSendAgentMessage.mockReset();
+          });
+          let calls = 0;
+          mockSendAgentMessage.mockImplementation(async () => {
+            calls += 1;
+            if (calls > 40) throw new Error("上限で止まらない");
+            return {
+              blocks: [
+                { type: "text", content: "途中の本文" },
+                ...(stopReason === "tool_use"
+                  ? [
+                      {
+                        type: "tool_use",
+                        id: `tu-${calls}`,
+                        name: "unknown_probe_tool",
+                        input: {},
+                      },
+                    ]
+                  : []),
+              ],
+              stopReason,
+            } as never;
+          });
+          await useChatStore.getState().sendMessage("質問");
+          const { messages, agentContinuation } = useChatStore.getState();
+          const reply = messages.at(-1)!;
+          expect(reply.role).toBe("assistant");
+          expect(reply.content).toContain("途中の本文");
+          expect(JSON.parse(reply.metadata ?? "{}")).not.toHaveProperty(
+            "stop_reason",
+          );
+          expect(agentContinuation?.reason ?? null).toBe(continuation);
+        },
+      );
+
+      it("出典に使う書き込みが済んだ作り直しは、断りで終わっても新しい返事に置き換える", async () => {
+        const { rows } = setupAgentTurn();
+        rows.set(msg1.id, { role: "user", content: msg1.content });
+        rows.set(msg2.id, { role: "assistant", content: msg2.content });
+        useChatStore.setState({ messages: [msg1, msg2] });
+        mockAgentCreateSnippet.mockResolvedValueOnce({ id: "s", title: "t" });
+        mockSendAgentMessage
+          .mockImplementationOnce(toolUseResponse("create_snippet", {}))
+          .mockResolvedValueOnce({
+            blocks: [{ type: "text", content: "断りの本文" }],
+            stopReason: "refusal",
+          } as never);
+        await useChatStore.getState().regenerate(msg2.id);
+        expect(mockAgentCreateSnippet).toHaveBeenCalledOnce();
+        expect(chatApi.deleteMessage).toHaveBeenCalledWith(msg2.id);
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "次の返事" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().sendMessage("次の質問");
+        const sent = (mockSendAgentMessage.mock.calls.at(-1)?.[0] ?? []) as {
+          role: string;
+          content: unknown;
+        }[];
+        expect(
+          sent
+            .filter((message) => message.role !== "system")
+            .map((message) => message.content),
+        ).toEqual([msg1.content, "断りの本文", "次の質問"]);
+      });
+
+      it("作り直しでない途中の返事を続行するときは、途中の返事を今と同じく送る", async () => {
+        setupAgentTurn();
+        useChatStore.setState({ messages: [msg1, msg2] });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "途中の本文" }],
+          stopReason: "max_tokens",
+        } as never);
+        await useChatStore.getState().sendMessage("次の質問");
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "続きの返事" }],
+          stopReason: "end_turn",
+        } as never);
+        await useChatStore.getState().continueAgentRun();
+        const sent = (mockSendAgentMessage.mock.calls.at(-1)?.[0] ?? []) as {
+          role: string;
+          content: unknown;
+        }[];
+        expect(
+          sent
+            .filter((message) => message.role !== "system")
+            .map((message) => message.content),
+        ).toEqual([
+          msg1.content,
+          msg2.content,
+          "次の質問",
+          "途中の本文",
+          getAgentControlPrompts("ja").continuePrompt,
+        ]);
+      });
 
       it("reserves the assistant row before create_snippet and finalizes it by UPDATE", async () => {
         const { rows, events } = setupAgentTurn();
@@ -8739,7 +11312,64 @@ describe("useChatStore", () => {
         );
       });
 
-      it("keeps the reserved row with the partial content when the turn fails after the tool", async () => {
+      it("作り直しの途中の返答は元の返答と次の発言の間に残し、元の対だけを履歴に入れる", async () => {
+        setupAgentTurn();
+        const next = makeMessage("user", "次の発言");
+        const stored = [msg1, msg2, next];
+        useChatStore.setState({ agentMode: false, messages: stored });
+        mockListMessages.mockResolvedValue(stored);
+        mockSendChatMessageStream.mockImplementationOnce(
+          async (_, _thinking, stream) => {
+            stream.onTextDelta("途中");
+            stream.onError("切断");
+            return () => {};
+          },
+        );
+        await useChatStore.getState().regenerate(msg2.id);
+        expect(mockAddMessage).toHaveBeenCalledOnce();
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
+        const reloaded = reloadedMessages(stored);
+        expect(reloaded.map((row) => row.content)).toEqual([
+          msg1.content,
+          msg2.content,
+          "途中",
+          next.content,
+        ]);
+        expect(useChatStore.getState().messages).toMatchObject(reloaded);
+        const { sendableHistory } =
+          await import("@/application/chat/chatAssistantRowReservation");
+        expect(sendableHistory(reloaded)).toEqual(stored);
+      });
+
+      it("道具の後、静止の間に失敗した回は出典の行だけを確定する", async () => {
+        const { events } = setupAgentTurn();
+        mockAgentCreateSnippet.mockResolvedValue({ id: "s", title: "t" });
+        const sent: { id?: string } = {};
+        let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
+        onTestFinished(() => lease?.release());
+        mockSendAgentMessage
+          .mockImplementationOnce(toolUseResponse("create_snippet", sent))
+          .mockImplementationOnce(async () => {
+            lease = acquireQuiescenceLease("project-load");
+            throw new Error("provider down");
+          });
+
+        await useChatStore.getState().sendMessage("スニペットを作って");
+
+        expect(events).toEqual(["add:assistant", "replace:assistant"]);
+        expect(chatApi.addMessage).toHaveBeenLastCalledWith(
+          session1.id,
+          "assistant",
+          expect.any(String),
+          expect.objectContaining({
+            id: sent.id,
+            metadata: expect.stringContaining("provider down"),
+          }),
+        );
+      });
+
+      it("道具の後で失敗した回は作者の文を保存して出典の行を確定する", async () => {
         const { rows, events } = setupAgentTurn();
         mockAgentCreateSnippet.mockResolvedValue({ id: "s", title: "t" });
         const sent: { id?: string } = {};
@@ -8750,9 +11380,18 @@ describe("useChatStore", () => {
         await useChatStore.getState().sendMessage("スニペットを作って");
 
         expect(mockAgentCreateSnippet).toHaveBeenCalledOnce();
-        // user の行は作られず、出典の assistant 行だけが残る。
-        expect(events).toEqual(["add:assistant", "replace:assistant"]);
+        expect(events).toEqual([
+          "add:assistant",
+          "add:user",
+          "replace:assistant",
+        ]);
         expect(rows.get(sent.id ?? "")?.role).toBe("assistant");
+        // 本文の無い返答は、発言として記録しない。
+        expect(
+          vi
+            .mocked(reserveChatMessageAdds)
+            .mock.lastCall![0].map(({ role }) => role),
+        ).toEqual(["user"]);
         expect(chatApi.addMessage).toHaveBeenLastCalledWith(
           session1.id,
           "assistant",
@@ -8870,6 +11509,7 @@ describe("useChatStore", () => {
           agentMode: false,
           ragEnabled: false,
         });
+        mockListMessages.mockResolvedValue(useChatStore.getState().messages);
         vi.mocked(contextBuilder.allocateLayerBudgets).mockReturnValueOnce({
           responseReservation: 1,
           l1: 1,
@@ -8921,6 +11561,7 @@ describe("useChatStore", () => {
           vi.useRealTimers();
         });
         for (const include of [false, true]) {
+          resetSavedSummaries();
           setupSummarizationTurn();
           if (include) {
             const messages = [...useChatStore.getState().messages];
@@ -9015,6 +11656,8 @@ describe("useChatStore", () => {
         expect(
           contents.some((text) => text.includes("SUMMARY-MARKER-TEXT")),
         ).toBe(true);
+        // 要約に入れた返答は、原文では送らない。
+        expect(contents).not.toContain("past-assistant-0");
         expect(contents).not.toContain("途中の本文");
         expect(
           passed.filter(
@@ -9060,6 +11703,137 @@ describe("useChatStore", () => {
         // 残り行は要約の対象外のまま、マーカーの後ろに並ぶ。
         expect(markerIndex).toBeLessThan(ids.indexOf("left-failed"));
         expect(markerIndex).toBeLessThan(ids.indexOf("left-empty"));
+      });
+
+      it("会話を開いたまま続けても、次の要約は保存済みの行だけから作る", async () => {
+        const saved = new Set<string>();
+        const rowsFrom = (name: string) =>
+          Array.from({ length: 5 }, (_, index) => [
+            makeMessage(
+              "user",
+              `${name}-user-${index}`,
+              `${name}-user-${index}`,
+            ),
+            makeMessage(
+              "assistant",
+              `${name}-assistant-${index}`,
+              `${name}-assistant-${index}`,
+            ),
+          ]).flat();
+        // 途中で失敗した返答は、DB に無いまま一覧に並ぶ。
+        const unsaved = [
+          makeMessage("user", "unsaved-user", "unsaved-user"),
+          makeMessage("assistant", "unsaved-assistant", "unsaved-assistant"),
+        ];
+        const summaries: ChatSummary[] = [];
+        vi.mocked(chatApi.listSummaries).mockImplementation(async () => [
+          ...summaries,
+        ]);
+        // DB と同じく、保存されていない行を元にした要約は残らない。
+        vi.mocked(chatApi.addSummary).mockImplementation(
+          async (sessionId, summary, sourceMessageIds) => {
+            if (!sourceMessageIds.every((id) => saved.has(id)))
+              throw new Error("FOREIGN KEY constraint failed");
+            const generation = summaries.length + 1;
+            const row: ChatSummary = {
+              id: String(generation),
+              sessionId,
+              summary,
+              sourceMessageIds,
+              tokenCount: 1,
+              generation,
+              sourceMsgCount: sourceMessageIds.length,
+              lastMsgId: sourceMessageIds.at(-1)!,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            };
+            summaries.push(row);
+            return row;
+          },
+        );
+        onTestFinished(() => {
+          vi.mocked(chatApi.listSummaries).mockResolvedValue([]);
+          vi.mocked(chatApi.addSummary).mockReset();
+        });
+        async function continueWith(name: string) {
+          const shown =
+            name === "past" ? null : useChatStore.getState().messages;
+          setupSummarizationTurn();
+          if (shown)
+            useChatStore.setState({
+              messages: [...shown, ...unsaved, ...rowsFrom(name)],
+            });
+          const rows = useChatStore
+            .getState()
+            .messages.filter(({ id }) => !/^(summary|unsaved)-/.test(id));
+          for (const { id } of rows) saved.add(id);
+          mockListMessages.mockResolvedValue(rows);
+          await useChatStore.getState().sendMessage(`${name} の質問`);
+        }
+        await continueWith("past");
+        await continueWith("later");
+        expect(
+          summaries.map(({ sourceMessageIds }) => sourceMessageIds),
+        ).toEqual([
+          expect.arrayContaining(["past-assistant-0"]),
+          expect.arrayContaining(["later-assistant-0"]),
+        ]);
+        expect(
+          useChatStore
+            .getState()
+            .messages.find(({ id }) => id === "unsaved-assistant")
+            ?.isSummarized,
+        ).toBeFalsy();
+        const calls = vi.mocked(chatApi.sendChatMessageWithThinking).mock.calls;
+        expect(calls).toHaveLength(2);
+        // 画面には要約の印が 2 つとも並び、送信には最新の 1 つだけが入る。
+        expect(
+          useChatStore
+            .getState()
+            .messages.filter(({ id }) => id.startsWith("summary-")),
+        ).toHaveLength(2);
+        expect(
+          mockSendChatMessageStream.mock.calls
+            .at(-1)![0]
+            .filter(({ content }) => content.includes("SUMMARY-MARKER-TEXT")),
+        ).toHaveLength(1);
+        // 前の要約は、行としてではなく、保存済みの要約として 1 回だけ渡す。
+        expect(
+          JSON.stringify(calls[1]![0]).split("SUMMARY-MARKER-TEXT"),
+        ).toHaveLength(2);
+      });
+
+      it.each(["元にできる保存済みの行が無い", "保存済みの行を読めない"])(
+        "%s時は要約を頼まず、そのまま送る",
+        async (name) => {
+          setupSummarizationTurn();
+          if (name.startsWith("元")) mockListMessages.mockResolvedValue([]);
+          else mockListMessages.mockRejectedValue(new Error("read failed"));
+          onTestFinished(() => {
+            vi.mocked(chatApi.sendChatMessageWithThinking).mockReset();
+          });
+          await useChatStore.getState().sendMessage("新しい質問");
+          expect(chatApi.sendChatMessageWithThinking).not.toHaveBeenCalled();
+          expect(chatApi.addSummary).not.toHaveBeenCalled();
+          const sent = mockSendChatMessageStream.mock.calls.at(-1)![0];
+          expect(
+            sent.filter(({ content }) => content.startsWith("past-assistant-")),
+          ).toHaveLength(5);
+          expect(sent.at(-1)?.content).toBe("新しい質問");
+        },
+      );
+
+      it("作り直しの回で要約しても、置き換える元の返答を送らない", async () => {
+        setupSummarizationTurn();
+        await useChatStore.getState().regenerate("past-assistant-4");
+        expect(chatApi.addSummary).toHaveBeenCalledOnce();
+        const contents = mockSendChatMessageStream.mock.calls
+          .at(-1)![0]
+          .map(({ content }) => content);
+        expect(
+          contents.filter((content) => content.includes("SUMMARY-MARKER-TEXT")),
+        ).toHaveLength(1);
+        expect(contents.at(-1)).toBe("past-user-4");
+        expect(contents).not.toContain("past-assistant-4");
       });
 
       it("does not regenerate from an earlier turn's user when the assistant row has no user before it", async () => {
@@ -9179,7 +11953,11 @@ describe("useChatStore", () => {
         rejectSecondCall(new Error("transport closed"));
         await sendPromise;
 
-        expect(events).toEqual(["add:assistant", "replace:assistant"]);
+        expect(events).toEqual([
+          "add:assistant",
+          "add:user",
+          "replace:assistant",
+        ]);
         expect(chatApi.addMessage).toHaveBeenLastCalledWith(
           session1.id,
           "assistant",
@@ -10194,6 +12972,8 @@ describe("useChatStore", () => {
 
     it("passes full message history to API with system prompt prepended", async () => {
       useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
         messages: [
           makeMessage("user", "前の質問"),
           makeMessage("assistant", "前の回答"),
@@ -10289,6 +13069,118 @@ describe("useChatStore", () => {
 
       expect(useChatStore.getState().cacheInvalidatedReason).toBeNull();
     });
+
+    it.each([
+      ["scene", null, "scene-1"],
+      ["project", null, ""],
+      ["folder", "folder-1", ""],
+      ["codex", "entry-1", ""],
+      ["snippet", "snippet-1", ""],
+    ] as const)(
+      "%s の会話を開き直した後の送信に、保存済みの要約を 1 回だけ入れる",
+      async (chatScope, scopeAnchorId, activeSceneId) => {
+        const { buildSystemPrompt } = await import("./contextBuilder");
+        vi.mocked(buildSystemPrompt).mockClear();
+        const rows = (["user", "assistant", "user", "assistant"] as const).map(
+          (role, i) => ({
+            ...makeMessage(role, i < 2 ? "畳んだ行" : "続きの行", `row-${i}`),
+            sessionId: "reopened",
+            isSummarized: i === 1 ? 1 : 0,
+            createdAt: `2026-01-01T00:00:0${i}.000Z`,
+          }),
+        );
+        const target = {
+          ...session1,
+          id: "reopened",
+          nodeId:
+            chatScope === "scene"
+              ? activeSceneId
+              : chatScope === "folder"
+                ? scopeAnchorId
+                : null,
+          codexAnchorId: chatScope === "codex" ? scopeAnchorId : null,
+          snippetAnchorId: chatScope === "snippet" ? scopeAnchorId : null,
+        };
+        vi.mocked(chatApi.getSessionForProject).mockResolvedValue(target);
+        mockListMessages.mockResolvedValue(rows);
+        vi.mocked(chatApi.listSummaries).mockResolvedValue([
+          {
+            id: "g1",
+            sessionId: "reopened",
+            summary: "保存された要約",
+            sourceMessageIds: ["row-1"],
+            sourceMsgCount: 1,
+            generation: 1,
+            createdAt: "2026-01-01T00:00:05.000Z",
+          },
+        ]);
+        const { useTreeStore } = await import("@/features/tree/treeStore");
+        const { listCodexEntriesForContext } =
+          await import("@/features/codex/api");
+        const { getSnippet } = await import("@/features/snippets/api");
+        vi.mocked(useTreeStore.getState).mockReturnValue({
+          nodes: [
+            {
+              id: "folder-1",
+              projectId: "proj-1",
+              parentId: null,
+              nodeType: "folder",
+              title: "章",
+              sortOrder: "a0",
+              synopsis: null,
+              charCount: 0,
+            },
+          ],
+          projectId: "proj-1",
+        } as never);
+        vi.mocked(listCodexEntriesForContext).mockResolvedValue([
+          {
+            id: "entry-1",
+            projectId: "proj-1",
+            name: "項目",
+            type: "character",
+            contextMode: "mentioned",
+            childrenBudget: "compact",
+          } as never,
+        ]);
+        vi.mocked(getSnippet).mockResolvedValue({
+          id: "snippet-1",
+          projectId: "proj-1",
+          title: "断片",
+          content: "{}",
+        } as never);
+        onTestFinished(() => {
+          vi.mocked(chatApi.listSummaries).mockResolvedValue([]);
+          vi.mocked(useTreeStore.getState).mockReturnValue({
+            nodes: [],
+          } as never);
+          vi.mocked(listCodexEntriesForContext).mockResolvedValue([]);
+          vi.mocked(getSnippet).mockResolvedValue(undefined);
+        });
+        useChatStore.setState({
+          agentMode: false,
+          ragEnabled: false,
+          activeSceneId,
+          chatScope,
+          scopeAnchorId,
+          activeSessionId: null,
+          sessions: [target],
+        });
+        await useChatStore.getState().selectSession("reopened");
+        mockStreamResponse("ok");
+        await useChatStore.getState().sendMessage("続き");
+
+        expect(useChatStore.getState().error).toBeNull();
+        expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+        const history = mockSendChatMessageStream.mock.calls[0]![0].filter(
+          ({ role }) => role !== "system",
+        ).map(({ content }) => content);
+        expect(history).toEqual(["畳んだ行", "続きの行", "続きの行", "続き"]);
+        expect(
+          vi.mocked(buildSystemPrompt).mock.lastCall?.[0].conversationSummary,
+        ).toBe("保存された要約");
+      },
+    );
 
     it("clears a stale badge on a non-scene (global) send where the old in-turn clear never ran", async () => {
       // 本バグの本丸: scene 以外のスコープ (project/folder/codex/snippet) は
@@ -11551,6 +14443,7 @@ describe("useChatStore", () => {
         makeMessage("user", `user-${index}`, `user-${index}`),
         makeMessage("assistant", `assistant-${index}`, `assistant-${index}`),
       ]).flat();
+      mockListMessages.mockResolvedValue(history);
       vi.mocked(contextBuilder.allocateLayerBudgets).mockReturnValueOnce({
         responseReservation: 1,
         l1: 1,
@@ -12065,6 +14958,583 @@ describe("useChatStore", () => {
       expect(result).toContain("[system]\nFRESH GLOBAL COPY");
       expect(result).not.toContain("STALE PROMPT");
       expect(result).toContain("[user]\nユーザー入力");
+    });
+
+    describe("複写と A/B の文を、実際の送信とそろえる", () => {
+      const summary = (generation: number, sources: string[]): ChatSummary => ({
+        id: String(generation),
+        sessionId: session1.id,
+        summary: `<!-- gen=${generation} source_msg_count=${sources.length} last_msg_id=a generated_at=b -->\n\n${generation} 世代目の要約`,
+        sourceMessageIds: sources,
+        sourceMsgCount: sources.length,
+        generation,
+        createdAt: `2026-01-0${generation}T00:00:00.000Z`,
+      });
+      const marker = (row: ChatSummary): ChatMessage => ({
+        ...makeMessage("assistant", row.summary, `summary-${row.id}`),
+        metadata: JSON.stringify({ summary_id: row.id }),
+      });
+      /**
+       * 3 往復と、前の会話への参照の行を持つ会話。`folded` の返答を畳み、要約の行は `after` の後ろ
+       * （無ければ最後）に置く。
+       */
+      const open = (
+        folded: string[],
+        markers: ChatMessage[] = [],
+        after?: string,
+      ) => {
+        const rows = [
+          {
+            ...makeMessage("user", "前の会話への参照", "link"),
+            role: "system" as const,
+          },
+          ...[1, 2, 3].flatMap((n) => [
+            makeMessage("user", `依頼${n}`, `u${n}`),
+            makeMessage(
+              "assistant",
+              `返答${n}<tool_call>道具${n}</tool_call>`,
+              `a${n}`,
+            ),
+          ]),
+        ].map((row) =>
+          folded.includes(row.id) ? { ...row, isSummarized: 1 } : row,
+        );
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          activeProjectId: "proj-1",
+          activeSceneId: "scene-1",
+          chatScope: "scene",
+          messages: after
+            ? rows.flatMap((row) =>
+                row.id === after ? [row, ...markers] : [row],
+              )
+            : [...rows, ...markers],
+        });
+      };
+      /** 複写の文と、続けて送った時の中身。 */
+      const copyThenSend = async (agentMode: boolean) => {
+        const before = useChatStore.getState();
+        onTestFinished(() =>
+          useChatStore.setState({
+            agentMode: before.agentMode,
+            ragEnabled: before.ragEnabled,
+          }),
+        );
+        useChatStore.setState({ agentMode, ragEnabled: false });
+        onTestFinished(() => void mockBuildSystemPrompt.mockReset());
+        mockBuildSystemPrompt.mockImplementation(({ conversationSummary }) => ({
+          prompt: `指示 ${conversationSummary ?? "要約なし"}`,
+          totalTokens: 1,
+          layers: [],
+        }));
+        const copy = await useChatStore.getState().buildPromptForCopy("続き");
+        mockStreamResponse("次の返答");
+        if (agentMode)
+          mockSendAgentMessage.mockResolvedValueOnce({
+            blocks: [{ type: "text", content: "次の返答" }],
+            stopReason: "end_turn",
+          });
+        await useChatStore.getState().sendMessage("続き");
+        const [sent] = (
+          agentMode ? mockSendAgentMessage : mockSendChatMessageStream
+        ).mock.calls.at(-1)!;
+        return {
+          copy,
+          sent: sent
+            .map(({ role, content }) => `[${role}]\n${content as string}`)
+            .join("\n\n---\n\n"),
+        };
+      };
+      const first = summary(1, ["a1"]);
+      const second = summary(2, ["a2"]);
+      const cut = {
+        ...second,
+        summary: second.summary.replace(" -->", " cut=1 -->"),
+      };
+      const save = (...rows: ChatSummary[]) => {
+        vi.mocked(chatApi.listSummaries).mockResolvedValue(rows);
+        onTestFinished(() => {
+          vi.mocked(chatApi.listSummaries).mockResolvedValue([]);
+        });
+      };
+
+      describe.each([
+        ["通常の会話", false],
+        ["Agent", true],
+      ])("%s", (_, agentMode) => {
+        it.each([
+          ["畳んでいない", [], [], [], "要約なし"],
+          ["1 回畳んで開き直した", ["a1"], [first], [], "1 世代目の要約"],
+          ["1 回畳んだまま続けた", ["a1"], [first], [marker(first)], ""],
+          [
+            "2 回畳んで開き直した",
+            ["a1", "a2"],
+            [first, second],
+            [],
+            "2 世代目の要約",
+          ],
+          [
+            "2 回畳んだまま続けた",
+            ["a1", "a2"],
+            [first, second],
+            [marker(first), marker(second)],
+            "",
+          ],
+        ])("%s会話", async (_, folded, saved, markers, inSystem) => {
+          save(...saved);
+          open(folded, markers);
+          const { copy, sent } = await copyThenSend(agentMode);
+          expect(copy).toBe(sent);
+          for (const n of [1, 2, 3])
+            expect(copy.split(`返答${n}`)).toHaveLength(
+              folded.includes(`a${n}`) ? 1 : 2,
+            );
+          expect(copy).toContain(inSystem);
+          expect(copy).not.toContain("道具");
+          // Agent の送信には、会話の system の行は入らない。
+          expect(copy.split("[system]\n前の会話への参照")).toHaveLength(
+            agentMode ? 1 : 2,
+          );
+          // 要約は、指示か本文のどちらかに 1 回だけ入る。
+          const last = saved.at(-1);
+          if (last)
+            expect(copy.split(`${last.generation} 世代目の要約`)).toHaveLength(
+              2,
+            );
+        });
+
+        it.each([
+          ["前の世代が無い", [], [first], [], "要約なし"],
+          ["前の世代がある", ["a1"], [first, second], [], first.summary],
+          [
+            "前の世代の行が一覧にある",
+            ["a1"],
+            [first, second],
+            [marker(first)],
+            "要約なし",
+          ],
+        ])(
+          "要約を保存した後、畳む前に止めた会話では、その返答を原文だけで送る：%s時",
+          async (_, folded, saved, markers, inSystem) => {
+            save(...saved);
+            open(folded, markers, "a1");
+            const { copy, sent } = await copyThenSend(agentMode);
+            expect(copy).toBe(sent);
+            expect(copy).toContain(`[system]\n指示 ${inSystem}\n`);
+            for (const n of [1, 2, 3])
+              expect(copy.split(`返答${n}`)).toHaveLength(
+                folded.includes(`a${n}`) ? 1 : 2,
+              );
+            expect(copy.split("1 世代目の要約")).toHaveLength(
+              folded.length ? 2 : 1,
+            );
+            expect(copy).not.toContain("2 世代目の要約");
+          },
+        );
+
+        it("途中で切れた要約が 3 つ続いても、送る文は変えず、外れた返答の数を記録する", async () => {
+          const cuts = [
+            summary(1, ["a1"]),
+            summary(2, ["old"]),
+            summary(3, ["a2"]),
+          ].map((row) => ({
+            ...row,
+            summary: row.summary.replace(" -->", " cut=1 -->"),
+          }));
+          save(...cuts);
+          open(["a1", "a2"]);
+          const { copy, sent } = await copyThenSend(agentMode);
+          const recorded = () =>
+            mockBuildSystemPrompt.mock.calls
+              .splice(0)
+              .map(([input]) =>
+                input.contextDecisions
+                  ?.filter(({ reason }) => reason === "missing-from-summary")
+                  .map(({ count }) => count),
+              );
+          expect(recorded()).toEqual([[1], [1]]);
+          expect(copy).toBe(sent);
+          expect(copy).toContain(
+            `[system]\n指示 ${cuts[1]!.summary}\n\n${cuts[2]!.summary}\n\n---\n\n`,
+          );
+          expect(copy).not.toMatch(/1 世代目の要約|返答[12]|missing-from/);
+
+          // 作り直しは、元の送信と同じ文を送る。
+          const reply = useChatStore.getState().messages.at(-1)!;
+          expect(reply.content).toBe("次の返答");
+          mockStreamResponse("作り直した返答");
+          if (agentMode)
+            mockSendAgentMessage.mockResolvedValueOnce({
+              blocks: [{ type: "text", content: "作り直した返答" }],
+              stopReason: "end_turn",
+            });
+          const { calls } = (
+            agentMode ? mockSendAgentMessage : mockSendChatMessageStream
+          ).mock;
+          const before = calls.length;
+          await useChatStore.getState().regenerate(reply.id);
+          expect(calls).toHaveLength(before + 1);
+          expect(
+            calls
+              .at(-1)![0]
+              .map(({ role, content }) => `[${role}]\n${content as string}`)
+              .join("\n\n---\n\n"),
+          ).toBe(sent);
+          expect(recorded()).toEqual([[1]]);
+        });
+
+        it("別の窓で捨てられた要約の元の行は、どちらにも並ぶ", async () => {
+          save();
+          open(["a1"], [marker(first)]);
+          mockListMessages.mockResolvedValue(
+            useChatStore
+              .getState()
+              .messages.filter(({ id }) => id !== "summary-1")
+              .map((row) => ({ ...row, isSummarized: 0 })),
+          );
+          const { copy, sent } = await copyThenSend(agentMode);
+          expect(copy).toBe(sent);
+          expect(copy).toContain("返答1");
+          expect(copy).not.toContain("世代目の要約");
+        });
+
+        // 要約を読む順は、複写で 1 回、送信で 2 回（要約の前と、送る直前）。複写の 1 回と送る直前は、
+        // 失敗したらもう 1 回読む。並びが足りない分は、最後の値を使う。
+        it.each([
+          {
+            name: "どの読取りも失敗する",
+            reads: [false],
+            included: ["返答1", "返答2"],
+          },
+          {
+            name: "送る直前の読取りだけ失敗する",
+            reads: [false, false, true, false],
+            included: ["返答1", "返答2"],
+          },
+          // 要約と元の行の両方を読めない時も、どちらも無いままでは送らない。画面の行の原文を送る。
+          {
+            name: "要約も保存した行も読めない",
+            reads: [false],
+            rows: "failed",
+            included: ["返答1", "返答2"],
+          },
+          {
+            name: "元の行が保存に無い",
+            reads: [false],
+            rows: "without-a1",
+            included: ["返答2"],
+          },
+          {
+            name: "読み直すと読める",
+            reads: [false, true, true, false, true],
+            included: ["1 世代目の要約", "返答2"],
+          },
+          {
+            name: "一覧に要約の行がある",
+            reads: [false],
+            markers: [marker(first)],
+            included: ["1 世代目の要約", "返答2"],
+          },
+          {
+            name: "一覧の要約の行より後ろに、畳んだ返答がある",
+            reads: [false],
+            folded: ["a1", "a2"],
+            saved: [first, second],
+            markers: [marker(first)],
+            after: "a1",
+            included: ["返答1", "返答2"],
+          },
+          {
+            name: "一覧に要約の行があり、元の行が保存に無い",
+            reads: [false],
+            markers: [marker(first)],
+            rows: "without-a1",
+            included: ["返答2"],
+          },
+          {
+            name: "一覧の要約の行が途中で切れていて、前の要約が一覧に無い",
+            reads: [false],
+            folded: ["a1", "a2"],
+            saved: [first, cut],
+            markers: [marker(cut)],
+            included: ["返答1", "返答2"],
+          },
+          {
+            name: "要約が捨てられていて、保存した行を読めない",
+            reads: [true],
+            saved: [],
+            rows: "failed",
+            included: ["返答1", "返答2"],
+          },
+          {
+            name: "捨てられた要約の行が一覧に残り、1 度目だけ読めない",
+            reads: [false, true, false, false, true],
+            saved: [],
+            markers: [marker(first)],
+            included: ["返答1", "返答2"],
+          },
+        ])(
+          "要約の読取りで、$name時",
+          async ({
+            reads,
+            folded = ["a1"],
+            saved = [first],
+            markers = [],
+            after,
+            rows: savedRows,
+            included,
+          }) => {
+            let count = 0;
+            vi.mocked(chatApi.listSummaries).mockImplementation(async () => {
+              if (reads[count++] ?? reads.at(-1)) return saved;
+              throw new Error("summaries unavailable");
+            });
+            onTestFinished(() => {
+              vi.mocked(chatApi.listSummaries).mockResolvedValue([]);
+            });
+            open(folded, markers, after);
+            const rows = useChatStore
+              .getState()
+              .messages.filter(
+                ({ id }) =>
+                  !id.startsWith("summary-") &&
+                  !(savedRows === "without-a1" && id === "a1"),
+              );
+            mockListMessages.mockImplementation(async () => {
+              if (savedRows === "failed") throw new Error("rows unavailable");
+              return rows;
+            });
+            onTestFinished(() => void mockListMessages.mockResolvedValue([]));
+            const { copy, sent } = await copyThenSend(agentMode);
+            expect(copy).toBe(sent);
+            for (const text of [
+              "返答1",
+              "返答2",
+              "1 世代目の要約",
+              "2 世代目の要約",
+            ])
+              expect(copy.split(text)).toHaveLength(
+                included.includes(text) ? 2 : 1,
+              );
+            expect(copy).toContain("返答3");
+            expect(copy).not.toContain("道具");
+            // 画面では畳んだままにする。
+            expect(
+              useChatStore.getState().messages.find(({ id }) => id === "a1"),
+            ).toMatchObject({ isSummarized: 1 });
+          },
+        );
+      });
+
+      it.each([
+        ["要約を読める", false, true],
+        ["要約を読めず、原文が窓に収まらない", true, false],
+      ])("%s時の送信", async (_, unreadable, sends) => {
+        const { settings } = useAiSettingsStore.getState();
+        onTestFinished(() => useAiSettingsStore.setState({ settings }));
+        configurePlainCaptureTurn();
+        mockCountTokens.mockImplementation((text) =>
+          Math.ceil(text.length / 4),
+        );
+        onTestFinished(() => void mockCountTokens.mockReset());
+        save(first);
+        if (unreadable)
+          vi.mocked(chatApi.listSummaries).mockRejectedValue(
+            new Error("summaries unavailable"),
+          );
+        const rows = [
+          makeMessage("user", "依頼1", "u1"),
+          {
+            ...makeMessage("assistant", "長い返答".repeat(20_000), "a1"),
+            isSummarized: 1,
+          },
+        ];
+        mockListMessages.mockResolvedValue(rows);
+        useChatStore.setState({ messages: rows });
+        mockStreamResponse("次の返答");
+        const onAccepted = vi.fn();
+        await useChatStore.getState().sendMessage("続き", undefined, {
+          _onAccepted: onAccepted,
+        });
+        expect(mockSendChatMessageStream).toHaveBeenCalledTimes(sends ? 1 : 0);
+        expect(onAccepted).toHaveBeenCalledTimes(sends ? 1 : 0);
+        const { error } = useChatStore.getState();
+        if (sends) expect(error).toBeNull();
+        else expect(error).toBe(i18next.t("chat.contextLimitExceeded"));
+      });
+
+      it("作品の会話でも、要約を読めない時は原文を 1 回だけ並べる", async () => {
+        open(["a1"]);
+        useChatStore.setState({ chatScope: "project", activeSceneId: "" });
+        // 複写の 2 回だけ読めない。文脈を組む時に読み直すと、要約が重なる。
+        let count = 0;
+        vi.mocked(chatApi.listSummaries).mockImplementation(async () => {
+          if (count++ < 2) throw new Error("summaries unavailable");
+          return [first];
+        });
+        mockListMessages.mockRejectedValue(new Error("rows unavailable"));
+        onTestFinished(() => {
+          vi.mocked(chatApi.listSummaries).mockResolvedValue([]);
+          mockListMessages.mockResolvedValue([]);
+        });
+        const { copy, sent } = await copyThenSend(false);
+        expect(copy.split("返答1")).toHaveLength(2);
+        expect(copy).not.toContain("1 世代目の要約");
+        // 続けて送る時は読めるので、要約で送る。
+        expect(sent).not.toContain("返答1");
+        expect(sent.split("1 世代目の要約")).toHaveLength(2);
+        // 文脈は、複写と送信で 1 回ずつ組む。
+        expect(mockBuildSystemPrompt).toHaveBeenCalledTimes(2);
+      });
+
+      it("送る直前に要約を読む間に止めた送信は、文脈を組まない", async () => {
+        save(first);
+        const read = deferred<ChatSummary[]>();
+        onTestFinished(() => read.resolve([first]));
+        const calls = vi.mocked(chatApi.listSummaries).mock.calls.length;
+        vi.mocked(chatApi.listSummaries)
+          .mockResolvedValueOnce([first])
+          .mockReturnValueOnce(read.promise);
+        open(["a1"]);
+        useChatStore.setState({ agentMode: false, ragEnabled: false });
+        mockBuildSystemPrompt.mockClear();
+        mockSendChatMessageStream.mockClear();
+        const sending = useChatStore.getState().sendMessage("続き");
+        await vi.waitFor(() =>
+          expect(chatApi.listSummaries).toHaveBeenCalledTimes(calls + 2),
+        );
+        useChatStore.getState().stopGeneration();
+        read.resolve([first]);
+        await sending;
+        expect(mockBuildSystemPrompt).not.toHaveBeenCalled();
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      });
+
+      /** 要約を読む間に `change` を挟んで複写する。 */
+      const copyAround = (change: () => void) => {
+        const read = deferred<ChatSummary[]>();
+        onTestFinished(() => read.resolve([]));
+        save(first);
+        vi.mocked(chatApi.listSummaries).mockReturnValueOnce(read.promise);
+        open(["a1"]);
+        const copying = useChatStore.getState().buildPromptForCopy("続き");
+        change();
+        read.resolve([first]);
+        return copying;
+      };
+
+      it.each([
+        ["別の会話に変わった", { activeSessionId: session2.id, messages: [] }],
+        ["同じ会話を読み直している", { messages: [], isLoadingMessages: true }],
+        [
+          "返答を新しく畳んだ",
+          ({ messages }: ChatState) => ({
+            messages: messages.map((row) =>
+              row.id === "a2" ? { ...row, isSummarized: 1 } : row,
+            ),
+          }),
+        ],
+      ])("要約を読む間に%s時は、文を作らない", async (_, change) => {
+        onTestFinished(() =>
+          useChatStore.setState({ isLoadingMessages: false }),
+        );
+        await expect(
+          copyAround(() => useChatStore.setState(change)),
+        ).rejects.toThrow();
+        expect(mockBuildSystemPrompt).not.toHaveBeenCalled();
+      });
+
+      it("会話を読み込んでいる間は、文を作らない", async () => {
+        open([]);
+        useChatStore.setState({ messages: [], isLoadingMessages: true });
+        onTestFinished(() =>
+          useChatStore.setState({ isLoadingMessages: false }),
+        );
+        await expect(
+          useChatStore.getState().buildPromptForCopy("続き"),
+        ).rejects.toThrow();
+      });
+
+      it("要約を読む間に削除した行は外し、送った行は足さず、今の本文を並べる", async () => {
+        const copy = await copyAround(() =>
+          useChatStore.setState(({ messages }) => ({
+            messages: [
+              ...messages
+                .filter(({ id }) => id !== "a2")
+                .map((row) =>
+                  row.id === "a3" ? { ...row, content: "返答3の続き" } : row,
+                ),
+              makeMessage("user", "続き", "sent"),
+            ],
+          })),
+        );
+        expect(copy).not.toContain("返答2");
+        expect(copy).toContain("返答3の続き");
+        expect(copy.split("[user]\n続き")).toHaveLength(2);
+      });
+
+      it.each([
+        ["畳んでいない会話", [], false, 1],
+        ["公開の検索", ["a1"], true, 0],
+      ])(
+        "%sでは、複写のための読取りを足さない",
+        async (_, folded, ragEnabled, reads) => {
+          const { agentMode, ragEnabled: previous } = useChatStore.getState();
+          const { settings } = useAiSettingsStore.getState();
+          onTestFinished(() => {
+            useChatStore.setState({ agentMode, ragEnabled: previous });
+            useAiSettingsStore.setState({ settings });
+          });
+          useAiSettingsStore.setState({
+            settings: { ...DEFAULT_AI_SETTINGS, provider: "openrouter" },
+          });
+          open(folded);
+          useChatStore.setState({ agentMode: false, ragEnabled });
+          await useChatStore.getState().buildPromptForCopy("続き");
+          // 場面の会話の文脈を組む時の 1 回だけ。
+          expect(chatApi.listSummaries).toHaveBeenCalledTimes(reads);
+          expect(mockListMessages).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    it("公開の検索の複写は、文脈を組めなくても、今の入力だけの文を作る", async () => {
+      const before = useChatStore.getState();
+      const { settings } = useAiSettingsStore.getState();
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      onTestFinished(() => {
+        log.mockRestore();
+        useAiSettingsStore.setState({ settings });
+        useChatStore.setState({
+          agentMode: before.agentMode,
+          ragEnabled: before.ragEnabled,
+          messages: [],
+        });
+      });
+      useAiSettingsStore.setState({
+        settings: { ...DEFAULT_AI_SETTINGS, provider: "openrouter" },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        activeProjectId: "proj-1",
+        agentMode: false,
+        ragEnabled: true,
+        messages: [
+          { ...makeMessage("assistant", "前の返答", "a1"), isSummarized: 1 },
+        ],
+      });
+      mockGetSessionForProject.mockRejectedValueOnce(
+        new Error("planning failed"),
+      );
+      expect(await useChatStore.getState().buildPromptForCopy("続き")).toBe(
+        "[user]\n続き",
+      );
+      expect(log).toHaveBeenCalledWith(
+        "[buildPromptForCopy] context fetch failed:",
+        expect.objectContaining({ message: "planning failed" }),
+      );
     });
 
     it("buildPromptForCopy never falls back to stale state after planning fails", async () => {

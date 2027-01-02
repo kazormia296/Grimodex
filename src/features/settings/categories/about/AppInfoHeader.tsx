@@ -21,8 +21,6 @@ const GITHUB_URL = "https://github.com/kazormia296/Grimodex";
 export function AppInfoHeader() {
   const { t, i18n } = useTranslation();
   const [version, setVersion] = useState<string | null>(null);
-  // ライセンス機構の有無 (ライセンス認証設計書 §9.1)。リリースビルドの
-  // feature 指定ミスを目視確認できるようにする。
   const licensingEnabled = useLicenseStore((s) => s.licensingEnabled);
   // 更新ボタンは phase / availableVersion に応じて表示・動作を切り替える
   // (更新を確認 → 今すぐ更新 → ダウンロード中… → 再起動して更新)。
@@ -121,11 +119,11 @@ export function AppInfoHeader() {
             <span className="inline-block whitespace-nowrap rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
               Proprietary
             </span>
-            <span className="inline-block whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-[10px]">
-              {licensingEnabled
-                ? t("settings.about.licensingEnabled")
-                : t("settings.about.licensingDisabled")}
-            </span>
+            {licensingEnabled && (
+              <span className="inline-block whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-[10px]">
+                {t("settings.about.licensingEnabled")}
+              </span>
+            )}
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">

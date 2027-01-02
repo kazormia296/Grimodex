@@ -1,7 +1,15 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
+import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm";
+import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { CreateProjectDialog } from "./CreateProjectDialog";
 
 vi.mock("react-i18next", () => ({
@@ -309,5 +317,51 @@ describe("CreateProjectDialog", () => {
         expect.objectContaining({ title: "No Lapse", timelapseEnabled: false }),
       );
     });
+  });
+
+  it.each([
+    ["断ると作らず、入力を残して開いたままにする", false],
+    ["了承すると止めてから作る", true],
+  ] as const)("生成中の応答があれば確認する: %s", async (_label, accept) => {
+    const stop = vi.fn();
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+    registerActiveTurnStopper({ isActive: () => true, stop });
+    try {
+      render(
+        <CreateProjectDialog
+          open
+          onClose={onClose}
+          projects={sampleProjects}
+          defaultSourceProjectId="proj-a"
+          onCreate={onCreate}
+        />,
+      );
+      fireEvent.change(screen.getByTestId("project-title-input"), {
+        target: { value: "Volume 2" },
+      });
+      fireEvent.click(screen.getByTestId("project-create-submit"));
+      const request = useChatStopConfirmStore.getState().request;
+      expect(request?.kind).toBe("switch");
+      expect(onCreate).not.toHaveBeenCalled();
+      act(() => request?.answer(accept));
+      if (accept) {
+        await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+        expect(onCreate).toHaveBeenCalledOnce();
+        expect(stop).toHaveBeenCalledExactlyOnceWith("project_switch");
+      } else {
+        await waitFor(() =>
+          expect(screen.getByTestId("project-create-submit")).toBeEnabled(),
+        );
+        expect(screen.getByTestId("project-title-input")).toHaveValue(
+          "Volume 2",
+        );
+        expect(onCreate).not.toHaveBeenCalled();
+        expect(onClose).not.toHaveBeenCalled();
+        expect(stop).not.toHaveBeenCalled();
+      }
+    } finally {
+      registerActiveTurnStopper({ isActive: () => false, stop: vi.fn() });
+    }
   });
 });

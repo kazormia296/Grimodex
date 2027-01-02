@@ -59,6 +59,8 @@ DevTools の Console / Network / Performance タブと Electron main process の
 ### 4.2 リッチ機能
 
 - [ ] ルビ（Ruby）: 挿入 / 解除 / 範囲選択挿入
+- [ ] ルビの右クリック: Codex の項目名の上で「ルビを付ける」、ルビの上で「ルビを外す」（縦書きでも）
+- [ ] 自動ルビ: 設定 ON、IME（確定・連続変換・ライブ変換）で項目名を打ち、初出にだけ付く / 続けて打っても変換が途切れない / 取り消し 1 回で外れる
 - [ ] 圏点（EmphasisDots）
 - [ ] シーン区切り (SceneBreakNode)
 - [ ] Beat ノード挿入、Inline Synopsis 編集
@@ -332,10 +334,12 @@ DevTools の Console / Network / Performance タブと Electron main process の
       「全作品」では `--project` の代わりに `--all-projects` が入る
 - [ ] **Electron standalone path**: UI がコピーした `command` / `args` をそのまま MCP client で
       起動し、`initialize` + `tools/list` が成功する。product sidecar は
-      `pnpm mcp:build:release`（`licensing` feature 有効）の成果物である
-- [ ] **license authority parity**: Electron の activation / trial 状態と sidecar の write gate が
-      同じ `<userData>/license.json` を参照する。expired / stale / revoked では read は成功し、
-      write は拒否される
+      `pnpm mcp:build:release`（`licensing` feature なし）の成果物である
+- [ ] **配布の sidecar の書き込み**: `<userData>/license.json` の状態（ファイルなし / expired /
+      stale / revoked）によらず、read と write が成功する（`--readonly` と AI ポリシーの制限は別）
+- [ ] **license authority parity**（`licensing` feature を付けた build だけの確認）: Electron の
+      activation / trial 状態と sidecar の write gate が同じ `<userData>/license.json` を参照する。
+      expired / stale / revoked では read は成功し、write は拒否される
 - [ ] **プロジェクトスコープ（既定=pinned）**: `list_projects` が bound 1 件のみ返す。
       `select_project` は pinned error（他作品の id/title を漏らさない）
 - [ ] **`--all-projects`（ローカル/信頼用）**: `list_projects` が全作品を列挙し、

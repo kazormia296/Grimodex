@@ -8,7 +8,14 @@
 // - 保存した本文とビートの文字列が、そのまま列に入り、読み戻せる（土台と一致する）。
 //
 // 実の addon が要るので `vitest.electron-native.config.ts` だけが流す。
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -20,12 +27,14 @@ import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
+  userData: "",
 }));
 
 vi.mock("electron", () => ({
   app: {
     getVersion: () => "0.0.0-test",
-    getPath: () => os.tmpdir(),
+    getPath: (name: string) =>
+      name === "userData" ? mocks.userData : os.tmpdir(),
     getGPUFeatureStatus: () => ({}),
   },
   dialog: { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() },
@@ -77,6 +86,7 @@ const { Backend: NativeBackend } = require(ADDON) as {
 };
 const backends: NapiBackendLike[] = [];
 const roots: string[] = [];
+const mounts: { disposeAll: () => Promise<void> }[] = [];
 
 afterAll(async () => {
   // 保存の後の言及の走査を待ってから閉じる。閉じた後に走ると失敗の記録が出て、
@@ -86,6 +96,7 @@ afterAll(async () => {
   }>("@/lib/quiescenceProviders");
   await flushQuiescenceProviderStage("scoped-mutations");
   delete (globalThis as Record<string, unknown>).window;
+  for (const mount of mounts) await mount.disposeAll();
   for (const backend of backends) {
     const wire = await backend.shutdownWorkspaceLifecycle!();
     expect(JSON.parse(wire).status).toBe("closed");
@@ -148,6 +159,7 @@ async function openSampleScene() {
   roots.push(root);
   const appData = path.join(realpathSync(root), "app-data");
   mkdirSync(appData, { recursive: true });
+  mocks.userData = appData;
 
   mocks.handlers.clear();
   const backend = new NativeBackend(appData);
@@ -155,12 +167,21 @@ async function openSampleScene() {
   const { createProfileEgressGate } = await import("./profileEgress.js");
   const { registerEventBus } = await import("./events.js");
   const { registerIpcRouter } = await import("./ipc.js");
+  const { createExternalMountManager } = await import("./externalMount.js");
+  const { getDefaultProfileDataGuard } =
+    await import("./profileDataGuardDefault.js");
   const { IPC } = await import("../shared/ipcContract.js");
   const gate = await createProfileEgressGate(backend);
   registerEventBus(backend, undefined, gate);
+  // 監視の通知は画面へ配らない（保存の順だけを見る）。
+  const mount = createExternalMountManager(() => undefined, {
+    profileDataGuard: getDefaultProfileDataGuard(),
+    isProfileRestricted: () => gate.restricted || gate.unavailable,
+  });
+  mounts.push(mount);
   registerIpcRouter(
     backend,
-    {} as never,
+    mount.handlers as never,
     undefined,
     undefined,
     { active: false } as never,
@@ -369,5 +390,91 @@ describe("saving a scene body after a date change (real Main and N-API)", () => 
       /conflict/,
     );
     expect((await read()).content).toBe(outside.contentJson);
+  });
+});
+
+describe("saving a scene linked to an external file (real Main and N-API)", () => {
+  it("writes the file only after the body is saved at the current version", async () => {
+    const w = await openSampleScene();
+    const folder = mkdtempSync(path.join(os.tmpdir(), "grimodex-linked-"));
+    roots.push(folder);
+    const external = realpathSync(folder);
+    const file = path.join(external, "scene.md");
+    writeFileSync(file, "opened\n");
+    ok(
+      await w.route("external_mount_register", {
+        rootId: "linked",
+        path: external,
+        label: "novel",
+      }),
+    );
+    const sourceUri = "external-root://linked/scene.md";
+    await w.updateNode(w.sceneId, { sourceUri });
+    const { useTreeStore } = await load<{
+      useTreeStore: {
+        getState: () => object;
+        setState: (state: object) => void;
+      };
+    }>("@/features/tree/treeStore");
+    const { rememberDiskContent } = await load<{
+      rememberDiskContent: (id: string, uri: string, text: string) => void;
+    }>("@/features/external-mount/diskContentBaseline");
+    const { useExternalRootStore } = await load<{
+      useExternalRootStore: {
+        getState: () => { conflicts: { incomingContent: string }[] };
+      };
+    }>("@/features/external-mount/externalRootStore");
+    const writeBack = await load<{
+      hasPendingWriteBack: (id: string) => boolean;
+      flushAllWriteBacksStrict: () => Promise<void>;
+      _resetWriteBackTimers: () => void;
+    }>("@/features/external-mount/writeBack");
+    const before = useTreeStore.getState();
+    useTreeStore.setState({
+      projectId: w.projectId,
+      nodes: [
+        {
+          id: w.sceneId,
+          projectId: w.projectId,
+          nodeType: "scene",
+          title: "scene",
+          sourceUri,
+        },
+      ],
+    });
+    rememberDiskContent(w.sceneId, sourceUri, "opened\n");
+    const read = () => w.loadSceneFull(w.sceneId);
+    const save = (text: string, from: { version: number }) =>
+      w.persistSceneBody(w.sceneId, body(text), {
+        baseVersion: from.version,
+        unplacedBeatsDoc: "[]",
+        writer: "editor-autosave",
+      });
+    try {
+      const opened = await read();
+      await save("saved elsewhere", opened);
+      await writeBack.flushAllWriteBacksStrict();
+      expect(readFileSync(file, "utf8").trim()).toBe("saved elsewhere");
+
+      const current = await read();
+      await expect(save("draft", opened)).rejects.toThrow(
+        /scene content conflict/,
+      );
+      expect(await read()).toEqual(current);
+      expect(writeBack.hasPendingWriteBack(w.sceneId)).toBe(false);
+      expect(readFileSync(file, "utf8").trim()).toBe("saved elsewhere");
+
+      writeFileSync(file, "changed outside\n");
+      const saved = await save("draft", current);
+      expect((await read()).content).toBe(saved.contentJson);
+      await expect(writeBack.flushAllWriteBacksStrict()).rejects.toThrow();
+      expect(readFileSync(file, "utf8")).toBe("changed outside\n");
+      expect(useExternalRootStore.getState().conflicts).toMatchObject([
+        { sceneId: w.sceneId, incomingContent: "changed outside\n" },
+      ]);
+    } finally {
+      writeBack._resetWriteBackTimers();
+      useTreeStore.setState(before);
+    }
   });
 });

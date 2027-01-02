@@ -17,12 +17,15 @@ import {
   type EditorInstanceId,
 } from "@/features/editor/document/documentKey";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
+import { captureReload } from "./document/reloadGuard";
 import { rootCause } from "@/lib/debugLog";
 
 interface Props {
   nodeId: string;
   documentKey?: DocumentKey | null;
   editorInstanceId?: EditorInstanceId;
+  /** 場面は本文と未配置ビートを 1 本の帯で扱うので、文を分ける。 */
+  isScene?: boolean;
   /** false を返すと帯を残す（本文の読み直しを頼んだ時は、読込みの成功が帯を外す）。 */
   onKeepMine?: () => void | Promise<void | false>;
   onReload?: () => void | Promise<void>;
@@ -31,6 +34,7 @@ interface Props {
 export function ExternalEditConflictBanner({
   nodeId,
   documentKey,
+  isScene,
   onKeepMine,
   onReload,
 }: Props) {
@@ -59,13 +63,19 @@ export function ExternalEditConflictBanner({
 
   const handleReload = async () => {
     if (guardInlineAiPending()) return;
+    // onReload 自体の待ちも、押した後に打てる時間に含める。
+    const consent =
+      documentKey && captureReload(documentKey, undefined, "reload");
+    if (documentKey && !consent) return;
     setResolving(true);
     try {
       await onReload?.();
+      const nonce = useExternalWriteStore.getState().reloadNonce[stateKey] ?? 0;
+      if (consent && !consent(nonce + 1)) return;
       // Reload completion is owned by the document surface. It clears dirty
       // and the conflict only after persisted content was actually applied;
       // doing so here would turn a failed/asynchronous reload into data loss.
-      bumpReloadNonce(document);
+      bumpReloadNonce(document, "user");
     } catch (error) {
       notifyResolveFailure(error);
     } finally {
@@ -76,9 +86,10 @@ export function ExternalEditConflictBanner({
   // 保持が止まった時の知らせ。帯の文が替わった時は、帯（role="alert"）が自分で読まれる。
   const notifyKeepInterrupted = () => {
     if (!useExternalWriteStore.getState().conflicts.includes(conflict)) return;
-    toast.error(t("externalWrite.conflictBody"), {
-      id: `keep-interrupted:${stateKey}`,
-    });
+    const body = isScene
+      ? t("externalWrite.sceneConflictBody")
+      : t("externalWrite.conflictBody");
+    toast.error(body, { id: `keep-interrupted:${stateKey}` });
   };
 
   const handleKeep = async () => {
@@ -107,7 +118,9 @@ export function ExternalEditConflictBanner({
       <p className="flex-1 text-amber-950 dark:text-amber-100">
         {conflict.opType === RETIRED_SAVE_OP_TYPE
           ? t("externalWrite.retiredSaveBody")
-          : t("externalWrite.conflictBody")}
+          : isScene
+            ? t("externalWrite.sceneConflictBody")
+            : t("externalWrite.conflictBody")}
       </p>
       <div className="flex shrink-0 gap-2">
         <button

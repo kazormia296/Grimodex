@@ -2,6 +2,12 @@ import type { JSONContent } from "@tiptap/core";
 import { awaitPendingEditorWrites } from "@/lib/editorQuiescence";
 import { getCodexEntry } from "./api";
 import { copiedContextSettings } from "./copiedContextSettings";
+import { detailAliases } from "./components/detailAliases";
+import {
+  parseReadingColumn,
+  serializeReadings,
+  surfacesForEntry,
+} from "./reading";
 import { captureEntryCopy } from "./entryCopySources";
 import { isEntryContextModeUnsaved } from "./entryExclusion";
 import {
@@ -113,6 +119,49 @@ function duplicateSummary(value: string | null) {
     : JSON.stringify({ type: "doc", content });
 }
 
+/**
+ * 写しの別名・除外別名の列。別名の読み方は詳細の画面と同じ detailAliases に従う。
+ * 読めない列（配列でない、壊れた JSON、オブジェクト・null の混在）は、そのまま渡して
+ * 作成を native に断らせる。文字だけの列は、そのまま渡す。数値・真偽値が混じる列は、
+ * 画面に出ている文字として写す（元の項目は変えない）。
+ */
+function duplicateAliasColumn(
+  raw: string | null | undefined,
+): string | undefined {
+  if (raw == null) return undefined;
+  // 文字列でない値は、詳細の画面の読み方の対象外なので、そのまま渡す（従来どおり）。
+  if (typeof raw !== "string") return raw;
+  const { values, labels } = detailAliases(raw);
+  if (values === null || values.every((value) => typeof value === "string")) {
+    return raw;
+  }
+  return JSON.stringify(labels);
+}
+
+/**
+ * 写しの読みの列。写しに実際にある別名の表記の読みだけを写す。名前は「… (copy)」に
+ * 変わるので、元の名前の読みは写さない。別名の列が読めない時は写しが作られないので、
+ * 読みの列はそのまま渡す。読みの列が読めない時も、そのまま渡す（native は読みの列の
+ * 形を確かめず、保存された文字列として扱う）。
+ */
+function duplicateReadingsColumn(
+  raw: string | null | undefined,
+  aliasRaw: string | null | undefined,
+): string | undefined {
+  if (raw == null) return undefined;
+  const column = parseReadingColumn(raw);
+  const { values, labels } = detailAliases(aliasRaw);
+  if (!column || values === null) return raw;
+  const copied: Record<string, string[]> = Object.create(null);
+  for (const surface of surfacesForEntry(null, labels)) {
+    if (Object.hasOwn(column.readings, surface)) {
+      copied[surface] = column.readings[surface];
+    }
+  }
+  const serialized = serializeReadings(copied);
+  return serialized === "{}" ? undefined : serialized;
+}
+
 export async function buildDuplicateCodexEntry(projectId: string, id: string) {
   const copy = captureEntryCopy(id);
   const refuse = () => new DuplicateSourceUnsettledError(id, copy.reason());
@@ -156,8 +205,9 @@ export async function buildDuplicateCodexEntry(projectId: string, id: string) {
     type: entry.type,
     name: `${entry.name} (copy)`,
     summary: duplicateSummary(entry.summary),
-    aliases: entry.aliases ?? undefined,
-    excludedAliases: entry.excludedAliases ?? undefined,
+    aliases: duplicateAliasColumn(entry.aliases),
+    excludedAliases: duplicateAliasColumn(entry.excludedAliases),
+    readings: duplicateReadingsColumn(entry.readings, entry.aliases),
     ...copiedContextSettings(entry, phases),
   };
 }

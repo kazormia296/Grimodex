@@ -18,6 +18,7 @@ import {
 } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { CodexContextReadError } from "../codexContextReadError";
+import type { TurnContextRequest } from "../turnContextRequest";
 
 export { CodexContextReadError };
 
@@ -92,8 +93,13 @@ export async function defaultCodexContextSnapshot(
   return { entries, phases };
 }
 
+type VisibilityEntry = Pick<
+  CodexContextEntry,
+  "id" | "summary" | "content" | "contextMode"
+>;
+
 export function resolveCodexContextRows(
-  entries: CodexContextEntry[],
+  entries: VisibilityEntry[],
   phases: CodexEntryPhase[],
   anchor: TemporalAnchor,
   { sceneTimeIndex, resolutionMode }: TemporalResolution,
@@ -151,35 +157,105 @@ export function recordCodexContextModes(
   return reads;
 }
 
+type VisibilitySnapshot = TemporalResolution & {
+  entries: VisibilityEntry[];
+  phases: CodexEntryPhase[];
+};
+
+// 送信時も準備と同じ起点と、実際に文脈に使った段階を照合する。
+export const chatCodexChecks = new WeakMap<
+  TurnContextRequest,
+  {
+    explicitCodexIds: ReadonlySet<string>;
+    checkChatCodex: (snapshot: VisibilitySnapshot) => {
+      excluded: Set<string>;
+      manualOnly: Set<string>;
+    };
+  }
+>();
+
 export function recheckCodexContextModes(
-  projectId: string,
+  request: TurnContextRequest,
   reads: ReadonlyMap<string, ReadonlySet<string>>,
   anchor: TemporalAnchor,
   deps: CodexContextReadDeps,
+  explicitIds: ReadonlySet<string>,
+  bodyIds?: ReadonlySet<string>,
 ): Promise<void> {
+  const { projectId } = request;
+  const bodyReads = new Map<string, ReadonlySet<string>>();
+  for (const id of bodyIds ?? []) bodyReads.set(id, new Set());
+  // 項目の会話では、最新の段階を本文の起点に要求しない。
+  const sceneId =
+    "activeSceneId" in request ? request.activeSceneId.trim() : "";
+  const bodyAnchor: TemporalAnchor = sceneId
+    ? { kind: "scene", sceneId }
+    : { kind: "base" };
+  const check = (
+    snapshot: VisibilitySnapshot,
+    at: TemporalAnchor,
+    expectedModes: ReadonlyMap<string, ReadonlySet<string>>,
+  ) => {
+    const { entries, phases } = snapshot;
+    const { resolvedById } = resolveCodexContextRows(
+      entries,
+      phases,
+      at,
+      snapshot,
+    );
+    const excluded = new Set<string>();
+    const manualOnly = new Set<string>();
+    for (const entry of entries) {
+      const expected = expectedModes.get(entry.id);
+      if (!expected) continue;
+      const state = resolvedById.get(entry.id);
+      const mode = (state ?? entry).contextMode;
+      if (isCodexContextModeHiddenFromAi(mode)) excluded.add(entry.id);
+      if (mode === "suppress") manualOnly.add(entry.id);
+      if (!expected.size) continue;
+      const applied = new Set(state?.appliedPhaseIds);
+      for (const id of expected) {
+        if (!applied.has(id)) excluded.add(entry.id);
+      }
+    }
+    return { excluded, manualOnly };
+  };
+  const checkAll = (snapshot: VisibilitySnapshot) => {
+    const result = check(snapshot, anchor, reads);
+    if (bodyReads.size) {
+      const body = check(snapshot, bodyAnchor, bodyReads);
+      for (const id of body.excluded) result.excluded.add(id);
+    }
+    return result;
+  };
   return rereadCodexContext(async () => {
     const { entries, phases } = await deps.listCodexContextSnapshot(projectId);
     if (entries.some((entry) => entry.projectId !== projectId)) {
       throw new CodexContextReadError();
     }
-    const { resolvedById: resolved } = resolveCodexContextRows(
-      toCodexContextIndexEntries(entries),
+    const prepared = checkAll({
+      entries: toCodexContextIndexEntries(entries),
       phases,
-      anchor,
-      deps.getTemporalResolution(projectId),
-    );
-    for (const entry of entries) {
-      const expected = reads.get(entry.id);
-      if (!expected) continue;
-      const state = resolved.get(entry.id);
-      if (isCodexContextModeHiddenFromAi((state ?? entry).contextMode)) {
-        throw new CodexContextReadError();
-      }
-      if (!expected.size) continue;
-      const applied = new Set(state?.appliedPhaseIds);
-      for (const id of expected) {
-        if (!applied.has(id)) throw new CodexContextReadError();
-      }
+      ...deps.getTemporalResolution(projectId),
+    });
+    if (prepared.excluded.size) throw new CodexContextReadError();
+    if (request.purpose === "send") {
+      chatCodexChecks.set(request, {
+        explicitCodexIds: explicitIds,
+        checkChatCodex(snapshot) {
+          if (
+            snapshot.entries.some(
+              ({ id }) => !reads.has(id) && !bodyReads.has(id),
+            )
+          )
+            throw new CodexContextReadError();
+          const { excluded, manualOnly } = checkAll(snapshot);
+          for (const id of manualOnly)
+            if (prepared.manualOnly.has(id) || explicitIds.has(id))
+              manualOnly.delete(id);
+          return { excluded, manualOnly };
+        },
+      });
     }
   });
 }

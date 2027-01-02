@@ -1,5 +1,10 @@
 import {
+  HOLD_EVENT_STICKIES,
   MASTRA_AGENT_TURN_ANSWER_TEXT_UTF16_MAX,
+  RESERVE_REPLY_ROW,
+  type HoldEventStickiesArgs,
+  type MastraAgentTurnScreenRequestName,
+  type ReserveReplyRowArgs,
   type MastraAgentTurnAnswerRequest,
   type MastraAgentTurnQuestionPayload,
   type MastraAgentTurnQuestionToolName,
@@ -17,6 +22,11 @@ import {
 
 type AskUserContext = Parameters<typeof createAskUserToolHandler>[0];
 type TurnAuthorityCheck = () => void;
+/** 出典に使う返答の行を用意する。用意できなければ失敗の結果を返し、回が無効なら投げる。 */
+export type ReserveReplyRow = (
+  tool: ReserveReplyRowArgs["tool"],
+  toolCallId: string,
+) => Promise<{ readonly error?: string } | null>;
 type DisplayScope = { projectId: string; currentSceneId: string | null };
 type HandlerResult = Pick<
   MastraAgentTurnUiToolResult,
@@ -62,6 +72,21 @@ function errorResult(
     summary: message,
     tokensUsed: 0,
     error: message,
+  };
+}
+
+/** Main から画面への依頼の返事。成功か失敗の文だけを返す。 */
+function screenResult(
+  question: MastraAgentTurnQuestionPayload,
+  error: string | undefined,
+): MastraAgentTurnUiToolResult {
+  return {
+    toolCallId: question.toolCallId,
+    name: question.toolName,
+    content: null,
+    summary: "",
+    tokensUsed: 0,
+    ...(error ? { error: fitAnswerText(error) } : {}),
   };
 }
 
@@ -126,7 +151,9 @@ function isRecordWithUndoId(value: unknown): value is { undoId: string } {
 async function loadHandler(
   name: Exclude<
     MastraAgentTurnQuestionToolName,
-    "apply_ai_tree_plan" | "propose_scene_body"
+    | "apply_ai_tree_plan"
+    | "propose_scene_body"
+    | MastraAgentTurnScreenRequestName
   >,
   askUserContext: AskUserContext,
   scope?: DisplayScope,
@@ -191,6 +218,7 @@ export async function registerMastraAgentTurnResponder(
   askUserContext: AskUserContext,
   scope?: DisplayScope,
   isSessionVisible: () => boolean = () => true,
+  reserveReplyRow?: ReserveReplyRow,
 ): Promise<() => void> {
   let active = true;
   let uiOperationLimit: UiOperationLimit | null = null;
@@ -210,6 +238,34 @@ export async function registerMastraAgentTurnResponder(
       assertTurnAuthority();
     } catch {
       return sendAnswer(question, "authority-revoked");
+    }
+
+    if (question.toolName === RESERVE_REPLY_ROW) {
+      if (!reserveReplyRow)
+        return sendAnswer(question, screenResult(question, "unavailable"));
+      let failed: Awaited<ReturnType<ReserveReplyRow>>;
+      try {
+        failed = await reserveReplyRow(
+          (question.args as unknown as ReserveReplyRowArgs).tool,
+          question.toolCallId,
+        );
+      } catch {
+        return sendAnswer(question, "authority-revoked");
+      }
+      return sendAnswer(question, screenResult(question, failed?.error));
+    }
+
+    if (question.toolName === HOLD_EVENT_STICKIES) {
+      const { eventId } = question.args as unknown as HoldEventStickiesArgs;
+      let error: string | undefined;
+      try {
+        if (!scope) throw new Error("Missing turn scope");
+        const { holdEventStickies } = await import("./mastraWriteCompletion");
+        await holdEventStickies(turnId, scope.projectId, eventId);
+      } catch {
+        error = "the sticky notes of the event could not be kept for undo";
+      }
+      return sendAnswer(question, screenResult(question, error));
     }
 
     const uiOperation = isUiOperationTool(question.toolName);

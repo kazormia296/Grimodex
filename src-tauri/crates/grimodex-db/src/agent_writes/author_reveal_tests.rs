@@ -736,6 +736,10 @@ src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:"SELECT reveal_scene_i
 src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:assert_eq!(rows[0]["@"], result.new_id);
 src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:assert_eq!(rows[1]["@"], "next");
 src-tauri/crates/grimodex-db/src/trash_bin/tests/links.rs:"SELECT count(*) FROM events WHERE @ IS NOT NULL"
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links/undo.rs:INSERT INTO events(id,project_id,reveal_scene_id,@) VALUES('e','default-project','s','s');
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links/undo.rs:"SELECT count(*) FROM events WHERE reveal_scene_id='s' AND @='s' AND version=1",
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links/undo.rs:INSERT INTO events(id,project_id,reveal_scene_id,@) VALUES('e','default-project','s','s');
+src-tauri/crates/grimodex-db/src/trash_bin/tests/links/undo.rs:assert_eq!(count(&db, "SELECT count(*) FROM events WHERE @ IS NULL AND reveal_scene_id='s'")?, 1);
 src-tauri/crates/grimodex-core/src/workspace_schema.rs:.any(|column| column.name == "@"))
 src-tauri/crates/grimodex-db/src/agent_writes.rs:pub @: Option<String>,
 src-tauri/crates/grimodex-db/src/agent_writes.rs:'authorRevealSceneId', @,

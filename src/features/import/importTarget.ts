@@ -1,4 +1,11 @@
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  captureImportDestination,
+  ImportProjectNotOpenedError,
+  type ImportDestination,
+} from "./importDestination";
 import type { ImportSource, MarkdownImportMode } from "./importTypes";
+import { confirmBeforeProjectCreate } from "@/features/project/projectCreateConfirm";
 import { useProjectStore } from "@/features/project/projectStore";
 
 /** Where imported content should land. */
@@ -34,13 +41,20 @@ export interface PrepareImportTargetMeta {
 export async function prepareImportTarget(
   target: ImportTarget,
   meta: PrepareImportTargetMeta,
-): Promise<void> {
-  if (target === "currentProject") return;
+): Promise<ImportDestination> {
+  if (target === "currentProject") return captureImportDestination();
 
+  await confirmBeforeProjectCreate();
   const title = meta.title.trim();
-  await useProjectStore.getState().createNewProject({
+  const created = await useProjectStore.getState().createNewProject({
     title: title || "Imported",
     genre: meta.genre || undefined,
     language: meta.language || undefined,
   });
+  // 作品はできても、切替だけ断られることがある。取り込みは今の作品へ書くので、
+  // 切り替わっていなければ、ほかの作品に混ぜずに止める。
+  if (getCurrentProjectId() !== created.id) {
+    throw new ImportProjectNotOpenedError(created.title);
+  }
+  return captureImportDestination(created.title);
 }

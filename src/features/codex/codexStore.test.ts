@@ -1,9 +1,15 @@
+import { registerPersistedBindingHandler } from "@/features/editor/editorSaveRegistry";
+import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 import {
   cancelPendingTrash,
   captureCodexDeletion,
 } from "@/features/trash-bin/captureHooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCodexEditConflictHandler, useCodexStore } from "./codexStore";
+import {
+  CodexEntryWriteUnverifiedError,
+  isEntryUnverified,
+} from "./entryExclusion";
 import { CodexVersionConflictError } from "./occ";
 import { attachWrittenVersion } from "./writtenVersion";
 import type { CodexEntry, CodexEntryWriteResult, CodexMatchRow } from "./api";
@@ -646,6 +652,200 @@ describe("codexStore", () => {
         await useCodexStore.getState().update(mockEntry.id, { name: "改名" }),
       ).toEqual({ persisted: false });
       expect(mockUpdateCodexEntry).not.toHaveBeenCalled();
+    });
+
+    it("作品を切り替えた後に届いた保存の応答を、今の作品の一覧・選択に入れない", async () => {
+      const before = { ...mockEntry, projectId: "project-a", version: 3 };
+      const otherProjectEntry = {
+        ...mockEntry2,
+        projectId: "project-b",
+        summary: "切替え先の項目",
+      };
+      let resolveWrite:
+        | ((entry: CodexEntryWriteResult | undefined) => void)
+        | undefined;
+      mockUpdateCodexEntry.mockImplementationOnce(
+        () =>
+          new Promise<CodexEntryWriteResult | undefined>((resolve) => {
+            resolveWrite = resolve;
+          }),
+      );
+      useProjectStore.setState({ currentProjectId: "project-a" });
+      useCodexStore.setState({
+        entries: [before],
+        selectedEntry: before,
+        completionTargets: [completionTarget(before)],
+      });
+
+      const save = useCodexStore
+        .getState()
+        .update(before.id, { summary: "保存する要約" });
+      await vi.waitFor(() =>
+        expect(mockUpdateCodexEntry).toHaveBeenCalledOnce(),
+      );
+
+      useProjectStore.setState({ currentProjectId: "project-b" });
+      useCodexStore.setState({
+        entries: [otherProjectEntry],
+        selectedEntry: null,
+        completionTargets: [completionTarget(otherProjectEntry)],
+      });
+      resolveWrite?.({ ...before, summary: "保存する要約", version: 4 });
+
+      await expect(save).resolves.toEqual({ persisted: true, version: 4 });
+      expect(useCodexStore.getState().entries).toEqual([otherProjectEntry]);
+      expect(useCodexStore.getState().selectedEntry).toBeNull();
+      expect(useCodexStore.getState().completionTargets).toEqual([
+        completionTarget(otherProjectEntry),
+      ]);
+    });
+
+    it("作品を切り替えた後に届いた本文の保存の応答を、今の作品の一覧・選択に入れない（守り：本文の反映は一覧に足さない経路）", async () => {
+      const before = { ...mockEntry, projectId: "project-a", version: 3 };
+      const otherProjectEntry = {
+        ...mockEntry2,
+        projectId: "project-b",
+        summary: "切替え先の項目",
+      };
+      let resolveWrite:
+        | ((entry: CodexEntryWriteResult | undefined) => void)
+        | undefined;
+      mockUpdateCodexEntry.mockImplementationOnce(
+        () =>
+          new Promise<CodexEntryWriteResult | undefined>((resolve) => {
+            resolveWrite = resolve;
+          }),
+      );
+      useProjectStore.setState({ currentProjectId: "project-a" });
+      useCodexStore.setState({
+        entries: [before],
+        selectedEntry: before,
+        completionTargets: [completionTarget(before)],
+      });
+
+      const save = useCodexStore
+        .getState()
+        .updateText("codex-1", { notes: "保存する注記" }, { baseVersion: 3 });
+      await vi.waitFor(() =>
+        expect(mockUpdateCodexEntry).toHaveBeenCalledOnce(),
+      );
+
+      useProjectStore.setState({ currentProjectId: "project-b" });
+      useCodexStore.setState({
+        entries: [otherProjectEntry],
+        selectedEntry: null,
+        completionTargets: [completionTarget(otherProjectEntry)],
+      });
+      resolveWrite?.({ ...before, notes: "保存する注記", version: 4 });
+
+      await save;
+      expect(useCodexStore.getState().entries).toEqual([otherProjectEntry]);
+      expect(useCodexStore.getState().selectedEntry).toBeNull();
+      expect(useCodexStore.getState().completionTargets).toEqual([
+        completionTarget(otherProjectEntry),
+      ]);
+    });
+
+    it("作品を切り替えた後に届いた取り消しの応答を、今の作品の一覧・選択に入れない", async () => {
+      const before = { ...mockEntry, projectId: "project-a", version: 3 };
+      const saved = { ...before, summary: "保存した要約", version: 4 };
+      const otherProjectEntry = {
+        ...mockEntry2,
+        projectId: "project-b",
+        summary: "切替え先の項目",
+      };
+      useProjectStore.setState({ currentProjectId: "project-a" });
+      mockUpdateCodexEntry.mockResolvedValueOnce(saved);
+      useCodexStore.setState({
+        entries: [before],
+        selectedEntry: before,
+        completionTargets: [completionTarget(before)],
+      });
+      await useCodexStore
+        .getState()
+        .update("codex-1", { summary: "保存した要約" }, { baseVersion: 3 });
+
+      let resolveUndo:
+        | ((entry: CodexEntryWriteResult | undefined) => void)
+        | undefined;
+      mockUpdateCodexEntry.mockImplementationOnce(
+        () =>
+          new Promise<CodexEntryWriteResult | undefined>((resolve) => {
+            resolveUndo = resolve;
+          }),
+      );
+      const undo = useGlobalHistoryStore.getState().undo();
+      await vi.waitFor(() =>
+        expect(mockUpdateCodexEntry).toHaveBeenCalledTimes(2),
+      );
+
+      useProjectStore.setState({ currentProjectId: "project-b" });
+      useCodexStore.setState({
+        entries: [otherProjectEntry],
+        selectedEntry: null,
+        completionTargets: [completionTarget(otherProjectEntry)],
+      });
+      resolveUndo?.({ ...before, version: 5 });
+
+      await undo;
+      expect(useCodexStore.getState().entries).toEqual([otherProjectEntry]);
+      expect(useCodexStore.getState().selectedEntry).toBeNull();
+      expect(useCodexStore.getState().completionTargets).toEqual([
+        completionTarget(otherProjectEntry),
+      ]);
+    });
+
+    it("作品を A→B→A と戻った後に届いた保存の応答は、A の今の一覧・選択に入る", async () => {
+      const before = { ...mockEntry, projectId: "project-a", version: 3 };
+      const saved = { ...before, summary: "保存後の要約", version: 4 };
+      const otherProjectEntry = {
+        ...mockEntry2,
+        projectId: "project-b",
+        summary: "切替え先の項目",
+      };
+      let resolveWrite:
+        | ((entry: CodexEntryWriteResult | undefined) => void)
+        | undefined;
+      mockUpdateCodexEntry.mockImplementationOnce(
+        () =>
+          new Promise<CodexEntryWriteResult | undefined>((resolve) => {
+            resolveWrite = resolve;
+          }),
+      );
+      useProjectStore.setState({ currentProjectId: "project-a" });
+      useCodexStore.setState({
+        entries: [before],
+        selectedEntry: before,
+        completionTargets: [completionTarget(before)],
+      });
+      const save = useCodexStore
+        .getState()
+        .update("codex-1", { summary: "保存後の要約" }, { baseVersion: 3 });
+      await vi.waitFor(() =>
+        expect(mockUpdateCodexEntry).toHaveBeenCalledOnce(),
+      );
+
+      useProjectStore.setState({ currentProjectId: "project-b" });
+      useCodexStore.setState({
+        entries: [otherProjectEntry],
+        selectedEntry: null,
+        completionTargets: [completionTarget(otherProjectEntry)],
+      });
+      // A へ戻った後の画面は、保存前の行のまま。応答が届けば、その値が入る。
+      useProjectStore.setState({ currentProjectId: "project-a" });
+      useCodexStore.setState({
+        entries: [before],
+        selectedEntry: before,
+        completionTargets: [completionTarget(before)],
+      });
+      resolveWrite?.(saved);
+      await save;
+
+      expect(useCodexStore.getState().entries).toEqual([saved]);
+      expect(useCodexStore.getState().selectedEntry).toEqual(saved);
+      expect(useCodexStore.getState().completionTargets).toEqual([
+        completionTarget(saved),
+      ]);
     });
 
     it("calls updateCodexEntry with the given data", async () => {
@@ -1928,6 +2128,60 @@ describe("codexStore", () => {
       );
     });
 
+    it("読みの保存の応答が、切り替え後の作品の一覧・選択に入らない", async () => {
+      const before = { ...mockEntry, projectId: "project-a", version: 7 };
+      const otherProjectEntry = {
+        ...mockEntry2,
+        projectId: "project-b",
+        summary: "切替え先の項目",
+      };
+      const saved = {
+        ...before,
+        readings: '{"アリス":["ありす"]}',
+        version: 8,
+      };
+      useProjectStore.setState({ currentProjectId: "project-a" });
+      mockListCodexMatchTargets.mockResolvedValue([completionTarget(before)]);
+      mockGetCodexEntry.mockResolvedValue(before);
+      let resolveWrite:
+        | ((entry: CodexEntryWriteResult | undefined) => void)
+        | undefined;
+      mockUpdateCodexEntry.mockImplementationOnce(
+        () =>
+          new Promise<CodexEntryWriteResult | undefined>((resolve) => {
+            resolveWrite = resolve;
+          }),
+      );
+      useCodexStore.setState({
+        entries: [before],
+        selectedEntry: before,
+        completionTargets: [completionTarget(before)],
+      });
+
+      const save = useCodexStore
+        .getState()
+        .registerRubyReading("codex-1", "アリス", "ありす");
+      await vi.waitFor(() =>
+        expect(mockUpdateCodexEntry).toHaveBeenCalledOnce(),
+      );
+
+      useProjectStore.setState({ currentProjectId: "project-b" });
+      useCodexStore.setState({
+        entries: [otherProjectEntry],
+        selectedEntry: null,
+        completionTargets: [completionTarget(otherProjectEntry)],
+      });
+      resolveWrite?.(saved);
+
+      await expect(save).resolves.toBe(true);
+      expect(useCodexStore.getState().entries).toEqual([otherProjectEntry]);
+      expect(useCodexStore.getState().selectedEntry).toBeNull();
+      expect(useCodexStore.getState().completionTargets).toEqual([
+        completionTarget(otherProjectEntry),
+      ]);
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+    });
+
     it("外部更新で同じ表記に読みが保存済みなら上書きしない", async () => {
       const latest = {
         ...mockEntry,
@@ -1982,6 +2236,175 @@ describe("codexStore", () => {
         "codex-1",
         { baseVersion: mockEntry.version, collectLinks: true },
       );
+    });
+  });
+
+  describe("書込み後の読み直しを確かめられなかった時", () => {
+    it("本文の保存は保存済みとして版を返し、失敗のトーストを出さない", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        useCodexStore.setState({
+          entries: [mockEntry],
+          selectedEntry: mockEntry,
+          completionTargets: [completionTarget(mockEntry)],
+        });
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 1, new Error("read")),
+        );
+
+        await expect(
+          useCodexStore
+            .getState()
+            .updateText("codex-1", { notes: "注記" }, { baseVersion: 0 }),
+        ).resolves.toEqual({ persisted: true, version: 1 });
+        expect(toastSpy).not.toHaveBeenCalled();
+        // 公開の範囲を含まない本文の保存は、AI 送信を止める印を付けない。
+        expect(isEntryUnverified("codex-1")).toBe(false);
+        expect(useCodexStore.getState().completionTargets[0]?.contextMode).toBe(
+          mockEntry.contextMode,
+        );
+        expect(useCodexStore.getState().entries[0]?.version).toBe(1);
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
+    it("一覧に行が無く補完の一覧だけにある時、本文の確かめの失敗で印を付ける", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        useCodexStore.setState({
+          entries: [],
+          selectedEntry: null,
+          completionTargets: [completionTarget(mockEntry)],
+        });
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 1, new Error("read")),
+        );
+
+        await useCodexStore
+          .getState()
+          .updateText("codex-1", { notes: "注記" }, { baseVersion: 0 });
+
+        expect(isEntryUnverified("codex-1")).toBe(true);
+        expect(useCodexStore.getState().completionTargets[0]?.contextMode).toBe(
+          null,
+        );
+        expect(toastSpy).not.toHaveBeenCalled();
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
+    it("一覧と選択の行のどちらかの版が合わない時、本文の確かめの失敗で印を付ける", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        useCodexStore.setState({
+          entries: [mockEntry],
+          selectedEntry: { ...mockEntry, version: 5 },
+          completionTargets: [completionTarget(mockEntry)],
+        });
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 1, new Error("read")),
+        );
+
+        await useCodexStore
+          .getState()
+          .updateText("codex-1", { notes: "注記" }, { baseVersion: 0 });
+
+        expect(isEntryUnverified("codex-1")).toBe(true);
+        expect(toastSpy).not.toHaveBeenCalled();
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
+    it("種別と要約の保存は保存済みとして新しい版を返し、取り消しの履歴は登録しない", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        useCodexStore.setState({
+          entries: [mockEntry],
+          selectedEntry: mockEntry,
+          completionTargets: [completionTarget(mockEntry)],
+        });
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 4, new Error("read")),
+        );
+
+        const result = await useCodexStore
+          .getState()
+          .saveTypeAndSummary(
+            "codex-1",
+            { summary: "新しい要約" },
+            { version: 0, type: mockEntry.type, summary: mockEntry.summary },
+            false,
+          );
+
+        expect(result).toEqual({
+          status: "saved",
+          seen: {
+            version: 4,
+            type: mockEntry.type,
+            summary: "新しい要約",
+          },
+        });
+        expect(toastSpy).not.toHaveBeenCalled();
+        expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
+    it("読みの登録は成功として返し、失敗のトーストを出さない", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      const announced = vi.fn();
+      registerPersistedBindingHandler(
+        { kind: "codex", id: "codex-1", phaseId: null },
+        createEditorInstanceId("ruby-test"),
+        announced,
+      );
+      try {
+        useProjectStore.setState({ currentProjectId: "project-a" });
+        mockListCodexMatchTargets.mockResolvedValue([
+          completionTarget(mockEntry),
+        ]);
+        mockGetCodexEntry.mockResolvedValue(mockEntry);
+        mockUpdateCodexEntry.mockRejectedValueOnce(
+          new CodexEntryWriteUnverifiedError("codex-1", 1, new Error("read")),
+        );
+        useCodexStore.setState({
+          entries: [mockEntry],
+          completionTargets: [completionTarget(mockEntry)],
+        });
+
+        await expect(
+          useCodexStore
+            .getState()
+            .registerRubyReading("codex-1", "アリス", "ありす"),
+        ).resolves.toBe(true);
+        const shown = useCodexStore.getState().entries[0];
+        expect(shown.version).toBe(1);
+        expect(shown.readings).not.toBe(mockEntry.readings);
+        expect(toastSpy).not.toHaveBeenCalled();
+        expect(useGlobalHistoryStore.getState().past).toEqual([]);
+        expect(announced).toHaveBeenCalledWith(
+          expect.objectContaining({ loadedVersion: 1 }),
+          undefined,
+          undefined,
+          0,
+          0,
+        );
+      } finally {
+        toastSpy.mockRestore();
+      }
     });
   });
 
@@ -2356,6 +2779,87 @@ describe("codexStore", () => {
         .updateText("codex-1", { content: pmDoc("old body") });
 
       expect(findCodexUpdateEvent()).toBeFalsy();
+    });
+  });
+
+  describe("履歴の取消し・やり直しで書込みの応答が失われた時", () => {
+    it("作成の取消しで削除が済んでいたら、画面から項目を外す", async () => {
+      mockCreateCodexEntry.mockResolvedValue(mockEntry);
+      mockListCodexEntries.mockResolvedValue([mockEntry]);
+      await useCodexStore.getState().create({
+        type: "character",
+        name: mockEntry.name,
+      });
+      expect(useCodexStore.getState().entries.map((e) => e.id)).toContain(
+        mockEntry.id,
+      );
+
+      // DB では削除済みだが、応答は失われた。読み直しは空を返す。
+      mockDeleteCodexEntry.mockRejectedValueOnce(new Error("lost response"));
+      mockListCodexEntries.mockResolvedValue([]);
+      await useGlobalHistoryStore
+        .getState()
+        .undo()
+        .catch(() => undefined);
+
+      expect(useCodexStore.getState().entries.map((e) => e.id)).not.toContain(
+        mockEntry.id,
+      );
+    });
+
+    it("項目の削除の取消しで作成が済んでいたら、画面に項目を出す", async () => {
+      useCodexStore.setState({
+        entries: [mockEntry],
+        selectedEntry: mockEntry,
+        completionTargets: [],
+      });
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockListCodexEntries.mockResolvedValue([]);
+      await useCodexStore.getState().remove(mockEntry.id);
+      expect(useCodexStore.getState().entries.map((e) => e.id)).not.toContain(
+        mockEntry.id,
+      );
+
+      // DB では復元済みだが、応答は失われた。読み直しは項目を返す。
+      mockCreateCodexEntry.mockRejectedValueOnce(new Error("lost response"));
+      mockListCodexEntries.mockResolvedValue([mockEntry]);
+      await useGlobalHistoryStore
+        .getState()
+        .undo()
+        .catch(() => undefined);
+
+      expect(useCodexStore.getState().entries.map((e) => e.id)).toContain(
+        mockEntry.id,
+      );
+    });
+
+    it("作成のやり直しが一度失敗して読み直しで入った後、もう一度やり直しても項目は一つ", async () => {
+      mockCreateCodexEntry.mockResolvedValue(mockEntry);
+      mockListCodexEntries.mockResolvedValue([mockEntry]);
+      await useCodexStore.getState().create({
+        type: "character",
+        name: mockEntry.name,
+      });
+      const command = useGlobalHistoryStore.getState().past.at(-1)!;
+
+      mockDeleteCodexEntry.mockResolvedValueOnce(TEST_WRITE_RECEIPT);
+      mockListCodexEntries.mockResolvedValue([]);
+      await command.undo();
+
+      // 1 回目のやり直し：作成は DB に入ったが応答が失われ、読み直しで項目が入る。
+      mockCreateCodexEntry.mockRejectedValueOnce(new Error("lost response"));
+      mockListCodexEntries.mockResolvedValue([mockEntry]);
+      await command.redo().catch(() => undefined);
+      expect(useCodexStore.getState().entries.map((e) => e.id)).toEqual([
+        mockEntry.id,
+      ]);
+
+      // 2 回目のやり直しは成功する。同じ項目が二つにならない。
+      mockCreateCodexEntry.mockResolvedValueOnce(mockEntry);
+      await command.redo();
+      expect(useCodexStore.getState().entries.map((e) => e.id)).toEqual([
+        mockEntry.id,
+      ]);
     });
   });
 });

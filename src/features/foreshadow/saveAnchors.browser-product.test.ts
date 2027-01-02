@@ -1,5 +1,13 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 
@@ -17,7 +25,8 @@ import {
 } from "@/lib/browser-mock";
 import { ForeshadowPayoffMark } from "./marks/ForeshadowPayoffMark";
 import { ForeshadowSetupMark } from "./marks/ForeshadowSetupMark";
-import { saveForeshadowAnchors } from "./saveAnchors";
+import { applySceneSidecars } from "@/features/editor/document/sceneSidecars";
+import { loadForeshadowAnchors, saveForeshadowAnchors } from "./saveAnchors";
 
 async function run(
   browser: PersistentBrowserMock,
@@ -42,6 +51,7 @@ describe("browser foreshadow anchor save product journey", () => {
   let browser: PersistentBrowserMock;
   let editor: Editor;
 
+  // BrowserMock の DB の作成は、混んだ機械では hook の既定の 10 秒を超える。
   beforeEach(async () => {
     delete (window as unknown as Record<string, unknown>).grimodex;
     browser = await createBrowserMock({
@@ -80,7 +90,7 @@ describe("browser foreshadow anchor save product journey", () => {
       extensions: [StarterKit, ForeshadowSetupMark, ForeshadowPayoffMark],
       content: "<p>SETUP PAYOFF</p>",
     });
-  });
+  }, 60_000);
 
   afterEach(() => {
     editor?.destroy();
@@ -225,5 +235,43 @@ describe("browser foreshadow anchor save product journey", () => {
           WHERE id = 'anchor-payoff-foreshadow'`,
       ),
     ).toEqual([{ payoff_from_pos: 7, payoff_to_pos: 13 }]);
+  });
+
+  it("場面に一つだけの設置を文字ごと消して開き直しても、2 単位の字を割らない", async () => {
+    editor.commands.setContent("<p>鍵𠮷野家</p>");
+    editor.view.dispatch(
+      editor.state.tr.addMark(
+        1,
+        2,
+        editor.schema.marks.foreshadowSetup.create({
+          setupId: "stale-anchor",
+          foreshadowId: "anchor-setup-foreshadow",
+          baseVersion: 0,
+        }),
+      ),
+    );
+    await saveForeshadowAnchors("anchor-scene", editor.state.doc);
+
+    // 印の付いた「鍵」を消して保存する。印が一つも無い本文では、設置の行は残る。
+    editor.commands.deleteRange({ from: 1, to: 2 });
+    await saveForeshadowAnchors("anchor-scene", editor.state.doc);
+
+    // 読み込みは、ブラウザ版と同じく DB を直接読む経路を通す。
+    vi.stubEnv("VITEST", "");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const foreshadowMarks = await loadForeshadowAnchors("anchor-scene");
+    expect(foreshadowMarks.map(({ from, to }) => [from, to])).toEqual([[1, 2]]);
+    applySceneSidecars(
+      editor,
+      "anchor-scene",
+      { spans: [], foreshadowMarks, annotations: null, errors: [] },
+      () => false,
+    );
+
+    expect(editor.getText()).toBe("𠮷野家");
+    // 組になっていないサロゲートは、JSON では \ud842 のような escape で出る。
+    expect(JSON.stringify(editor.getJSON())).not.toMatch(/\\ud[89a-f]/i);
   });
 });

@@ -221,8 +221,10 @@ mod models;
 mod nir_feed_canonical;
 mod phase_fields;
 pub use phase_fields::{
-    decode_phase_field_value, read_phase_field_definition, PhaseFieldDefinition,
-    PhaseFieldOption, PhaseFieldReadError, PhaseFieldStoredValue,
+    decode_phase_field_value, read_phase_field_definition, resolve_phase_field_option,
+    resolve_phase_field_value, PhaseFieldDefinition, PhaseFieldOption,
+    PhaseFieldOptionResolution, PhaseFieldOptionUnresolvedReason, PhaseFieldReadError,
+    PhaseFieldStoredValue,
 };
 mod phase_operations;
 mod phase_review;
@@ -316,6 +318,7 @@ mod scope_authority_runtime;
 mod semantic_bindings;
 mod semantic_epoch;
 mod semantic_index_diagnostics;
+mod sent_mentions;
 mod source_revision;
 #[cfg(test)]
 mod reprepare_cost_tests;
@@ -555,6 +558,11 @@ pub(crate) use semantic_index_diagnostics::{
 pub use verify_coverage::VerifyCoverageCheck;
 
 pub(crate) use foreshadow_operations::collect_aggregate_snapshot;
+#[cfg(test)]
+pub(crate) use foreshadow_operations::{
+    apply_patch as apply_foreshadow_patch_for_tests, PatchPayload as ForeshadowPatchForTests,
+    Payoff as ForeshadowPayoffForTests,
+};
 pub(crate) use foreshadow_undo::{
     restore_foreshadow_scene_link,
     delete_snapshot_at_version, ensure_matches_snapshot as ensure_foreshadow_snapshot_matches,

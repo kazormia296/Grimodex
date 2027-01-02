@@ -1,5 +1,11 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
+import {
+  childLines,
+  detailReference,
+  pendingBeatSources,
+  relationOrigin,
+} from "../../chatSendContext";
 import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import type { CodexContextEntry } from "@/features/codex/api";
 import type { ContextDecision } from "@/features/ai-context/types";
@@ -35,9 +41,13 @@ import {
   collectIntraContextRelations,
   type IntraContextRelationEdge,
 } from "@/features/codex/relationExpansion";
-import type { TreeNodeData } from "@/features/tree/treeStore";
+import {
+  getAncestorFolders,
+  type TreeNodeData,
+} from "@/features/tree/treeStore";
 import { cmpKeys } from "@/features/tree/fractionalIndex";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { mentionIdsInDocs } from "@/lib/prosemirror";
+import { documentBody } from "../chatDocumentBody";
 import { isLocalInferenceRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { buildPendingBeatsSection } from "@/features/editor/beat/pendingBeatsContext";
@@ -72,10 +82,16 @@ import {
 } from "../../semanticRecall";
 import { resolveRecallMentions } from "../../semanticRecallMentions";
 import {
+  appendOptionalDiagnostic,
+  collectConversationSummary,
+  collectOptionalSource,
+} from "./conversationSummarySource";
+import {
   resolveSemanticRerankerLanguage,
   type SemanticRerankerLanguage,
 } from "../../semanticRerankerMode";
 import type { ChatRecallMessage } from "../../chatRecall";
+import { verifiedRecall } from "../../verifiedRecall";
 import {
   allocateLayerBudgets,
   buildStorySoFar,
@@ -114,6 +130,10 @@ import {
 
 export interface SceneContextSourceDeps extends CodexContextReadDeps {
   injectionExposure?: InjectionExposureEvidence;
+  /** 選択したノートの本文を埋め、場面とノートの本文に出した項目の ID を返す。 */
+  completeSceneBodies?: (
+    context: RequiredSceneContext,
+  ) => Promise<ReadonlySet<string>>;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
   listCodexEntriesByIds: (
     projectId: string,
@@ -211,46 +231,6 @@ export interface SceneContextSourceDeps extends CodexContextReadDeps {
 
 const EMPTY_FORESHADOW: SceneForeshadowContext = { setups: [], payoffs: [] };
 
-interface OptionalSourceDescriptor {
-  source: string;
-  code: string;
-  message: string;
-}
-
-interface OptionalSourceResult<T> {
-  value: T;
-  diagnostic?: ContextDiagnostic;
-}
-
-async function collectOptionalSource<T>(
-  descriptor: OptionalSourceDescriptor,
-  load: () => Promise<T>,
-  fallback: T,
-): Promise<OptionalSourceResult<T>> {
-  const startedAt = Date.now();
-  try {
-    return { value: await load() };
-  } catch (cause) {
-    return {
-      value: fallback,
-      diagnostic: {
-        ...descriptor,
-        severity: "warning",
-        latencyMs: Date.now() - startedAt,
-        cause,
-      },
-    };
-  }
-}
-
-function appendOptionalDiagnostic<T>(
-  diagnostics: ContextDiagnostic[],
-  result: OptionalSourceResult<T>,
-): T {
-  if (result.diagnostic) diagnostics.push(result.diagnostic);
-  return result.value;
-}
-
 export function createSceneContextSourceDeps(
   overrides: Partial<SceneContextSourceDeps> = {},
 ): SceneContextSourceDeps {
@@ -313,6 +293,22 @@ function parseAliases(json: string | null | undefined): string[] | undefined {
   } catch {
     return undefined;
   }
+}
+
+export function noteContext(
+  node: Pick<TreeNodeData, "id" | "title" | "content" | "aliases">,
+  names: ReadonlyMap<string, string>,
+): NoteContext {
+  const aliases = parseAliases(node.aliases);
+  return documentBody(
+    {
+      id: node.id,
+      title: node.title,
+      ...(aliases ? { aliases } : {}),
+    },
+    node.content ?? "",
+    names,
+  );
 }
 
 function parseTags(json: string | null | undefined): string[] | undefined {
@@ -406,7 +402,13 @@ async function enrichWithCustomDetails<T extends CodexContext>(
     if (AGENT_RUN_NOTIFY_ENABLED && detail.fieldType === "codex_reference") {
       deps.injectionExposure?.referenceDetails.add(detail.entryId);
     }
-    values.push({ fieldName: detail.fieldName, value });
+    values.push({
+      fieldName: detail.fieldName,
+      value,
+      ...(detail.fieldType === "codex_reference" && {
+        [detailReference]: resolvedValue,
+      }),
+    });
     byEntry.set(detail.entryId, values);
   }
   return entries.map((entry) => {
@@ -431,12 +433,12 @@ function buildChildrenContextForEntry(
     }
   >,
   exposure?: InjectionExposureEvidence,
-): string | undefined {
+) {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
   const budget = computeChildrenTokenBudget(preset, l4Budget);
   if (budget <= 0) return undefined;
-  const lines: string[] = [];
+  const lines = new Map<string, string>();
   let usedTokens = 0;
   const childIds =
     AGENT_RUN_NOTIFY_ENABLED && exposure ? ([] as string[]) : undefined;
@@ -457,13 +459,15 @@ function buildChildrenContextForEntry(
     const lineTokens = countTokens(line);
     if (usedTokens + lineTokens > budget) break;
     if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
-    lines.push(line);
+    lines.set(descendant.id, line);
     usedTokens += lineTokens;
   }
   if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
     exposure?.children.set(entry.id, childIds);
   }
-  return lines.join("\n") || undefined;
+  return lines.size
+    ? { childrenContext: [...lines.values()].join("\n"), [childLines]: lines }
+    : undefined;
 }
 
 function stableSortEntries<T extends { id: string }>(entries: T[]): T[] {
@@ -913,7 +917,7 @@ export async function collectSceneContext(
       resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
-    return childrenContext ? { ...context, childrenContext } : context;
+    return childrenContext ? { ...context, ...childrenContext } : context;
   });
   deps.markStart("buildSceneCtx.enrichWithCustomDetails");
   const enrichedCodexEntries = await enrichWithCustomDetails(
@@ -995,7 +999,7 @@ export async function collectSceneContext(
       children: withChildren ? children : undefined,
       ...(aliases ? { aliases } : {}),
       ...(tags ? { tags } : {}),
-      ...(childrenContext ? { childrenContext } : {}),
+      ...childrenContext,
       ...(activePhase ? { phaseLabel: activePhase.label } : {}),
     };
   };
@@ -1046,24 +1050,12 @@ export async function collectSceneContext(
     .map((entry) => entry.id);
 
   const noteById = new Map(noteNodes.map((node) => [node.id, node]));
-  const noteContext = (node: TreeNodeData): NoteContext => {
-    const aliases = parseAliases(node.aliases);
-    return {
-      id: node.id,
-      title: node.title,
-      content: prosemirrorToText(node.content ?? ""),
-      ...(aliases ? { aliases } : {}),
-    };
-  };
   const mentionedNoteIds = new Set(mentionedNotes.map((entry) => entry.id));
-  const notes: NoteContext[] = [
+  const selectedNotes = [
     ...mentionedNotes
       .map((entry) => noteById.get(entry.id))
-      .filter((node): node is TreeNodeData => node !== undefined)
-      .map(noteContext),
-    ...alwaysNotes
-      .filter((node) => !mentionedNoteIds.has(node.id))
-      .map(noteContext),
+      .filter((node): node is TreeNodeData => node !== undefined),
+    ...alwaysNotes.filter((node) => !mentionedNoteIds.has(node.id)),
   ];
 
   const currentScene = allNodes.find((node) => node.id === scene.id);
@@ -1071,18 +1063,17 @@ export async function collectSceneContext(
   const storySoFar = buildStorySoFar(scene.id, allNodes, budgets.l2);
   deps.markEnd("buildSceneCtx.buildStorySoFar");
   const chapterOutlines: Array<{ title: string; outline: string }> = [];
-  {
-    const path: Array<{ title: string; outline: string }> = [];
-    let cursor = currentScene;
-    while (cursor?.parentId) {
-      const parent = allNodes.find((node) => node.id === cursor!.parentId);
-      if (!parent) break;
-      if (parent.nodeType === "folder" && parent.synopsis?.trim()) {
-        path.push({ title: parent.title, outline: parent.synopsis.trim() });
-      }
-      cursor = parent;
-    }
-    chapterOutlines.push(...path.reverse());
+  const ancestors = getAncestorFolders(allNodes, scene.id, () => {
+    diagnostics.push({
+      source: "chapter-outlines",
+      severity: "warning",
+      code: "OPTIONAL_SCENE_CONTEXT_UNAVAILABLE",
+      message: "Optional scene context is unavailable; continuing without it.",
+    });
+  });
+  for (const folder of ancestors.reverse()) {
+    const outline = folder.synopsis?.trim();
+    if (outline) chapterOutlines.push({ title: folder.title, outline });
   }
   // 読む順（木の DFS 順）で直前の、あらすじのある場面。
   const previousReadingNode = currentScene
@@ -1222,27 +1213,12 @@ export async function collectSceneContext(
     });
   }
 
-  let conversationSummary: string | undefined;
-  if (request.sessionId) {
-    const summaries = appendOptionalDiagnostic(
-      diagnostics,
-      await collectOptionalSource<ChatSummary[]>(
-        {
-          source: "conversation-summaries",
-          code: "CONVERSATION_SUMMARIES_UNAVAILABLE",
-          message:
-            "Conversation summaries are unavailable; continuing without them.",
-        },
-        () => deps.listSummaries(request.sessionId!),
-        [],
-      ),
-    );
-    if (summaries.length > 0) {
-      conversationSummary = summaries
-        .map((summary) => summary.summary)
-        .join("\n\n");
-    }
-  }
+  const conversationSummary = await collectConversationSummary(
+    request,
+    deps.listSummaries,
+    diagnostics,
+    contextDecisions,
+  );
   deps.markStart(
     `buildSceneCtx.conversationTokenize.${request.messages.length}`,
   );
@@ -1252,6 +1228,8 @@ export async function collectSceneContext(
   deps.markEnd(`buildSceneCtx.conversationTokenize.${request.messages.length}`);
 
   let pendingBeatsSection: string | undefined;
+  const beatIds = new Set<string>();
+  let renderBeats: ((excluded: ReadonlySet<string>) => string) | undefined;
   if (request.settings.injectBeats) {
     let sceneDocJson: unknown = null;
     if (scene.contentJson) {
@@ -1273,19 +1251,31 @@ export async function collectSceneContext(
         effectiveIndexEntries,
         { projectId: request.projectId, sceneId: scene.id },
       );
-      pendingBeatsSection = buildPendingBeatsSection({
-        ...pendingSource,
-        resolveCharacterName: (id) => {
-          const name = contextEligibleIds.has(id)
-            ? (effectiveIndexById.get(id)?.name ?? null)
-            : null;
-          if (AGENT_RUN_NOTIFY_ENABLED && name && deps.injectionExposure) {
-            deps.injectionExposure.beatHasPov = true;
-          }
-          return name;
-        },
-        resolveMentionName: (id) => mentionNames.get(id) ?? null,
-      });
+      const visible = (
+        id: string,
+        name: string | undefined,
+        excluded: ReadonlySet<string>,
+      ) => {
+        if (!name || excluded.has(id)) return null;
+        beatIds.add(id);
+        return name;
+      };
+      renderBeats = (excluded) =>
+        buildPendingBeatsSection({
+          ...pendingSource,
+          resolveCharacterName: (id) => {
+            const name = contextEligibleIds.has(id)
+              ? visible(id, effectiveIndexById.get(id)?.name, excluded)
+              : null;
+            if (AGENT_RUN_NOTIFY_ENABLED && name && deps.injectionExposure) {
+              deps.injectionExposure.beatHasPov = true;
+            }
+            return name;
+          },
+          resolveMentionName: (id) =>
+            visible(id, mentionNames.get(id), excluded),
+        });
+      pendingBeatsSection = renderBeats(new Set());
     } catch (cause) {
       pendingBeatsSection = undefined;
       diagnostics.push({
@@ -1448,6 +1438,7 @@ export async function collectSceneContext(
   const sceneLabels = sceneLabelRows.map((label) => label.name);
   const names = await visibleMentionNames(
     [
+      ...mentionIdsInDocs(selectedNotes.map((node) => node.content ?? "")),
       ...snippets.flatMap((s) => readSnippetMentionIdsForAi(s.content)),
       ...readSnippetMentionIdsForAi(activeSnippet?.content),
       ...[
@@ -1460,6 +1451,7 @@ export async function collectSceneContext(
     request.projectId,
     [scene.id],
   );
+  const notes = selectedNotes.map((node) => noteContext(node, names));
   const pinnedSnippets: PinnedSnippetContext[] = snippets.map((snippet) => ({
     id: snippet.id,
     title: snippet.title,
@@ -1527,7 +1519,20 @@ export async function collectSceneContext(
       excludedRelationIds,
       { maxDepth: 1 },
     );
-    relationCodexEntries = expanded.length > 0 ? expanded : undefined;
+    // 深さ 1 の「経由」行は、隣接する最初の起点の名前を含む。
+    const seeds = [...l4SeedIds];
+    if (expanded.length)
+      relationCodexEntries = expanded.map((entry) => {
+        const neighbors = new Set<string>();
+        for (const { fromCodexId, toCodexId } of relations) {
+          if (entry.id === fromCodexId) neighbors.add(toCodexId);
+          if (entry.id === toCodexId) neighbors.add(fromCodexId);
+        }
+        return {
+          ...entry,
+          [relationOrigin]: seeds.find((id) => neighbors.has(id)),
+        };
+      });
     const intra = collectIntraContextRelations(
       [...l4SeedIds],
       relations,
@@ -1600,6 +1605,11 @@ export async function collectSceneContext(
     povName: scenePovName,
   };
 
+  if (pendingBeatsSection && renderBeats && beatIds.size)
+    pendingBeatSources.set(sceneWithSemanticLinks, {
+      ids: beatIds,
+      without: renderBeats,
+    });
   const promptInput: BuildSystemPromptInput = {
     scene: sceneWithSemanticLinks,
     approvedCodexRanker,
@@ -1646,20 +1656,12 @@ export async function collectSceneContext(
       alwaysNotes.length > 0 ? alwaysNotes.map((note) => note.id) : undefined,
     relationCodexEntries,
     intraContextRelations,
-    semanticRecall:
-      semanticRecall.length > 0
-        ? semanticRecall.map((chunk) => ({
-            sceneTitle: chunk.sceneTitle,
-            chunkText: chunk.chunkText,
-          }))
-        : undefined,
-    chatRecall:
-      episodicRecall.length > 0
-        ? episodicRecall.map((message) => ({
-            label: message.label,
-            text: message.text,
-          }))
-        : undefined,
+    ...(await verifiedRecall(
+      request.projectId,
+      request.workspaceIdentity,
+      semanticRecall,
+      episodicRecall,
+    )),
     plotThreadScenes,
     chronicleSnapshotText,
   };
@@ -1681,13 +1683,7 @@ export async function collectSceneContext(
   const recalledMessages: RecalledMessageForPromotion[] = episodicRecall.map(
     (message) => ({ messageId: message.messageId, text: message.text }),
   );
-  await recheckCodexContextModes(
-    request.projectId,
-    reads,
-    temporalAnchor,
-    deps,
-  );
-  return {
+  const context: RequiredSceneContext = {
     scene: sceneWithSemanticLinks,
     project,
     promptInput,
@@ -1699,4 +1695,25 @@ export async function collectSceneContext(
     recalledMessages,
     diagnostics,
   };
+  if (deps.completeSceneBodies) {
+    const bodyMentionIds = await deps.completeSceneBodies(context);
+    for (const id of bodyMentionIds) {
+      if (!reads.has(id)) reads.set(id, new Set());
+    }
+  }
+  // 本文の一致や意味リンクは、作者が今回選んだ @ とは区別する。
+  const explicitIds = new Set([
+    ...explicitPinnedIds,
+    ...request.mentionedCodexIds,
+    ...request.inputPinnedEntryIds,
+  ]);
+  if (visibleActiveTabCodexId) explicitIds.add(visibleActiveTabCodexId);
+  await recheckCodexContextModes(
+    request,
+    reads,
+    temporalAnchor,
+    deps,
+    explicitIds,
+  );
+  return context;
 }

@@ -17,7 +17,7 @@ import {
 import { eq, and, inArray, sql } from "drizzle-orm";
 import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
-import { scheduleMentionBackfillAfterCreate } from "./mentionBackfill";
+import { scheduleMentionBackfill } from "./mentionBackfill";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { CodexVersionConflictError } from "./occ";
 import { CodexEntryWriteUnverifiedError } from "./entryExclusion";
@@ -377,7 +377,7 @@ export async function createCodexEntry(
         ...(opts?.scanStagingImport ? { requireScanStaging: true } : {}),
       },
     });
-    scheduleMentionBackfillAfterCreate(data.projectId);
+    scheduleMentionBackfill(data.projectId);
     const created = await getCodexEntry(data.projectId, result.entityId);
     if (!created)
       throw new Error(`Codex entry ${result.entityId} was not created`);
@@ -454,9 +454,13 @@ function codexUpdateCanonicalPayload(
   return Object.keys(diffs).length > 0 ? { fields, diffs } : { fields };
 }
 
-interface CodexEntryUpdateOptions {
-  summaryForm?: "stored";
+export interface CodexSaveBase {
   baseVersion?: number;
+  retryAfterTagChange?: () => Promise<number | undefined>;
+}
+
+interface CodexEntryUpdateOptions extends CodexSaveBase {
+  summaryForm?: "stored";
   suppressImeExport?: boolean;
   writeContext?: CanonicalWriteContext;
   /** Only the scan import passes this (see `runScanStagingMutation`). */
@@ -654,6 +658,9 @@ async function projectCodexEntryUpdate(
     data.excludedAliases !== undefined
   ) {
     followUp(() => void enqueueRescan(id));
+    // 上の走査は、この項目が出ている場面だけを急いで直す。新しい呼び名が
+    // ほかの場面に出る分と、走査中に続いた変更の分は、予約で補う。
+    followUp(() => scheduleMentionBackfill(projectId));
   }
 
   // 埋め込み対象 (name/aliases/summary/content) または索引に保存する種別の更新で再索引する。
@@ -699,8 +706,27 @@ function runCodexEntryWrite(
   data: CodexEntryUpdateData,
   opts?: CodexEntryUpdateOptions,
 ): Promise<CodexEntryWriteResult | CodexEntryUnverifiedMarker | undefined> {
-  const commit = (coverage: TimelapseCoverageProof | undefined) =>
-    commitCodexEntryUpdate(projectId, id, data, opts, coverage);
+  const commit = async (coverage: TimelapseCoverageProof | undefined) => {
+    try {
+      return await commitCodexEntryUpdate(projectId, id, data, opts, coverage);
+    } catch (error) {
+      // 同じ保存の capture を閉じる前に、版の拒否だけ一度送り直す。
+      if (!(error instanceof CodexVersionConflictError && error.nativeMismatch))
+        throw error;
+      // 再読できなければタグだけの変更とは確かめられず、元の版の拒否が残る。
+      const baseVersion = await opts
+        ?.retryAfterTagChange?.()
+        .catch(() => undefined);
+      if (baseVersion === undefined) throw error;
+      return commitCodexEntryUpdate(
+        projectId,
+        id,
+        data,
+        { ...opts, baseVersion },
+        coverage,
+      );
+    }
+  };
   const project = (committed: CodexUpdateCommit | null) =>
     projectCodexEntryUpdate(projectId, id, data, opts, committed);
 
@@ -813,6 +839,8 @@ export async function deleteCodexEntry(
         },
       });
       notifyCodexAnchorDeletedIfRegistered(id);
+      // 重なっていた長い名前が無くなると、短い名前が新しく当たる場面がある。
+      scheduleMentionBackfill(projectId);
       scheduleImeExportRefresh(projectId);
       const phases = result.deletedPhases;
       return {

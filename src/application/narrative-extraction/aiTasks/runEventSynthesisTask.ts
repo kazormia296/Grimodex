@@ -1,3 +1,4 @@
+import type { MentionSendText } from "../mentionSendText";
 import { sendChatMessageWithThinking } from "@/features/chat/chatApi";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
@@ -72,6 +73,7 @@ export type EventSynthesisSend = (
 >;
 
 export interface RunEventSynthesisTaskInput {
+  readonly mentionSendText?: MentionSendText;
   readonly clusterRef: string;
   readonly observations: readonly RawChronicleEventObservation[];
   readonly projectId?: string | null;
@@ -159,10 +161,12 @@ events が空になる場合: {"clusterRef":${cluster},"resolution":"unresolved"
 
 export function buildSynthesisPromptArtifact(
   input: RunEventSynthesisTaskInput,
+  quoteTexts?: readonly string[],
 ): ChroniclePromptArtifact {
+  let index = 0;
   const observationRows = input.observations.map((observation) => {
     const quotes = observation.evidence
-      .map((item) => `${item.sourceRef}:${item.quote}`)
+      .map((item) => `${item.sourceRef}:${quoteTexts?.[index++] ?? item.quote}`)
       .join(" | ");
     return `- localId=${observation.localId}; actuality=${observation.payload.actuality}; predicate=${observation.payload.predicate}; evidence=${quotes}`;
   });
@@ -449,11 +453,20 @@ export async function runEventSynthesisTask(
     }
   }
 
-  const blocked = blockNarrativeAiTask();
   const emptyInput = input.observations.length === 0;
+  if (!input.stageExecution && (emptyInput || blockNarrativeAiTask()))
+    return [];
+
+  const quotes = await input.mentionSendText?.(
+    input.observations.flatMap((o) =>
+      o.evidence.map(({ sourceRef, quote }) => ({ sourceRef, text: quote })),
+    ),
+    input.stageExecution?.stageExecutionId,
+  );
+  const promptArtifact = buildSynthesisPromptArtifact(input, quotes);
+  const blocked = blockNarrativeAiTask();
   if (blocked || emptyInput) {
     if (input.stageExecution) {
-      const promptArtifact = buildSynthesisPromptArtifact(input);
       const promptDigests = await buildChroniclePromptDigests(promptArtifact);
       const deterministicOutput =
         emptyInput && !blocked
@@ -489,7 +502,6 @@ export async function runEventSynthesisTask(
     return [];
   }
 
-  const promptArtifact = buildSynthesisPromptArtifact(input);
   const prompt = promptArtifact.messages[0].content;
   const promptDigests = await buildChroniclePromptDigests(promptArtifact);
   const projectId = requireAuditProjectId(

@@ -7,8 +7,8 @@ use serde_json::Value;
 use crate::change_events::AppendChangeEvent;
 use crate::narrative_extraction::change_feed::{
     append_canonical_and_narrative_change_in_tx, narrative_snapshot_digest,
-    previous_event_after_state, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
-    NarrativeChangeEventInput, NarrativeChangeOrigin,
+    previous_event_after_state, scene_text_impact, AppendNarrativeChangeTransactionInput,
+    NarrativeChangeCauseKind, NarrativeChangeEventInput, NarrativeChangeOrigin,
 };
 
 /// 監査の記録に書く値。呼び手が決める。
@@ -27,6 +27,13 @@ pub(crate) struct FeedTarget {
     pub(crate) changed_paths: Vec<String>,
 }
 
+enum ExclusionReason {
+    ChainBroken,
+    FileBacked,
+    NotTextField,
+    UnsupportedNode,
+}
+
 struct ProjectedTarget {
     object_key: Value,
     change_kind: &'static str,
@@ -34,6 +41,7 @@ struct ProjectedTarget {
     before_head: Option<(Option<i64>, Option<String>)>,
     before_version: Option<i64>,
     before_digest: String,
+    before_scene_content: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +128,7 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
     let mut projected = BTreeMap::new();
     for (identity, (object_key, change_kind, changed_paths)) in grouped {
         let before_head = previous_event_after_state(conn, project_id, &identity)?;
-        let snapshot = crate::canonical_feed_snapshots::canonical_snapshot_for_object_key(
+        let mut snapshot = crate::canonical_feed_snapshots::canonical_snapshot_for_object_key(
             conn,
             project_id,
             &object_key,
@@ -128,6 +136,9 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
         .ok_or_else(|| anyhow::anyhow!("feed target has no canonical snapshot"))?;
         let before_version = snapshot.get("version").and_then(Value::as_i64);
         let before_digest = narrative_snapshot_digest(&snapshot)?;
+        // 全場面をまとめて処理するため、文字の比較に使う本文だけを移す。
+        let is_scene = object_key.get("kind").and_then(Value::as_str) == Some("scene");
+        let before_scene_content = is_scene.then(|| snapshot["content"].take());
         projected.insert(
             identity,
             ProjectedTarget {
@@ -137,6 +148,7 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
                 before_head,
                 before_version,
                 before_digest,
+                before_scene_content,
             },
         );
     }
@@ -172,7 +184,14 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
             after_version,
             after_digest: Some(after_digest),
             changed_paths: target.changed_paths.into_iter().collect(),
-            text_impact: None,
+            text_impact: match target.before_scene_content {
+                Some(content) => {
+                    let mut before = serde_json::json!({});
+                    before["content"] = content;
+                    scene_text_impact(Some(&before), Some(&snapshot))?
+                }
+                None => None,
+            },
             structural_impact: None,
         });
     }
@@ -221,5 +240,11 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
     Ok(event_count)
 }
 
+mod base_detail;
+mod codex_entry;
+mod note;
+mod phase;
+mod scene;
+mod snippet;
 #[cfg(test)]
 mod tests;

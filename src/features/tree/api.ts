@@ -11,8 +11,13 @@ import {
   awaitPendingSceneWriteStrict,
   serializeSceneWrite,
 } from "@/features/tree/pendingSceneWrites";
-import { debugLog } from "@/lib/debugLog";
+import { debugLog, rootCause } from "@/lib/debugLog";
 import { invoke } from "@/lib/tauri";
+import {
+  SCENE_DATE_COLUMNS,
+  sameSceneDateColumn,
+  type SceneDateColumns,
+} from "./sceneDateColumns";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
@@ -106,6 +111,32 @@ type TreeNodeExpectedFields = Partial<
   Record<"title" | "synopsis" | "intent", string | null>
 >;
 
+/** 取り消し・やり直しの間に、同じ場面の日付が別の所で変わっていた。 */
+function sceneDateHistoryConflict(id: string, reason: string): Error {
+  // 本文の衝突ではないので、帯と読み直しを出さない。
+  return Object.assign(
+    new Error(
+      `TREE_NODE_VERSION_MISMATCH: node '${id}' version conflict; ${reason}`,
+    ),
+    { historyConflictSurfaceSkipped: true },
+  );
+}
+
+function assertSceneDateUnchanged(
+  current: TreeNode,
+  expected: SceneDateColumns,
+): void {
+  const changed = SCENE_DATE_COLUMNS.find(
+    (key) => key in expected && !sameSceneDateColumn(current, expected, key),
+  );
+  if (changed) {
+    throw sceneDateHistoryConflict(
+      current.id,
+      `expected field '${changed}' differs`,
+    );
+  }
+}
+
 type SceneBeatsTarget = {
   liveSceneFileBacked: boolean;
   sceneIncarnationId: string;
@@ -114,6 +145,8 @@ type SceneBeatsTarget = {
 export interface TreeNodeUpdateOptions {
   writeContext?: CanonicalWriteContext;
   expectedFields?: TreeNodeExpectedFields;
+  /** 日付の取り消し・やり直しで、書く前の保存済みの値がこれと違えば版の衝突として止める。 */
+  expectedSceneDate?: SceneDateColumns;
   /** Permit only a draft that was queued before lifecycle quiescence. */
   preexistingDraft?: boolean;
 }
@@ -508,6 +541,32 @@ export interface TreeNodeRestoreSnapshot {
   chronicleUnreadable?: true;
 }
 
+/** 取り消しの控えに使う列。schema の mock に備え、呼び出し時に組み立てる。 */
+const restoreRowColumns = () => ({
+  content: treeNodes.content,
+  sourceUri: treeNodes.sourceUri,
+  sourceMtime: treeNodes.sourceMtime,
+  intent: treeNodes.intent,
+  storyTimeOrder: treeNodes.storyTimeOrder,
+  storyTimeLabel: treeNodes.storyTimeLabel,
+  povCharacterId: treeNodes.povCharacterId,
+  locationId: treeNodes.locationId,
+  contextMode: treeNodes.contextMode,
+  aliases: treeNodes.aliases,
+  excludedAliases: treeNodes.excludedAliases,
+  unplacedBeatsDoc: treeNodes.unplacedBeatsDoc,
+  unplacedBeatPreview: treeNodes.unplacedBeatPreview,
+  placedBeatPreview: treeNodes.placedBeatPreview,
+  createdAt: treeNodes.createdAt,
+  chronicleStartTime: treeNodes.chronicleStartTime,
+  chronicleStartMinute: treeNodes.chronicleStartMinute,
+  chronicleStartGranularity: treeNodes.chronicleStartGranularity,
+  chronicleEndTime: treeNodes.chronicleEndTime,
+  chronicleEndMinute: treeNodes.chronicleEndMinute,
+  chronicleEndGranularity: treeNodes.chronicleEndGranularity,
+  chroniclePrecision: treeNodes.chroniclePrecision,
+});
+
 /**
  * Read the row an Undo of a delete must put back, from the database (not from
  * the Tree store: a note's `content` there is the value loaded at open time,
@@ -519,30 +578,7 @@ export async function loadTreeNodeRestoreSnapshot(
 ): Promise<TreeNodeRestoreSnapshot | null> {
   await awaitPendingSceneContentWrite(nodeId);
   const rows = await db
-    .select({
-      content: treeNodes.content,
-      sourceUri: treeNodes.sourceUri,
-      sourceMtime: treeNodes.sourceMtime,
-      intent: treeNodes.intent,
-      storyTimeOrder: treeNodes.storyTimeOrder,
-      storyTimeLabel: treeNodes.storyTimeLabel,
-      povCharacterId: treeNodes.povCharacterId,
-      locationId: treeNodes.locationId,
-      contextMode: treeNodes.contextMode,
-      aliases: treeNodes.aliases,
-      excludedAliases: treeNodes.excludedAliases,
-      unplacedBeatsDoc: treeNodes.unplacedBeatsDoc,
-      unplacedBeatPreview: treeNodes.unplacedBeatPreview,
-      placedBeatPreview: treeNodes.placedBeatPreview,
-      createdAt: treeNodes.createdAt,
-      chronicleStartTime: treeNodes.chronicleStartTime,
-      chronicleStartMinute: treeNodes.chronicleStartMinute,
-      chronicleStartGranularity: treeNodes.chronicleStartGranularity,
-      chronicleEndTime: treeNodes.chronicleEndTime,
-      chronicleEndMinute: treeNodes.chronicleEndMinute,
-      chronicleEndGranularity: treeNodes.chronicleEndGranularity,
-      chroniclePrecision: treeNodes.chroniclePrecision,
-    })
+    .select(restoreRowColumns())
     .from(treeNodes)
     .where(eq(treeNodes.id, nodeId));
   const row = rows[0];
@@ -612,6 +648,23 @@ export async function loadTreeNodeRestoreSnapshot(
 }
 
 /**
+ * まとめての削除の前に、取り消しの控えに使う列を全部の行で読めるかだけを確かめる。
+ * 読めない行が 1 つでもあれば throw する。どの行かは呼ぶ側が 1 件ずつ調べる。
+ */
+export async function checkTreeNodeRestoreRows(
+  nodeIds: readonly string[],
+): Promise<void> {
+  await Promise.all(nodeIds.map((id) => awaitPendingSceneContentWrite(id)));
+  const CHUNK = 500;
+  for (let i = 0; i < nodeIds.length; i += CHUNK) {
+    await db
+      .select(restoreRowColumns())
+      .from(treeNodes)
+      .where(inArray(treeNodes.id, nodeIds.slice(i, i + CHUNK)));
+  }
+}
+
+/**
  * The id of another row of the Project that already points at `sourceUri`
  * (the external-file link), or `null`. `source_uri` has no unique constraint,
  * and the mount reconcile makes a new node for a file that has none, so an Undo
@@ -650,7 +703,10 @@ export async function createNode(
         | "sourceMtime"
         | "content"
       >
-    >,
+    > & {
+      /** AI への渡し方。メモの作成だけが渡せる。 */
+      contextMode?: "hidden" | "suppress" | "mentioned" | "always";
+    },
   options: {
     writeContext?: CanonicalWriteContext;
     /** Scene storage identity used by external-file replacement fences. */
@@ -862,6 +918,10 @@ export function updateNode(
           key: K,
           fallback: T,
         ): T => (data[key] === undefined ? fallback : (data[key] as T));
+        const expectedSceneDate = options.expectedSceneDate;
+        if (expectedSceneDate) {
+          assertSceneDateUnchanged(current, expectedSceneDate);
+        }
         const temporalResult = await updateTemporalScene(
           current.projectId,
           id,
@@ -905,7 +965,19 @@ export function updateNode(
             baseVersion: current.version,
           },
           { writeContext: options.writeContext },
-        );
+        ).catch((error: unknown) => {
+          const message = rootCause(error);
+          // 照合の後に別の書き込みが入った時と、戻す欄だけでは別の所で変わった欄と
+          // 組にならない時。どちらも、操作の後の変更が原因。
+          if (
+            expectedSceneDate &&
+            (message.includes("NEX_TEMPORAL_SCENE_VERSION_MISMATCH") ||
+              message.includes("NEX_TEMPORAL_CHRONICLE_INVALID"))
+          ) {
+            throw sceneDateHistoryConflict(id, message);
+          }
+          throw error;
+        });
         // この書込みは本文もビートも変えず、版だけを進める。開いている画面へ引き継がないと、
         // 後の Grid のビートの引き継ぎが届かず、本文の保存が拒まれ続ける。
         // 版とビートの列は、照合した版と同じ 1 回の読み（current）の値。

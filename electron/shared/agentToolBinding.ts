@@ -1,3 +1,4 @@
+import type { CheckpointExposureItem } from "./agentRunCheckpointWire.js";
 import type { AnalysisReadBasisEntryV1 } from "./agentRunTypes.js";
 
 /**
@@ -23,5 +24,8 @@ export interface MastraAgentToolBinding {
     tokensUsed: number;
     summary: string;
     sourceBasis?: readonly AnalysisReadBasisEntryV1[];
+    exposure?: readonly CheckpointExposureItem[];
+    /** AI に渡す文（上限で切った後）が決まった時に呼ぶ。停止した回では呼ばない。 */
+    onDelivered?: (content: string) => void;
   }>;
 }

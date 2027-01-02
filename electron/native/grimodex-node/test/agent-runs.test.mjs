@@ -126,6 +126,7 @@ async function withOwnerProcess(
   check,
   run = startPayload,
   toolCalls = [],
+  followUps = [],
 ) {
   // The owner file stays open for the Backend's lifetime. Process exit releases it deterministically.
   const child = spawn(
@@ -144,6 +145,7 @@ async function withOwnerProcess(
     const entries = ${JSON.stringify(toolCalls)};
     if (entries.length) await backend.agentRunAppendToolCalls({ runId: input.runId, entries });
     const run = await backend[${JSON.stringify(method)}](${JSON.stringify(payload)});
+    for (const [name, request] of ${JSON.stringify(followUps)}) await backend[name](request);
     process.send(JSON.parse(run));
   `,
     ],
@@ -1404,7 +1406,7 @@ test("a second process cannot read or overwrite the live owner's Mastra step", a
   );
 });
 
-test("recovery retains the pending Mastra approval and rejects its decision while resume is unavailable", async (t) => {
+test("recovery closes a fresh Mastra approval with full arguments after owner exit", async (t) => {
   const root = tempRoot();
   const observer = await openWorkspace(t, root);
   const toolName = "create_codex_entry";
@@ -1432,7 +1434,7 @@ test("recovery retains the pending Mastra approval and rejects its decision whil
   const recover = async () =>
     JSON.parse(
       await observer.agentRunRecover({
-        minActivityAgeSecs: 0,
+        minActivityAgeSecs: 1800,
         finalizingEvidence: [],
       }),
     );
@@ -1479,7 +1481,7 @@ test("recovery retains the pending Mastra approval and rejects its decision whil
       notResumableReason: "route_unsupported",
     },
   );
-  assert.deepEqual(await readPending(), pending);
+  assert.equal(await readPending(), null);
   await assert.rejects(
     observer.agentRunClaim({
       runId,
@@ -1500,7 +1502,7 @@ test("recovery retains the pending Mastra approval and rejects its decision whil
     /AGENT_RUN_OWNER_MISMATCH/,
   );
   assert.deepEqual(await readRun(), interrupted);
-  assert.deepEqual(await readPending(), pending);
+  assert.equal(await readPending(), null);
   const { rows } = JSON.parse(
     await observer.dbExecute(
       `SELECT i.status AS approvalStatus, i.request, i.resolution,
@@ -1522,14 +1524,147 @@ test("recovery retains the pending Mastra approval and rejects its decision whil
   );
   assert.deepEqual(rows, [
     {
-      approvalStatus: "pending",
-      request: approval.request,
+      approvalStatus: "cancelled",
+      request: "Create this Codex entry?",
       resolution: null,
       capabilityState: "not_issued",
       entries: 0,
       claimReceipts: 0,
     },
   ]);
+});
+
+// 引数の全文を台帳に残さない道具の承認待ち。
+const unresumableEntry = {
+  ...ledgerEntry,
+  name: "create_codex_entry",
+  canonicalArgs: null,
+};
+const unresumableApproval = {
+  ...interaction,
+  toolName: unresumableEntry.name,
+  request: "Create this Codex entry?",
+  targetBasis: null,
+};
+const recoverAll = { minActivityAgeSecs: 0, finalizingEvidence: [] };
+
+async function storedApproval(backend) {
+  const { rows } = JSON.parse(
+    await backend.dbExecute(
+      `SELECT status, version, request, resolution
+         FROM agent_run_interactions WHERE interaction_id = ?`,
+      [interaction.interactionId],
+      "all",
+    ),
+  );
+  return rows;
+}
+
+const pendingRow = [
+  {
+    status: "pending",
+    version: 0,
+    request: unresumableApproval.request,
+    resolution: null,
+  },
+];
+const closedRow = [
+  { status: "cancelled", version: 1, request: "", resolution: "" },
+];
+
+test("an approval left by an earlier process is closed only after that process releases its owner", async (t) => {
+  const root = tempRoot();
+  const observer = await openWorkspace(t, root);
+  const recover = async () =>
+    JSON.parse(await observer.agentRunRecover(recoverAll));
+  await withOwnerProcess(
+    root,
+    "agentRunOpenApproval",
+    unresumableApproval,
+    async () => {
+      assert.deepEqual(await recover(), [
+        { outcome: "recovered", results: [] },
+      ]);
+      assert.deepEqual(await storedApproval(observer), pendingRow);
+    },
+    memoryRun,
+    [unresumableEntry],
+    [
+      [
+        "agentRunInterrupt",
+        {
+          runId,
+          expectedStatus: "waiting_approval",
+          version: 1,
+          reason: "app_shutdown",
+        },
+      ],
+    ],
+  );
+  const interrupted = JSON.parse(await observer.agentRunGetStatus({ runId }));
+
+  assert.deepEqual(await recover(), [{ outcome: "recovered", results: [] }]);
+
+  assert.deepEqual(await storedApproval(observer), closedRow);
+  assert.equal(
+    JSON.parse(await observer.agentRunGetPendingApproval({ runId })),
+    null,
+  );
+  assert.deepEqual(
+    JSON.parse(await observer.agentRunGetStatus({ runId })),
+    interrupted,
+  );
+  assert.deepEqual(await recover(), []);
+});
+
+test("a workspace switch closes approvals of retired owners in this process", async (t) => {
+  const root = tempRoot();
+  const backend = await openWorkspace(t, root);
+  const recover = async () =>
+    JSON.parse(await backend.agentRunRecover(recoverAll));
+  await backend.agentRunStart(memoryRun);
+  await backend.agentRunAppendToolCalls({
+    runId,
+    entries: [unresumableEntry],
+  });
+  await backend.agentRunOpenApproval(unresumableApproval);
+  await backend.openWorkspace(join(root, "other-workspace"));
+  await backend.agentRunListOwned({});
+  await backend.openWorkspace(join(root, "workspace"));
+  assert.equal(
+    JSON.parse(await backend.agentRunGetStatus({ runId })).ownedByCaller,
+    false,
+  );
+
+  assert.deepEqual(await recover(), [
+    {
+      outcome: "recovered",
+      results: [{ runId, version: 2, outcome: "interrupted" }],
+    },
+  ]);
+  assert.deepEqual(await storedApproval(backend), closedRow);
+  assert.deepEqual(await recover(), []);
+  assert.deepEqual(await storedApproval(backend), closedRow);
+
+  const next = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+    import { createRequire } from "node:module";
+    const { Backend } = createRequire(${JSON.stringify(import.meta.url)})("../grimodex-node.node");
+    const backend = new Backend(${JSON.stringify(join(root, "next-app-data"))});
+    await backend.openWorkspace(${JSON.stringify(join(root, "workspace"))});
+    console.log(await backend.agentRunRecover(${JSON.stringify(recoverAll)}));
+    await backend.shutdownWorkspaceLifecycle();
+  `,
+    ],
+    { encoding: "utf8", timeout: 60_000 },
+  );
+  assert.equal(next.status, 0, next.stderr);
+  assert.deepEqual(JSON.parse(next.stdout), []);
+  assert.deepEqual(await storedApproval(backend), closedRow);
 });
 
 test("Mastra AgentRuns can record, supersede and finish while resume is unavailable", async (t) => {

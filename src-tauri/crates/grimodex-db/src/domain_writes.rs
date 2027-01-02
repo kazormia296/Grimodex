@@ -32,6 +32,10 @@ use crate::narrative_extraction::{
     mint_c2zc_project_birth_epoch_in_tx, mint_c2zc_scan_publish_project_birth_epoch_in_tx,
     scene_scope_create_event_in_tx, scene_scope_delete_event_in_tx, with_immediate_transaction,
 };
+use crate::scene_body::{
+    foreshadow_receipt, rebuild_scene_authorship_in_tx, replay_foreshadow_receipt,
+    ForeshadowRealign, SceneWrite,
+};
 
 fn json_pointer_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
@@ -425,7 +429,11 @@ fn entity_tags_object_key(entity_kind: &str, entity_id: &str) -> anyhow::Result<
     }
 }
 
-pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::Result<()> {
+/// この操作で進めた項目の版だけを返す。再送や同じ集合では他の書込みの版を渡さない。
+pub fn set_entity_tags(
+    db: &Database,
+    payload: SetEntityTagsPayload,
+) -> anyhow::Result<Option<i64>> {
     require_non_empty(&payload.project_id, "projectId")?;
     require_non_empty(&payload.request_id, "requestId")?;
     require_non_empty(&payload.session_id, "sessionId")?;
@@ -475,7 +483,7 @@ pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::
         let tx = conn.unchecked_transaction()?;
         if load_idempotent_response(&tx, &idempotency_request)?.is_some() {
             tx.commit()?;
-            return Ok(());
+            return Ok(None);
         }
         let project_id = entity_project_id(&tx, &payload.entity_kind, &payload.entity_id)?;
         anyhow::ensure!(
@@ -536,6 +544,19 @@ pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::
 
         match payload.entity_kind.as_str() {
             "codex" => {
+                let changed = if payload.origin == NarrativeChangeOrigin::Human || replay {
+                    let current = grimodex_core::undo_journal::codex_tag_links(
+                        &tx,
+                        &project_id,
+                        &payload.entity_id,
+                    )?;
+                    current.len() != unique_tag_ids.len()
+                        || current
+                            .keys()
+                            .any(|id| !unique_tag_ids.contains(id.as_str()))
+                } else {
+                    false
+                };
                 tx.execute(
                     "DELETE FROM codex_entry_tags WHERE entry_id = ?1",
                     params![payload.entity_id],
@@ -549,13 +570,14 @@ pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::
                 }
                 tx.execute(
                     "UPDATE codex_entries
-                        SET tags_cache = ?1, updated_at = ?2
+                        SET tags_cache = ?1, updated_at = ?2, version = version + ?5
                       WHERE id = ?3 AND project_id = ?4",
                     params![
                         tags_cache,
                         payload.updated_at,
                         payload.entity_id,
-                        project_id
+                        project_id,
+                        changed
                     ],
                 )?;
             }
@@ -654,8 +676,11 @@ pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::
         if payload.entity_kind == "codex" {
             flush_codex_fts_before_commit(&tx);
         }
+        let written = after["version"]
+            .as_i64()
+            .filter(|_| before["version"] != after["version"]);
         tx.commit()?;
-        Ok(())
+        Ok(written)
     })
 }
 
@@ -838,6 +863,7 @@ struct CodexRenameApplyOutcome {
     versions: Vec<Value>,
     feed_events: Vec<NarrativeChangeEventInput>,
     targets: Vec<CodexWriteTarget>,
+    foreshadow_rows: Vec<Value>,
 }
 
 fn apply_codex_rename_updates_in_tx(
@@ -850,6 +876,8 @@ fn apply_codex_rename_updates_in_tx(
     let mut targets = Vec::new();
     let mut versions = vec![Value::Null; updates.len()];
     let mut feed_events = Vec::with_capacity(updates.len());
+    let now_ms = event_timestamp(updated_at);
+    let mut foreshadows = ForeshadowRealign::default();
     let mut ordered_indices = (0..updates.len()).collect::<Vec<_>>();
     let mut keyed_indices = ordered_indices
         .drain(..)
@@ -1027,6 +1055,21 @@ fn apply_codex_rename_updates_in_tx(
         }
         match update.kind.as_str() {
             "scene-body" => {
+                rebuild_scene_authorship_in_tx(
+                    conn,
+                    &update.ref_id,
+                    &update.value,
+                    updated_at,
+                    SceneWrite::Edit(before_state["content"].as_str().unwrap_or_default()),
+                )?;
+                foreshadows.scene(
+                    conn,
+                    project_id,
+                    &update.ref_id,
+                    before_state["content"].as_str().unwrap_or_default(),
+                    &update.value,
+                    now_ms,
+                )?;
                 targets.push(CodexWriteTarget::SceneBody(update.ref_id.clone()));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
@@ -1144,10 +1187,13 @@ fn apply_codex_rename_updates_in_tx(
     // scene's body Source token (`version` is advanced above) and is carried by
     // the `scene` feed events pushed in the loop. It does not touch the Scope
     // generation, so no Scope binding refresh is made here (X1-2).
+    let (foreshadow_events, foreshadow_rows) = foreshadows.finish(conn, project_id, now_ms)?;
+    feed_events.extend(foreshadow_events);
     Ok(CodexRenameApplyOutcome {
         versions,
         feed_events,
         targets,
+        foreshadow_rows,
     })
 }
 
@@ -1178,6 +1224,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
     db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         if let Some(response) = load_idempotent_response(&tx, &idempotency_request)? {
+            let response = replay_foreshadow_receipt(&tx, &payload.project_id, response)?;
             tx.commit()?;
             return Ok(response);
         }
@@ -1185,6 +1232,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
             versions,
             feed_events,
             targets,
+            foreshadow_rows,
         } = apply_codex_rename_updates_in_tx(
             &tx,
             &payload.project_id,
@@ -1243,10 +1291,16 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
         append_target_events(&tx, &payload.project_id, session_id, timestamp, &targets)?;
         let response = json!({
             "versions": versions,
+            "foreshadowRows": foreshadow_rows,
             "changeEventUid": payload.event_uid,
             "maintenanceTransactionId": append.narrative.transaction_id,
         });
-        insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
+        insert_idempotent_response(
+            &tx,
+            &idempotency_request,
+            &payload.project_id,
+            &foreshadow_receipt(response.clone()),
+        )?;
         flush_codex_fts_before_commit(&tx);
         tx.commit()?;
         Ok(response)
@@ -1328,7 +1382,7 @@ pub fn apply_codex_rename(
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<Value> {
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
-                return Ok(response);
+                return replay_foreshadow_receipt(conn, &payload.project_id, response);
             }
             let entry_owned: i64 = conn.query_row(
                 "SELECT EXISTS(
@@ -1347,6 +1401,7 @@ pub fn apply_codex_rename(
                 versions,
                 feed_events,
                 mut targets,
+                foreshadow_rows,
             } = apply_codex_rename_updates_in_tx(
                 conn,
                 &payload.project_id,
@@ -1438,6 +1493,7 @@ pub fn apply_codex_rename(
                 "entityId": payload.entry_id,
                 "version": versions.last().and_then(|item| item.get("version")).and_then(Value::as_i64).unwrap_or(0),
                 "versions": versions,
+                "foreshadowRows": foreshadow_rows,
                 "changeEventUid": payload.event_uid,
                 "undoJournalId": undo_id,
                 "maintenanceTransactionId": append.narrative.transaction_id,
@@ -1446,7 +1502,7 @@ pub fn apply_codex_rename(
                 conn,
                 &idempotency_request,
                 &payload.project_id,
-                &response,
+                &foreshadow_receipt(response.clone()),
             )?;
             Ok(response)
         })();
@@ -3041,7 +3097,8 @@ pub struct TreeNodeCreatePayload {
 }
 
 /// DR-UND-1: columns of a deleted tree node that `tree_node_create` does not
-/// write, restored by a delete's Undo. Nested under `restoreState` so an
+/// write (`contextMode` is also accepted there, but only for a new note),
+/// restored by a delete's Undo. Nested under `restoreState` so an
 /// ordinary create cannot pass them by mistake and an unknown key is rejected
 /// (`deny_unknown_fields`) instead of silently dropped. `null` and a missing
 /// key both mean "leave the column as the INSERT wrote it" (the INSERT's
@@ -3114,6 +3171,23 @@ pub struct TreeNodeCreateWire {
     /// fingerprint of every other create is unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_scan_staging: bool,
+    /// 新しく作るメモの AI への渡し方。メモの作成だけが渡せて、行と一緒に書く。
+    /// 無い時は直列化しないので、ほかの作成の fingerprint は変わらない。
+    #[serde(
+        default,
+        deserialize_with = "present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_mode: Option<String>,
+}
+
+/// 欄がある時は文字列だけを受ける（`null` は「指定なし」とみなさずに断る）。
+fn present_string<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
+}
+
+fn is_context_mode(mode: &str) -> bool {
+    matches!(mode, "hidden" | "suppress" | "mentioned" | "always")
 }
 
 /// `restoreState` wire key -> `tree_nodes` column, for the columns an Undo of a
@@ -3246,7 +3320,7 @@ impl TreeNodeRestoreState {
         self.validate_chronicle_group()?;
         if let Some(mode) = self.context_mode.as_deref() {
             anyhow::ensure!(
-                matches!(mode, "hidden" | "suppress" | "mentioned" | "always"),
+                is_context_mode(mode),
                 "restoreState.contextMode must be hidden, suppress, mentioned, or always"
             );
         }
@@ -4268,6 +4342,7 @@ pub fn tree_node_create_with_authority(
             restore_state: None,
             link_receipt_id: None,
             require_scan_staging: false,
+            context_mode: None,
         },
         renderer_context,
     )
@@ -4286,7 +4361,18 @@ pub fn tree_node_create_wire_with_authority(
         restore_state,
         link_receipt_id,
         require_scan_staging,
+        context_mode,
     } = wire;
+    if let Some(mode) = context_mode.as_deref() {
+        anyhow::ensure!(
+            payload.node_type == "note" && restore_state.is_none(),
+            "contextMode is only accepted for a new note"
+        );
+        anyhow::ensure!(
+            is_context_mode(mode),
+            "contextMode must be hidden, suppress, mentioned, or always"
+        );
+    }
     if let Some(restore_state) = restore_state.as_ref() {
         // Only the Undo of a delete may use it (that Undo Journal's op_kind is
         // checked against the target below). Redo of a create, and every
@@ -4409,7 +4495,13 @@ pub fn tree_node_create_wire_with_authority(
         }
         let now = chrono::Utc::now().to_rfc3339();
         let content = payload.content.clone().unwrap_or_else(|| "{}".to_string());
-        let char_count = grimodex_core::pm_text::pm_doc_text_len(&content);
+        let char_count = match serde_json::from_str::<Value>(&content) {
+            Ok(doc) if payload.node_type == "scene" && doc["type"] == "doc" => {
+                i64::try_from(grimodex_core::authorship_count::count_doc(&doc).total())?
+            }
+            Ok(doc) => grimodex_core::pm_text::walk_pm_text_len(&doc),
+            Err(_) => grimodex_core::pm_text::utf16_text_len(&content),
+        };
         let sort_order = tree_sort_order_in_tx(
             &tx,
             &payload.project_id,
@@ -4465,8 +4557,9 @@ pub fn tree_node_create_wire_with_authority(
             &tx,
             "INSERT INTO tree_nodes
               (id, project_id, parent_id, node_type, title, sort_order, synopsis, status,
-               source_uri, source_mtime, content, char_count, created_at, updated_at, version, archived_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15)",
+               source_uri, source_mtime, content, char_count, created_at, updated_at, version, archived_at,
+               context_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15, ?16)",
             &[
                 Value::String(payload.id.clone()),
                 Value::String(payload.project_id.clone()),
@@ -4489,9 +4582,15 @@ pub fn tree_node_create_wire_with_authority(
                 Value::String(now.clone()),
                 Value::from(version),
                 archived_at.map_or(Value::Null, Value::String),
+                context_mode.map_or(Value::Null, Value::String),
             ],
             "run",
         )?;
+        if matches!(payload.node_type.as_str(), "scene" | "note") {
+            if let Some(content) = payload.content.as_deref() {
+                rebuild_scene_authorship_in_tx(&tx, &payload.id, content, &now, SceneWrite::Create)?;
+            }
+        }
         // DR-UND-1: restore the columns the INSERT does not write, in this same
         // transaction and before the Scope binding / Feed read the row.
         if let Some(restore_state) = restore_state.as_ref() {
@@ -4530,8 +4629,8 @@ pub fn tree_node_create_wire_with_authority(
                         context.authority_route == "history-replay"
                     });
                 Some(if author_undo {
-                    crate::trash_bin::links::undo(
-                        &tx, &payload.project_id, "scene", &payload.id, &journal_id, Some(receipt),
+                    crate::trash_bin::links::undo_scene(
+                        &tx, &payload.project_id, &payload.id, &journal_id, receipt,
                     )?
                 } else {
                     crate::trash_bin::links::skipped_scene_links(
@@ -4644,6 +4743,41 @@ pub fn tree_node_create_wire_with_authority(
         tx.commit()?;
         Ok(response)
     })
+}
+
+// 提案の作成前にも pending の結び付きがあるため、CASCADE で消える提案だけを先に控える。
+fn collect_scene_staging_ids(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    deleted_node_ids_json: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT id FROM prose_staging
+         WHERE project_id = ?1 AND scene_id IN (
+             SELECT id FROM tree_nodes WHERE project_id = ?1 AND node_type = 'scene'
+               AND id IN (SELECT value FROM json_each(?2))
+         )",
+    )?;
+    let ids = stmt.query_map([project_id, deleted_node_ids_json], |row| row.get(0))?;
+    ids.collect()
+}
+
+fn resolve_stage_links_after_scene_delete(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    staging_ids: &[String],
+) -> anyhow::Result<()> {
+    if staging_ids.is_empty() {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE session_work_task_links SET outcome = 'unknown', updated_at = datetime('now')
+         WHERE kind = 'tool_call' AND effect = 'stage' AND outcome = 'pending'
+           AND ref_id IN (SELECT value FROM json_each(?2))
+           AND task_id IN (SELECT task_id FROM session_work_tasks WHERE project_id = ?1)",
+        params![project_id, serde_json::to_string(staging_ids)?],
+    )?;
+    Ok(())
 }
 
 pub fn tree_node_delete(db: &Database, payload: TreeNodeDeletePayload) -> anyhow::Result<Value> {
@@ -4921,6 +5055,11 @@ pub fn tree_node_delete_wire_with_authority(
             .unwrap_or_else(|| payload.request_id.clone());
         let mut snapshots = Vec::new();
         let mut cascade_events = move_mount_children_to_root(&tx, &payload.project_id, kept)?;
+        let staging_ids = collect_scene_staging_ids(
+            &tx,
+            &payload.project_id,
+            &serde_json::to_string(&deleted_ids)?,
+        )?;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node
@@ -4964,6 +5103,7 @@ pub fn tree_node_delete_wire_with_authority(
             params![payload.node_id, payload.project_id],
         )?;
         anyhow::ensure!(deleted == 1, "tree node '{}' not found", payload.node_id);
+        resolve_stage_links_after_scene_delete(&tx, &payload.project_id, &staging_ids)?;
         cascade_events.extend(crate::phase_cascade_feed::update_events(
             &tx,
             phase_cascade,
@@ -5708,6 +5848,17 @@ fn tree_node_patch_in_tx(
             payload.node_id,
             payload.project_id
         );
+    }
+    if let Some(content) = patch.get("content") {
+        if matches!(before["nodeType"].as_str(), Some("scene" | "note")) {
+            rebuild_scene_authorship_in_tx(
+                tx,
+                &payload.node_id,
+                content.as_str().unwrap_or_default(),
+                &effective_updated_at,
+                SceneWrite::Edit(before["content"].as_str().unwrap_or_default()),
+            )?;
+        }
     }
     let row = select_tree_node(tx, &payload.project_id, &payload.node_id)?;
     if let Some(base_version) = payload.base_version {
@@ -8201,6 +8352,7 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             &payload.project_id,
             &journal.created_ids,
         )?;
+        let staging_ids = collect_scene_staging_ids(&tx, &payload.project_id, &created_ids_json)?;
         for id in journal.created_ids.iter().rev() {
             if before[id]["nodeType"] == "scene" {
                 scene_scope_events.extend(scene_scope_delete_event_in_tx(
@@ -8220,6 +8372,7 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
                 id
             );
         }
+        resolve_stage_links_after_scene_delete(&tx, &payload.project_id, &staging_ids)?;
         // Advance the Scope generation of every Scene that was or is live below
         // a folder this undo really re-placed. Scenes already refreshed above
         // and nodes the plan created (they no longer exist) are not refreshed again.
@@ -10237,11 +10390,31 @@ mod tests {
             tag_ids: vec!["tag-b".to_string(), "tag-a".to_string()],
             updated_at: Some("new".to_string()),
         };
-        set_entity_tags(&db, payload.clone()).expect("set tags");
+        let version = || {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT version FROM codex_entries WHERE id = 'c1'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+        };
+        let initial = version();
+        let written = set_entity_tags(&db, payload.clone()).expect("set tags");
+        assert_eq!(written, Some(initial + 1));
+        assert_eq!(version(), initial + 1);
+        let mut reordered = payload.clone();
+        reordered.request_id = "same-tags".into();
+        reordered.event_uid = "same-tags-event".into();
+        reordered.tag_ids.reverse();
+        assert_eq!(set_entity_tags(&db, reordered).expect("same tags"), None);
+        assert_eq!(version(), initial + 1);
         let mut retry = payload;
         retry.session_id = "tags-session-after-restart".to_string();
         retry.event_uid = "tags-event-after-restart".to_string();
-        set_entity_tags(&db, retry).expect("retry tags");
+        assert_eq!(set_entity_tags(&db, retry).expect("retry tags"), None);
+        assert_eq!(version(), initial + 1);
         assert!(set_entity_tags(
             &db,
             SetEntityTagsPayload {
@@ -10296,11 +10469,15 @@ mod tests {
             Ok(())
         })
         .expect("read cache");
+        assert_eq!(version(), initial + 1);
     }
 
     #[test]
-    fn entity_tags_feed_failure_rolls_back_links_and_cache() {
+    fn entity_tags_feed_failure_rolls_back_links_cache_and_version() {
         let db = fixture();
+        let before = db
+            .with_conn(|conn| crate::agent_writes::collect_codex_entry_snapshot(conn, "c1"))
+            .unwrap();
         db.with_conn(|conn| {
             conn.execute_batch(
                 "CREATE TRIGGER fail_tags_feed
@@ -10333,13 +10510,11 @@ mod tests {
                 [],
                 |row| row.get(0),
             )?;
-            let tags_cache: Option<String> = conn.query_row(
-                "SELECT tags_cache FROM codex_entries WHERE id = 'c1'",
-                [],
-                |row| row.get(0),
-            )?;
             assert_eq!(link_count, 0);
-            assert_eq!(tags_cache, None);
+            assert_eq!(
+                crate::agent_writes::collect_codex_entry_snapshot(conn, "c1")?,
+                before
+            );
             Ok(())
         })
         .expect("verify rollback");
@@ -11522,6 +11697,89 @@ mod tests {
     }
 
     #[test]
+    fn scene_authorship_unmarked_patch_preserves_rows() -> anyhow::Result<()> {
+        let db = fixture();
+        let before = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"甲乙"}]}]}"#;
+        db.execute(
+            "UPDATE tree_nodes SET content = ?1 WHERE id = 'moved'",
+            &[json!(before)],
+            "run",
+        )?;
+        db.execute(
+            "INSERT INTO authorship_spans (id, node_id, from_pos, to_pos, source)
+             VALUES ('original', 'moved', 1, 3, 'ai')",
+            &[],
+            "run",
+        )?;
+        let spans = "SELECT * FROM authorship_spans WHERE node_id = 'moved'";
+        let original = db.execute(spans, &[], "all")?;
+        assert_eq!(original.len(), 1);
+        let after = before.replace("甲乙", "丙丁戊");
+        let patch = serde_json::Map::from_iter([("content".into(), json!(after))]);
+        let saved = tree_node_patch(&db, tree_patch_payload("moved", patch, Some(0), "patch"))?;
+        assert_eq!(saved["content"], after);
+        assert_eq!(db.execute(spans, &[], "all")?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn scene_authorship_rename_rolls_back_body_and_rows() -> anyhow::Result<()> {
+        let db = fixture();
+        let content = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"A","marks":[{"type":"authorship","attrs":{"source":"ai"}}]}]}]}"#;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET content = ?1 WHERE id = 'moved'",
+                [content],
+            )?;
+            conn.execute_batch(
+                "INSERT INTO authorship_spans (id, node_id, from_pos, to_pos, source)
+                   VALUES ('original', 'moved', 1, 2, 'ai');
+                 CREATE TRIGGER stop_rename AFTER INSERT ON authorship_spans
+                   BEGIN SELECT RAISE(ABORT, 'stop rename'); END;",
+            )?;
+            Ok(())
+        })?;
+        let error = apply_codex_rename(
+            &db,
+            CodexRenameApplyPayload {
+                request_id: "rename-body".into(),
+                project_id: "p1".into(),
+                session_id: "rename-session".into(),
+                surface: None,
+                entry_id: "c1".into(),
+                updated_at: "2026-08-13T00:00:01Z".into(),
+                updates: vec![CodexRenameUndoUpdate {
+                    kind: "scene-body".into(),
+                    ref_id: "moved".into(),
+                    detail_definition_id: None,
+                    base_version: 0,
+                    value: content.replace('A', "BC"),
+                    char_count: Some(2),
+                    placed_beat_preview: None,
+                }],
+                event_summary: "{}".into(),
+                event_uid: "rename-event".into(),
+                timestamp: 1,
+                redo: false,
+                original_transaction_id: None,
+                undo_journal_id: None,
+            },
+        )
+        .expect_err("abort rename");
+        assert!(error.to_string().contains("stop rename"));
+        db.with_conn(|conn| {
+            let row: (String, i64, String) = conn.query_row(
+                "SELECT content, version, a.id FROM tree_nodes t JOIN authorship_spans a
+                 ON a.node_id = t.id WHERE t.id = 'moved'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(row, (content.into(), 0, "original".into()));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn codex_rename_snapshot_failure_rolls_back_bodies_and_all_ledgers() {
         let db = fixture();
         db.with_conn(|conn| {
@@ -11802,6 +12060,31 @@ mod tests {
             Ok(())
         })
         .expect("inspect tree replay");
+    }
+
+    #[test]
+    fn tree_scene_create_counts_ruby_base_but_not_reading_or_beat() {
+        let db = fixture();
+        let doc = serde_json::json!({"type":"doc","content":[
+            {"type":"paragraph","content":[
+                {"type":"ruby","attrs":{"base":"霧島","annotation":"きりしま"}},
+                {"type":"text","text":"😀"}
+            ]},
+            {"type":"sceneBeat","content":[{"type":"text","text":"次の指示"}]}
+        ]});
+        let mut scene = tree_create_payload("ruby-scene", "scene", "a8", Some("root"));
+        scene.content = Some(doc.to_string());
+        tree_node_create(&db, scene).expect("ルビのある場面を作る");
+        db.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT char_count FROM tree_nodes WHERE id = 'ruby-scene'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 4);
+            Ok(())
+        })
+        .expect("場面の文字数を確かめる");
     }
 
     #[test]
@@ -12235,6 +12518,129 @@ mod tests {
             Ok(())
         })
         .expect("inspect deterministic subtree transaction");
+    }
+
+    fn seed_pending_stage_links(db: &Database, scene_id: &str) -> anyhow::Result<()> {
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO chat_sessions(id, project_id)
+                   VALUES ('chat-a', 'p1'), ('chat-b', 'p1'), ('foreign', 'p2');
+                 INSERT INTO session_work_plans(plan_id, project_id, chat_session_id, status)
+                   VALUES ('a', 'p1', 'chat-a', 'active'), ('b', 'p1', 'chat-b', 'closed'),
+                          ('other', 'p2', 'foreign', 'active');
+                 INSERT INTO session_work_tasks(task_id, plan_id, project_id, position, title, status)
+                   SELECT plan_id, plan_id, project_id, 0, 'Task', 'ready' FROM session_work_plans;
+                 INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome, updated_at)
+                   SELECT task_id, 'tool_call', task_id, 'stage', 'pending', 'before'
+                   FROM session_work_tasks;",
+            )?;
+            conn.execute(
+                "INSERT INTO prose_staging(id, project_id, scene_id, proposed_content, base_version, source_surface)
+                 VALUES ('a', 'p1', ?1, '', 0, 'app'), ('b', 'p1', ?1, '', 0, 'app')",
+                [scene_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn scene_delete_keeps_in_flight_stage_links_in_the_same_chat() -> anyhow::Result<()> {
+        let db = fixture();
+        seed_pending_stage_links(&db, "moved")?;
+        db.with_conn(|conn| {
+            // 別の場面の提案は、結び付きを書いてから prose_staging を作るまでの間。
+            conn.execute_batch(
+                "INSERT INTO tree_nodes(id, project_id, node_type, title) VALUES ('kept', 'p1', 'scene', 'Kept');
+                 UPDATE chat_sessions SET node_id = 'kept' WHERE id = 'chat-a';
+                 INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome, updated_at)
+                   VALUES ('a', 'tool_call', 'in-flight', 'stage', 'pending', 'before');",
+            )?;
+            Ok(())
+        })?;
+        tree_node_delete(&db, tree_delete_payload("moved"))?;
+        db.with_conn(|conn| {
+            let (outcome, updated_at): (String, String) = conn.query_row(
+                "SELECT outcome, updated_at FROM session_work_task_links
+                 WHERE task_id = 'a' AND ref_id = 'in-flight'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(outcome, "pending");
+            assert_eq!(updated_at, "before");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn scene_delete_resolves_stage_links_across_chats_only_in_its_project() -> anyhow::Result<()> {
+        let db = fixture();
+        seed_pending_stage_links(&db, "moved")?;
+        db.with_conn(|conn| {
+            // pending_approval は現行の CHECK 外。既存の解決関数の試験と同じくこの行だけ許す。
+            conn.execute_batch(
+                "INSERT INTO tree_nodes(id, project_id, node_type, title) VALUES ('kept', 'p1', 'scene', 'Kept');
+                 INSERT INTO prose_staging(id, project_id, scene_id, proposed_content, base_version, status, source_surface)
+                   VALUES ('accepted', 'p1', 'kept', '', 0, 'accepted', 'app'),
+                          ('proposed', 'p1', 'kept', '', 0, 'proposed', 'app');
+                 PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO prose_staging(id, project_id, scene_id, proposed_content, base_version, status, source_surface)
+                   VALUES ('pending_approval', 'p1', 'kept', '', 0, 'pending_approval', 'app');
+                 PRAGMA ignore_check_constraints = OFF;
+                 INSERT INTO session_work_task_links(task_id, kind, ref_id, effect, outcome, updated_at)
+                   SELECT 'a', 'tool_call', id, 'stage', 'pending', 'before' FROM prose_staging WHERE scene_id = 'kept';",
+            )?;
+            Ok(())
+        })?;
+        tree_node_delete(&db, tree_delete_payload("moved"))?;
+        db.with_conn(|conn| {
+            for id in ["a", "b", "accepted", "proposed", "pending_approval", "other"] {
+                let (outcome, updated): (String, bool) = conn.query_row(
+                    "SELECT outcome, updated_at <> 'before' FROM session_work_task_links WHERE ref_id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let resolved = matches!(id, "a" | "b");
+                assert_eq!(outcome, if resolved { "unknown" } else { "pending" }, "{id}");
+                assert_eq!(updated, resolved, "{id}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn subtree_scene_delete_rolls_back_stage_links_on_feed_failure() -> anyhow::Result<()> {
+        let db = fixture();
+        tree_node_create(
+            &db,
+            tree_create_payload("child", "scene", "a0", Some("root")),
+        )?;
+        seed_pending_stage_links(&db, "child")?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_tree_subtree_feed BEFORE INSERT ON narrative_change_events
+                 WHEN (SELECT count(*) FROM session_work_task_links WHERE outcome = 'unknown') = 2
+                 BEGIN SELECT RAISE(ABORT, 'forced feed failure after resolution'); END;",
+            )?;
+            Ok(())
+        })?;
+        let error = tree_node_delete(&db, tree_delete_payload("root")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("forced feed failure after resolution"),
+            "{error}"
+        );
+        db.with_conn(|conn| {
+            let restored: i64 = conn.query_row(
+                "SELECT count(*) FROM session_work_task_links l JOIN prose_staging s ON s.id = l.ref_id
+                 JOIN tree_nodes n ON n.id = s.scene_id
+                 WHERE n.id = 'child' AND l.outcome = 'pending' AND l.updated_at = 'before'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(restored, 2);
+            Ok(())
+        })
     }
 
     #[test]

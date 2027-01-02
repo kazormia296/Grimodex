@@ -70,7 +70,7 @@ fn scene_context_includes_only_ai_visible_setup_titles() -> anyhow::Result<()> {
         })?;
         let context = get_scene_context(&db, "second-note".into())?;
         assert_eq!(context.setup_scene_rows.len(), usize::from(visible));
-        assert_eq!(context.payoffs.len(), 1);
+        assert_eq!(context.payoffs.len(), usize::from(visible));
     }
     Ok(())
 }
@@ -192,6 +192,11 @@ fn edits_and_deletes_legacy_note_foreshadows() -> anyhow::Result<()> {
             edit(&db, version(&expected), patch)?;
             expected["version"] = json!(version(&expected) + 1);
             expected[field] = value;
+            // A change to the root payoff (confirmed, scene, or range) drops the
+            // migrated legacy-payoff child row, so the child is gone from here on.
+            if field == "payoffConfirmed" {
+                expected["payoffs"] = json!([]);
+            }
             assert_eq!(
                 snapshot(&db),
                 expected,
@@ -203,6 +208,7 @@ fn edits_and_deletes_legacy_note_foreshadows() -> anyhow::Result<()> {
             edit(&db, version(&expected), json!({ "payoffFromPos": 7 }))?;
             expected["version"] = json!(version(&expected) + 1);
             expected["payoffFromPos"] = json!(7);
+            expected["payoffs"] = json!([]);
             assert_eq!(snapshot(&db), expected);
         }
         let receipt = remove(&db, version(&expected))?;
@@ -212,7 +218,7 @@ fn edits_and_deletes_legacy_note_foreshadows() -> anyhow::Result<()> {
 }
 
 #[test]
-fn deletes_note_payoff_child_after_clearing_root_payoff() -> anyhow::Result<()> {
+fn deletes_note_foreshadow_after_clearing_root_payoff() -> anyhow::Result<()> {
     let db = fixture("scene", "note")?;
     let mut expected = snapshot(&db);
     edit(
@@ -224,6 +230,8 @@ fn deletes_note_payoff_child_after_clearing_root_payoff() -> anyhow::Result<()> 
     expected["payoffSceneId"] = Value::Null;
     expected["payoffFromPos"] = Value::Null;
     expected["payoffToPos"] = Value::Null;
+    // Clearing the root payoff drops the migrated legacy-payoff child row.
+    expected["payoffs"] = json!([]);
     assert_eq!(snapshot(&db), expected);
     let receipt = remove(&db, 1)?;
     assert_deleted(&db, &receipt, &expected)
@@ -612,5 +620,20 @@ fn foreshadow_ai_apply_still_requires_scene_locations() -> anyhow::Result<()> {
     undo()?;
     redo()?;
     assert_eq!(table_count(&db, "foreshadows"), 2);
+    Ok(())
+}
+
+#[test]
+fn author_edit_is_not_limited_by_the_placement_of_the_setups() -> anyhow::Result<()> {
+    let db = fixture("note", "scene")?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE tree_nodes SET context_mode = 'hidden' WHERE id = 'note'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let edited = edit(&db, 0, json!({ "title": "Edited by the author" }))?;
+    assert_eq!(version(&edited), 1);
     Ok(())
 }

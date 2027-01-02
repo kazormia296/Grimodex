@@ -37,7 +37,7 @@ Settingsパネルはプロジェクト設定、AI設定、エディタ設定、�
 
 ## カテゴリ一覧
 
-カテゴリは `SETTINGS_CATEGORIES`（`src/features/settings/types.ts`）が正本で、現状 **12 カテゴリ**（License は licensing 無効ビルドでは `CategoryNav` が項目ごと非表示にする）。
+カテゴリは `SETTINGS_CATEGORIES`（`src/features/settings/types.ts`）が正本で、現状 **12 カテゴリ**（License は、licensing 無効ビルドでは端末に認証記録がある場合だけお礼を表示し、記録がない場合は `CategoryNav` が項目ごと非表示にする）。
 
 | カテゴリ | 内容 |
 |---------|------|
@@ -51,7 +51,7 @@ Settingsパネルはプロジェクト設定、AI設定、エディタ設定、�
 | Map | Map パネルの新規付箋・エッジの既定（パレット / 色スロット / エッジスタイル） |
 | Linter | 校正ルールの ON/OFF と重要度、用語辞書、スニペット単位の無視リスト管理 |
 | Usage | プロジェクト単位の AI トークン使用量・推定コスト・prompt cache 読込率・サーフェス別内訳（表示のみ） |
-| License | ライセンス認証状態・キー入力・端末解除・再検証（licensing 有効ビルドのみ） |
+| License | licensing 有効ビルド: ライセンス認証状態・キー入力・端末解除・再検証。licensing 無効ビルド: 認証記録がある端末だけ、ベータ協力のお礼を表示 |
 | About | アプリ情報、利用規約、開発者メッセージ、THIRD_PARTY_LICENSES 一覧 |
 
 > Project / AI / Editor の各カテゴリは `SettingScopeHeader` でグローバル設定セクションとプロジェクト設定セクションを視覚的に分ける。AI カテゴリのプロジェクトスコープには、以前 Project カテゴリにあった AI 使用ポリシー・AI 作品設定（Outline / 対象読者 / Style guide / AI instructions）が集約されている（`AiProjectSettings`、i18n キーは互換のため `settings.project.*` のまま）。
@@ -366,6 +366,14 @@ Chat の Web 検索（RAG）のドメイン許可/拒否ポリシーを設定す
 | 縦書きモード | トグル | OFF | `editor.verticalMode` |
 | 縦中横 | ドロップダウン | `2` | `editor.tateChuYoko`（`off` / `2`=2桁のみ正立結合 / `all`=全桁）。縦書き時に半角数字を正立結合する |
 
+### ルビ（自動ルビ）（2027-01-02 追記）
+
+| 設定 | 種別 | 初期値 | 詳細 |
+|------|------|--------|------|
+| 自動ルビ | トグル | OFF | `editor.autoRuby`（プロジェクト単位）。読みの登録された Codex の項目名・別名を打つと、そのシーンで最初の所にルビを付ける。決まりは Editorパネル設計書の「自動ルビ」 |
+
+画面に出ない控えとして `editor.autoRubyDeclinedReadings`（プロジェクト単位）がある。かなの別名を読みに「使わない」と答えた項目と表記の組を持ち、同じ名前について聞き直さない。
+
 ### 段落スタイル（2026-06-18 追記）
 
 CSS の禁則・字下げ・和欧スペーシング。いずれもプロジェクト固有設定（作品ごとに変えうる）。
@@ -675,7 +683,12 @@ Linter 設定は `app_settings` テーブルではなく専用の `lintConfigSto
 
 ## License カテゴリ（2026-06-18 追記）
 
-ライセンス認証の状態確認・キー入力・端末解除・再検証を行う（`LicenseCategory`、ライセンス認証設計書 §7）。licensing 無効ビルドでは `CategoryNav` が項目ごと非表示にする（`LicenseCategory` も `licensingEnabled` が false なら `null` を返す）。状態は `useLicenseStore` から購読する。
+ライセンス認証の状態確認・キー入力・端末解除・再検証を行う（`LicenseCategory`、ライセンス認証設計書 §7）。状態は `useLicenseStore` から購読し、表示の種類は `licenseCategoryMode`（`src/features/settings/types.ts`）で決まる。
+
+- licensing 有効ビルド: 下の表の管理画面を表示する。
+- licensing 無効ビルド: `status` が `disabled` で `hasPriorActivation` が true の場合だけ、お礼の一文（`license.settings.betaThanks`）を表示する。それ以外は `CategoryNav` が項目ごと非表示にし、`LicenseCategory` も `null` を返す。
+- `hasPriorActivation` は、`license.json` にキーと activation ID があり失効していない認証記録の有無を表す。表示だけに使い、機能の許可や制限には使わない。
+- お礼だけのタブはアプリ内ヘルプのツールの一覧に含めない。AI 用の画面の状態（`get_ui_state`）でこのタブを開いている場合は、About と同じ値を返す。
 
 | 状態 | 表示・操作 |
 |------|-----------|
@@ -758,7 +771,7 @@ UI の外観など「どのプロジェクトを開いても同じであって�
 | AI (Beat 連携 `beat.injectIntoContext` / `beat.inferRoles` / `beat.roleInferenceConfidenceThreshold`) | `project_settings` テーブル | プロジェクト固有 |
 | AI (プロンプト追記 `aiPrompt.custom.*`) | `project_settings` テーブル | プロジェクト固有 |
 | Editor (フォント / 行間 / アニメーション / インライン AI / Beat 表示 / `goal.dailyDefaultChars` 等のユーザー嗜好) | `global-settings.json` | グローバル |
-| Editor (`wordBreak` / `lineBreak` / `paragraphIndent` / `textAutospace` / `verticalMode` / `tateChuYoko` / `targetCharCount` / `goal.dailyChars`) | `project_settings` テーブル | プロジェクト固有（作品ごとに変えうる） |
+| Editor (`wordBreak` / `lineBreak` / `paragraphIndent` / `textAutospace` / `verticalMode` / `tateChuYoko` / `autoRuby` / `targetCharCount` / `goal.dailyChars`) | `project_settings` テーブル | プロジェクト固有（作品ごとに変えうる） |
 | Display (theme / colorTheme / uiLanguage / uiScale / `display.uiFontFamily`) | `global-settings.json` | グローバル |
 | Display (reduceMotion / Codex highlight / Attribution opacity 等) | `global-settings.json`（`KEY_SCOPE` 上は `global`） | グローバル |
 | Keys (`keys.bindings`) | `global-settings.json` | グローバル |

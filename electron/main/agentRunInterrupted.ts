@@ -51,7 +51,12 @@ const RECOVERY_RETRY_INTERVAL_MS = 5 * 60_000;
 type Recovery = ReturnType<AgentRunLifecycle["recorder"]["recoverWorkspace"]>;
 const recoveryRetries = new WeakMap<
   AgentRunLifecycle,
-  { binding: string; startedAt: number; pending?: Recovery }
+  {
+    binding: string;
+    startedAt: number;
+    startedWall: number;
+    pending?: Recovery;
+  }
 >();
 
 const TERMINAL_REASONS = {
@@ -428,6 +433,13 @@ export function readyRead<T extends MastraAgentTurnInvokeContext>(
     if (row === null) throw new ReadFailure("conflict");
     const view = parseRunView(row, request);
     if (view.runId !== runId) return unavailable();
+    // 状態照会を経ない再開でも、旧 owner の回答待ちを引き継がない。
+    if (
+      command === resume &&
+      !view.ownedByCaller &&
+      view.waitingFor === "approval"
+    )
+      return unavailable();
     return {
       view,
       raw: row,
@@ -816,6 +828,47 @@ function canDiscardUnreadable(
   );
 }
 
+function recoveryFloorAt(activityAt: unknown) {
+  // SQLite の datetime('now') は UTC。書込み時の下限は Native が再検証する。
+  return typeof activityAt === "string"
+    ? Date.parse(activityAt.replace(" ", "T") + "Z") +
+        AGENT_RUN_TAKEOVER_STALE_SECS * 1_000
+    : NaN;
+}
+
+// 持ち主が別で承認待ちの回。承認の閉鎖は活動時刻の下限に依らず、読み直しで確かめる。
+// 終了中の回は承認を閉じないので、下限どおりに回収を待つ（読むたびに回収を呼ばない）。
+function pendingApproval(view: RunView) {
+  return (
+    view.waitingFor === "approval" &&
+    !view.ownedByCaller &&
+    view.status !== "finalizing"
+  );
+}
+
+// 承認を閉じられなかった回は、続きを出さない。作者の破棄は残す（表示は既存の文言）。
+export function withheldResume(status: Status): Status {
+  if (status.status !== "found" || !status.resumable) return status;
+  return {
+    ...status,
+    phase: "not_resumable",
+    resumable: false,
+    resumeKind: null,
+    waitingFor: null,
+    reason: null,
+    ...(status.originRoute ? { contentAvailable: false } : {}),
+  };
+}
+
+// 作者の破棄は活動時刻を問わない。回収の下限（30 分）は回収待ちの続けるだけに使う。
+function canDiscardUnfinished(reader: Reader, row: RunView) {
+  return (
+    isWord(["running", "waiting_user", "waiting_approval"], row.status) &&
+    !row.ownedByCaller &&
+    !reader.port.isDriving(row.runId, row.chatSessionId, row.turnId)
+  );
+}
+
 async function projectStatus(
   reader: Reader,
   request: Scope,
@@ -838,6 +891,9 @@ async function projectStatus(
   return {
     status: "found",
     ...(unreadable ? { canDiscardUnreadable: true } : {}),
+    ...(userMessageComplete && canDiscardUnfinished(reader, row)
+      ? { canDiscardUnfinished: true }
+      : {}),
     runId: row.runId,
     version: row.version,
     runStatus: row.status,
@@ -853,13 +909,27 @@ async function projectStatus(
   };
 }
 
-function retryRecovery(lifecycle: AgentRunLifecycle, reader: Reader) {
+function retryRecovery(
+  lifecycle: AgentRunLifecycle,
+  reader: Reader,
+  floorAt: number,
+  approval: boolean,
+) {
   const { binding } = reader;
   const previous = recoveryRetries.get(lifecycle);
   const now = performance.now();
+  const startedWall = Date.now();
+  // 承認の閉鎖は活動時刻の下限に依らない（下限は、承認のない回収だけに使う）。
+  if (!approval && !(floorAt <= startedWall)) return;
   if (previous?.binding === binding) {
     if (previous.pending) return previous.pending;
-    if (now - previous.startedAt < RECOVERY_RETRY_INTERVAL_MS) return;
+    // 前回の開始後にこの回が下限を迎えた場合だけ、間隔を待たない。
+    if (
+      !approval &&
+      previous.startedWall >= floorAt &&
+      now - previous.startedAt < RECOVERY_RETRY_INTERVAL_MS
+    )
+      return;
   }
 
   const recover = async () =>
@@ -867,7 +937,11 @@ function retryRecovery(lifecycle: AgentRunLifecycle, reader: Reader) {
       minActivityAgeSecs: AGENT_RUN_TAKEOVER_STALE_SECS,
     });
   reader.check();
-  const attempt: NonNullable<typeof previous> = { binding, startedAt: now };
+  const attempt: NonNullable<typeof previous> = {
+    binding,
+    startedAt: now,
+    startedWall,
+  };
   recoveryRetries.set(lifecycle, attempt);
   attempt.pending = recover().finally(() => {
     attempt.pending = undefined;
@@ -913,28 +987,30 @@ export async function readInterruptedStatus(
           version: view.version,
         };
       }
-      before = await projectStatus(reader, request, view, checks);
-      reader.check();
-      // SQLite の datetime('now') は UTC。本当の下限は Native が書込み時に判定する。
-      const stale =
-        typeof activityAt === "string" &&
-        Date.parse(activityAt.replace(" ", "T") + "Z") <=
-          Date.now() - AGENT_RUN_TAKEOVER_STALE_SECS * 1_000;
-      if (view.ownedByCaller || view.status === "interrupted" || !stale)
-        return before;
+      const floorAt = recoveryFloorAt(activityAt);
+      const approval = pendingApproval(view);
+      // 承認の閉鎖が確かめられなければ、回収前の候補には戻さない。
+      if (!approval) {
+        before = await projectStatus(reader, request, view, checks);
+        reader.check();
+        if (view.ownedByCaller || view.status === "interrupted") return before;
+      }
 
-      const recovery = retryRecovery(lifecycle, reader);
-      if (!recovery) return before;
+      const recovery = retryRecovery(lifecycle, reader, floorAt, approval);
+      if (!recovery) return before ?? unavailable();
       const result = await reader
         .waitBeforeDeadline(recovery)
         .catch(() => undefined);
       reader.checkCurrent();
-      if (result?.kind !== "done") return before;
-      if (
-        result.ownerFailures > 0 &&
-        !result.results.some(({ runId }) => runId === view.runId)
-      )
-        return before;
+      // 承認の回は、閉じられたかを下の読み直しで確かめる。
+      if (!approval) {
+        if (result?.kind !== "done") return before ?? unavailable();
+        if (
+          result.ownerFailures > 0 &&
+          !result.results.some(({ runId }) => runId === view.runId)
+        )
+          return before ?? unavailable();
+      }
     } catch (error) {
       const retry = recoveryRetries.get(lifecycle);
       // 共有に届く前に回収が書き込むと、最初の読みで版の照合に失敗する。
@@ -955,7 +1031,10 @@ export async function readInterruptedStatus(
         ? await projectStatus(reader, request, refreshed.view, checks)
         : ({ status: "none" } as const);
       reader.check();
-      return after;
+      // 承認の閉鎖が残った回は、続きと次の承認を出さず、作者の破棄だけ残す。
+      return refreshed && pendingApproval(refreshed.view)
+        ? withheldResume(after)
+        : after;
     } catch (error) {
       reader.checkCurrent();
       if (
@@ -1112,7 +1191,23 @@ export async function closeInterruptedAfterPreserve(
     const result = await reader.waitBeforeDeadline(
       reader.port.enqueueClose(runId, async (): Promise<Close> => {
         const { view: row } = await reader.readView(runId);
-        if (row.version !== expectedVersion) return { status: "conflict" };
+        if (row.version !== expectedVersion || row.status !== ref.status)
+          return { status: "conflict" };
+        if (canDiscardUnfinished(reader, row)) {
+          if (
+            historyCutMessageId !== undefined ||
+            !(await readPersistence(reader, request, row)).userMessageComplete
+          )
+            return { status: "conflict" };
+          reader.check();
+          const status = await reader.port.close({
+            runId,
+            version: row.version,
+            status: "discarded",
+            discardMode: "unfinished",
+          });
+          return { status };
+        }
         const state = await classify(reader, request, row);
         if (state?.plan === "unavailable") {
           if (historyCutMessageId !== undefined || !state.userMessageComplete)
@@ -1141,7 +1236,7 @@ export async function closeInterruptedAfterPreserve(
             runId,
             version: row.version,
             status: "discarded",
-            discardReplyOnly: true,
+            discardMode: "replyOnly",
           });
           return status === "discarded"
             ? { status: "discarded_unreadable" }

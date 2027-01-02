@@ -1,13 +1,17 @@
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { IpcInvokeError } from "@/lib/tauri";
 import { getNode, updateNode } from "@/features/tree/api";
 import { parseSourceUri } from "./sourceUri";
-import { pmJsonToMarkdown } from "./markdownBridge";
+import { SceneBodyRenderError } from "@/features/export/exportEngine";
+import { pmJsonToMarkdownForWrite } from "./markdownBridge";
 import * as mountApi from "./api";
 import {
   isCurrentDiskContent,
   rememberDiskContent,
 } from "./diskContentBaseline";
 import { hasReloadConflict, useExternalRootStore } from "./externalRootStore";
-import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
+import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
@@ -28,6 +32,9 @@ const failedWrites = new Map<
   string,
   { draft: WriteBackDraft; error: unknown }
 >();
+// 作者が「破棄」で捨てた書き戻しの失敗の場面。同じ起動の中だけ覚え、次にその場面を照合した時に
+// 取り込みで本文を置き換えず、競合として知らせる。再起動で消える（メモリだけ）。
+const discardedWrites = new Set<string>();
 let draftGeneration = 0;
 const DEBOUNCE_MS = 500;
 const MAX_STRICT_DRAIN_ROUNDS = 50;
@@ -56,6 +63,23 @@ export function hasPendingWriteBack(sceneId: string): boolean {
     inFlightWrites.has(sceneId) ||
     failedWrites.has(sceneId)
   );
+}
+
+/**
+ * 「破棄」を選んだ時だけ呼ぶ。失敗した書き戻しの印だけを捨て、予約・書込み中の分と DB・file には
+ * 触れない。捨てた場面は、同じ起動の中で次に照合した時に競合として知らせる（置き換えない）。
+ */
+export function discardFailedWriteBacks(): void {
+  for (const sceneId of failedWrites.keys()) discardedWrites.add(sceneId);
+  failedWrites.clear();
+}
+
+export function hasDiscardedWriteBack(sceneId: string): boolean {
+  return discardedWrites.has(sceneId);
+}
+
+export function forgetDiscardedWriteBack(sceneId: string): void {
+  discardedWrites.delete(sceneId);
 }
 
 function hasPendingWriteBackForScenes(sceneIds: ReadonlySet<string>): boolean {
@@ -90,6 +114,13 @@ export async function cancelWriteBack(sceneId: string): Promise<void> {
   throw new Error("External write-back cancellation did not reach quiescence");
 }
 
+function isWriteConflict(error: unknown): boolean {
+  return (
+    error instanceof IpcInvokeError &&
+    error.code === "EXTERNAL_MOUNT_WRITE_CONFLICT"
+  );
+}
+
 async function flushWriteBack(
   sceneId: string,
   sourceUri: string,
@@ -100,7 +131,25 @@ async function flushWriteBack(
   // 保管中の場面は書かずに終える。本文は DB にあり、表示にする時の照合で扱う。
   if ((await getNode(sceneId))?.archivedAt) return;
   const { rootId, relPath } = parsed;
-  const markdown = pmJsonToMarkdown(pmJson);
+  const enqueueConflict = async (incomingContent: string) => {
+    const incomingMtime = await mountApi.getExternalFileMtime(rootId, relPath);
+    // 読み直す間に届いた競合を古い読みで置き換えない。
+    if (hasReloadConflict(sceneId)) return;
+    useExternalRootStore.getState().enqueueConflict({
+      sceneId,
+      rootId,
+      relPath,
+      incomingContent,
+      incomingMtime,
+    });
+  };
+  // 描画できない本文は、file に触れる前に失敗にする（空の行で置き換えない）。
+  let markdown: string;
+  try {
+    markdown = pmJsonToMarkdownForWrite(pmJson);
+  } catch {
+    throw new SceneBodyRenderError(sceneId);
+  }
   const incomingContent = await mountApi.readExternalFile(rootId, relPath);
   // 書き込む場合は、競合の確認から書込みの開始まで await を挟まない。
   if (hasReloadConflict(sceneId)) {
@@ -110,28 +159,50 @@ async function flushWriteBack(
     incomingContent !== markdown &&
     !isCurrentDiskContent(sceneId, sourceUri, incomingContent)
   ) {
-    const incomingMtime = await mountApi.getExternalFileMtime(rootId, relPath);
-    if (!hasReloadConflict(sceneId)) {
-      useExternalRootStore.getState().enqueueConflict({
-        sceneId,
-        rootId,
-        relPath,
-        incomingContent,
-        incomingMtime,
-      });
-    }
+    await enqueueConflict(incomingContent);
     throw new Error("External write-back is waiting for the reload conflict");
   }
-  useExternalRootStore.getState().mutePath(rootId, relPath);
+  // この書込みの除外を置く前に、直前の書込みの除外（その通知を待つもの）を覚えておく。
+  const mutes = useExternalRootStore.getState();
+  const previousMute = mutes.mutedWrites.find(
+    (m) => m.rootId === rootId && m.relPath === relPath,
+  );
+  mutes.mutePath(rootId, relPath);
   rememberDiskContent(sceneId, sourceUri, markdown, true);
-  await mountApi.writeExternalFile(rootId, relPath, markdown);
+  let sourceMtime: string;
+  try {
+    sourceMtime = await mountApi.writeExternalFile(
+      rootId,
+      relPath,
+      markdown,
+      incomingContent,
+    );
+  } catch (error) {
+    if (!isWriteConflict(error)) {
+      // この書込みの通知は来ないので、除外はこの書込みの前の期限に合わせる。前の除外が無ければ外す。
+      const remaining = previousMute ? previousMute.until - Date.now() : 0;
+      useExternalRootStore
+        .getState()
+        .mutePath(rootId, relPath, Math.max(0, remaining));
+      throw error;
+    }
+    // 書けなかった本文を控えから外し、次の監視通知も受け付ける。
+    rememberDiskContent(sceneId, sourceUri, incomingContent);
+    useExternalRootStore.getState().mutePath(rootId, relPath, 0);
+    try {
+      await enqueueConflict(await mountApi.readExternalFile(rootId, relPath));
+    } catch {
+      // 読み直せなくても、元の競合を通知して下書きを次の照合に残す。
+    }
+    throw error;
+  }
   rememberDiskContent(sceneId, sourceUri, markdown);
   // persistSceneBody commits this exact snapshot to the DB before scheduling
   // OUT. Rewriting it after the slower disk await lets an old disk write land
   // after a newer editor save and roll the DB back. OUT therefore owns only
   // the external file plus sync metadata/index publication.
-  await updateNode(sceneId, { sourceMtime: new Date().toISOString() });
-  scheduleSceneIndex(sceneId);
+  await updateNode(sceneId, { sourceMtime });
+  scheduleCommittedSceneIndex(sceneId);
 }
 
 function startWriteBack(sceneId: string, draft: WriteBackDraft): Promise<void> {
@@ -142,11 +213,17 @@ function startWriteBack(sceneId: string, draft: WriteBackDraft): Promise<void> {
   inFlightWrites.set(sceneId, write);
   void write
     .then(() => {
-      if (inFlightWrites.get(sceneId) === write) failedWrites.delete(sceneId);
+      if (inFlightWrites.get(sceneId) !== write) return;
+      failedWrites.delete(sceneId);
+      // 書けたら file と DB は揃うので、捨てた印も要らない。
+      discardedWrites.delete(sceneId);
     })
     .catch((error: unknown) => {
       if (inFlightWrites.get(sceneId) === write) {
         failedWrites.set(sceneId, { draft, error });
+        if (isWriteConflict(error)) {
+          toast.error(i18next.t("externalMount.toast.writeConflict"));
+        }
       }
     })
     .finally(() => {
@@ -271,6 +348,7 @@ registerQuiescenceProvider({
   id: createQuiescenceProviderId("external-file-write-back"),
   stage: "external-write-back",
   flush: flushAllWriteBacksStrict,
+  discard: discardFailedWriteBacks,
   generation: () => draftGeneration,
   recovery: () =>
     [...failedWrites.entries()].map(([sceneId, { draft }]) => ({
@@ -289,4 +367,5 @@ export function _resetWriteBackTimers(): void {
   scheduledWrites.clear();
   inFlightWrites.clear();
   failedWrites.clear();
+  discardedWrites.clear();
 }

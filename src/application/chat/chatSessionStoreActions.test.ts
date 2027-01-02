@@ -44,6 +44,82 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("会話の分岐は参照だけを置き、場面とノートの言及は元の会話で編集できる", async () => {
+  const ids = ["other-scene", "note"];
+  const message = {
+    id: "user",
+    sessionId: "A",
+    role: "user" as const,
+    content: "@場面 と @資料",
+    metadata: JSON.stringify({ mentioned_scene_ids: ids }),
+    createdAt: session("A").createdAt,
+  };
+  setState({
+    messages: [message],
+    isStreaming: false,
+    streamingSessionIds: new Set(),
+  });
+  vi.spyOn(chatApi, "createSession").mockResolvedValue(session("C"));
+  vi.spyOn(chatApi, "addMessage").mockImplementation(
+    async (sessionId, role, content) => ({
+      id: "link",
+      sessionId,
+      role,
+      content,
+      createdAt: session("C").createdAt,
+    }),
+  );
+  vi.mocked(chatApi.listMessages).mockResolvedValue([message]);
+  vi.spyOn(chatApi, "deleteMessages").mockResolvedValue();
+  await getState().createLinkedSession();
+  expect(getState().messages).toMatchObject([
+    { sessionId: "C", role: "system" },
+  ]);
+  expect(getState().messages[0].metadata).toBeFalsy();
+  await getState().selectSession("A");
+  expect(getState().editUserMessage(message.id)).toEqual({
+    content: message.content,
+    mentionedSceneIds: ids,
+  });
+});
+
+it("元の行が削除された要約のある会話を開くと、残った行を要約前の表示にする", async () => {
+  const row = (id: string) => ({
+    id,
+    sessionId: "B",
+    role: "user" as const,
+    content: id,
+    isSummarized: 1,
+    createdAt: session("B").createdAt,
+  });
+  const summary = (id: string, generation: number, sourceMsgCount: number) => ({
+    id,
+    sessionId: "B",
+    summary: id,
+    sourceMessageIds: [`row-${id}`],
+    sourceMsgCount,
+    generation,
+    createdAt: session("B").createdAt,
+  });
+  vi.mocked(chatApi.listMessages).mockResolvedValue([
+    row("row-1"),
+    row("row-2"),
+  ]);
+  vi.mocked(chatApi.listSummaries).mockResolvedValue([
+    summary("1", 1, 1),
+    summary("2", 2, 2),
+  ]);
+  await getState().selectSession("B");
+  expect(getState().messages).toMatchObject([
+    { id: "row-1", isSummarized: 1 },
+    { id: "row-2", isSummarized: 0 },
+  ]);
+  expect(getState()).toMatchObject({
+    summaryCount: 1,
+    maxSummaryGeneration: 1,
+  });
+});
+
 it("返事中の会話を止めずに別の会話と場面へ移動できる", async () => {
   await getState().selectSession("B");
   expect(getState().activeSessionId).toBe("B");

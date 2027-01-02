@@ -24,10 +24,12 @@ import type { DropTarget, DropPoint } from "@/store/dropTargetRegistry";
 import { getFocusedEditor } from "@/store/focusedContentEditorStore";
 import { isEditorLockedByInlineAiPeer } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { insertTrashItemIntoEditor } from "./editorInsert";
+import { getEditorDocumentKey } from "@/features/editor/inlineAi/editorDocumentRegistry";
 import type { TrashItemData, TrashSubKind } from "./types";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStore } from "@/features/codex/codexStore";
-import { scheduleMentionBackfillAfterCreate } from "@/features/codex/mentionBackfill";
+import { codexNamesForTrashInsert } from "./insertNames";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useMapStore } from "@/features/map/mapStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
@@ -93,8 +95,9 @@ export async function dispatchDrop(
   }
   if (simpleStructuralRestore) {
     const restored = await restoreStructuralTrashItem(item, {});
-    if (item.subKind === "codex-entry") {
-      scheduleMentionBackfillAfterCreate(projectId);
+    // 項目の名前と場面の本文のどちらが増えても、言及を走査して揃える。
+    if (item.subKind === "codex-entry" || item.subKind === "scene") {
+      scheduleMentionBackfill(projectId);
     }
     return { ok: true, ...restored };
   }
@@ -136,7 +139,28 @@ export async function dispatchDrop(
         message: i18next.t("inlineAi.peerLocked"),
       };
     }
-    const inserted = insertTrashItemIntoEditor(editor, item);
+    // 言及の名前は AI へ渡す文字と同じ判定で決める（hidden・Phase・一覧の未読込を含む）。
+    // 判定は非同期。待つ間に、同じエディタが別の場面（文書キー）や別の項目へ替わった、
+    // 破棄された、または本文が変わったら、別の宛先・別の名前で入れないよう断る（本文は変えない）。
+    const keyBefore = getEditorDocumentKey(editor);
+    const docBefore = editor.state.doc;
+    const names = await codexNamesForTrashInsert(item, editor);
+    // 待つ間に AI の書き込みが始まったら、待つ前と同じ返しで断る（入る前にもう一度確かめる）。
+    if (!editor.isDestroyed && isEditorLockedByInlineAiPeer(editor)) {
+      return {
+        ok: false,
+        reason: "rejected",
+        message: i18next.t("inlineAi.peerLocked"),
+      };
+    }
+    if (
+      editor.isDestroyed ||
+      getEditorDocumentKey(editor) !== keyBefore ||
+      editor.state.doc !== docBefore
+    ) {
+      return { ok: false, reason: "rejected" };
+    }
+    const inserted = insertTrashItemIntoEditor(editor, item, names);
     if (inserted === 0) {
       return {
         ok: false,
@@ -272,7 +296,15 @@ export async function pickupAndDispatch(
       target.kind === "snippets-panel" ||
       target.kind === "foreshadow-panel"
     ) {
-      await reloadRestoredLinks(item.projectId);
+      const originalId =
+        target.kind === "foreshadow-panel" &&
+        item.payload &&
+        "originalId" in item.payload &&
+        item.payload.originalId;
+      await reloadRestoredLinks(
+        item.projectId,
+        originalId ? { originalId, newId: result.newId } : undefined,
+      );
     }
   }
   return result;

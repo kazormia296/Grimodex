@@ -237,14 +237,27 @@ describe("BrowserMock remaining C1 canonical Native writers", () => {
       tagIds: ["c1-tag"],
       updatedAt: "2026-08-13T02:30:00.000Z",
     };
-    await mock.invoke("entity_tags_set", { payload: tagPayload });
-    await mock.invoke("entity_tags_set", {
-      payload: {
-        ...tagPayload,
-        sessionId: "tag-session:retry",
-        eventUid: "tag-event:retry",
-      },
-    });
+    expect(await mock.invoke("entity_tags_set", { payload: tagPayload })).toBe(
+      1,
+    );
+    await expect(
+      mock.invoke("entity_tags_set", {
+        payload: {
+          ...tagPayload,
+          sessionId: "tag-session:retry",
+          eventUid: "tag-event:retry",
+        },
+      }),
+    ).resolves.toBeNull();
+    await expect(
+      mock.invoke("entity_tags_set", {
+        payload: {
+          ...tagPayload,
+          requestId: "c1-tags-same",
+          eventUid: "tag-event:same",
+        },
+      }),
+    ).resolves.toBeNull();
     await expect(
       mock.invoke("entity_tags_set", {
         payload: {
@@ -309,7 +322,7 @@ describe("BrowserMock remaining C1 canonical Native writers", () => {
   });
 
   it("preserves entity tag origin and validates Undo/Redo project lineage", async () => {
-    await mock.invoke("entity_tags_set", {
+    const imported = await mock.invoke("entity_tags_set", {
       payload: {
         projectId: "c1-project",
         requestId: "c1-tags-import",
@@ -324,6 +337,7 @@ describe("BrowserMock remaining C1 canonical Native writers", () => {
         updatedAt: "2026-08-13T02:45:00.000Z",
       },
     });
+    expect(imported).toBeNull();
     const forward = (
       await rows(
         mock,
@@ -349,7 +363,7 @@ describe("BrowserMock remaining C1 canonical Native writers", () => {
       [forward],
     );
 
-    await mock.invoke("entity_tags_set", {
+    const undone = await mock.invoke("entity_tags_set", {
       payload: {
         projectId: "c1-project",
         requestId: "c1-tags-undo",
@@ -364,6 +378,7 @@ describe("BrowserMock remaining C1 canonical Native writers", () => {
         updatedAt: "2026-08-13T02:46:00.000Z",
       },
     });
+    expect(undone).toBe(1);
     expect(
       await rows(
         mock,

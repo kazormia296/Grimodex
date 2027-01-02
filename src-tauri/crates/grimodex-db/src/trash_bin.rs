@@ -11,6 +11,7 @@
 
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
@@ -556,7 +557,7 @@ fn restore_scene_in_tx(
             payload["excludedAliases"].as_str().unwrap_or("[]"),
         )
     };
-    conn.execute(
+    let updated_at: String = conn.query_row(
         "INSERT INTO tree_nodes (
              id, project_id, parent_id, node_type, title, synopsis, sort_order,
              story_time_order, story_time_label, pov_character_id, location_id,
@@ -565,7 +566,8 @@ fn restore_scene_in_tx(
              chronicle_start_time, chronicle_start_minute, chronicle_start_granularity,
              chronicle_end_time, chronicle_end_minute, chronicle_end_granularity, chronicle_precision
          ) VALUES (?1, ?2, ?3, 'scene', ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                   ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                   ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+         RETURNING updated_at",
         params![
             new_id,
             project_id,
@@ -593,6 +595,14 @@ fn restore_scene_in_tx(
             date.chronicle_end_granularity.as_deref().unwrap_or("none"),
             date.chronicle_precision.as_deref().unwrap_or("exact"),
         ],
+        |row| row.get(0),
+    )?;
+    crate::scene_body::rebuild_scene_authorship_in_tx(
+        conn,
+        &new_id,
+        content,
+        &updated_at,
+        crate::scene_body::SceneWrite::Create,
     )?;
     let snapshot = Database::execute_with_conn(
         conn,
@@ -607,11 +617,6 @@ fn restore_scene_in_tx(
     .next()
     .map(Value::Object)
     .ok_or_else(|| anyhow::anyhow!("restored Scene was not persisted"))?;
-    let updated_at: String = conn.query_row(
-        "SELECT updated_at FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
-        params![new_id, project_id],
-        |row| row.get(0),
-    )?;
     crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
         conn,
         project_id,
@@ -787,6 +792,7 @@ fn restore_codex_in_tx(
             source_chat_message(conn, project_id, payload, &mut broken_links)?,
         ],
     )?;
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(conn, project_id)?;
     *phase_events = phases::restore_in_tx(
         conn,
         project_id,
@@ -878,6 +884,128 @@ fn restore_snippet_in_tx(
     })
 }
 
+fn map_ai_branch_on_board(
+    conn: &rusqlite::Connection,
+    branch_id: &str,
+    board_id: &str,
+) -> anyhow::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM map_ai_branches WHERE id = ?1 AND board_id = ?2)",
+        params![branch_id, board_id],
+        |row| row.get::<_, i64>(0),
+    )? != 0)
+}
+
+/// 本文の印（authorship mark）から、付箋単位の span の行を作る。古い控えの復元に使う。
+/// AI と不明の印だけを、同じ印が続く範囲ごとに 1 行にする。人の文字は数えない。
+/// 文字の位置は、本文の text の連結の先頭からの UTF-16 の長さ（保存時の String.length と同じ数え方）。
+/// 本文が読めない時は、行を作らない（戻すことは止めない）。
+fn body_authorship_rows(body: &str) -> Vec<Value> {
+    fn walk(node: &Value, offset: &mut i64, segments: &mut Vec<(i64, i64, Value)>) {
+        if node.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = node.get("text").and_then(Value::as_str) {
+                let len = i64::try_from(text.encode_utf16().count()).unwrap_or(i64::MAX);
+                let mark = node
+                    .get("marks")
+                    .and_then(Value::as_array)
+                    .and_then(|marks| {
+                        marks
+                            .iter()
+                            .find(|m| m.get("type").and_then(Value::as_str) == Some("authorship"))
+                    })
+                    .and_then(|m| m.get("attrs").cloned());
+                if let Some(attrs) = mark {
+                    let source = attrs.get("source").and_then(Value::as_str).unwrap_or("");
+                    if matches!(source, "ai" | "unknown") {
+                        segments.push((*offset, *offset + len, attrs));
+                    }
+                }
+                *offset += len;
+            }
+        }
+        if let Some(children) = node.get("content").and_then(Value::as_array) {
+            for child in children {
+                walk(child, offset, segments);
+            }
+        }
+    }
+    let Ok(doc) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut offset = 0;
+    let mut segments = Vec::new();
+    walk(&doc, &mut offset, &mut segments);
+    // 同じ印が続く範囲（位置が隣り合い、印の中身が同じ）は 1 行にまとめる。
+    let mut rows: Vec<(i64, i64, Value)> = Vec::new();
+    for (from, to, attrs) in segments {
+        match rows.last_mut() {
+            Some((_, last_to, last_attrs)) if *last_to == from && *last_attrs == attrs => {
+                *last_to = to;
+            }
+            _ => rows.push((from, to, attrs)),
+        }
+    }
+    rows.into_iter()
+        .map(|(from, to, attrs)| {
+            json!({
+                "source": attrs.get("source").cloned().unwrap_or(Value::Null),
+                "fromPos": from,
+                "toPos": to,
+                "model": attrs.get("model").cloned().unwrap_or(Value::Null),
+                "timestamp": attrs.get("timestamp").cloned().unwrap_or(Value::Null),
+                "chatMsgId": null,
+                "traceId": null,
+            })
+        })
+        .collect()
+}
+
+/// 付箋の span を戻す。控えに `authorshipSpans` の鍵があれば、その行をそのまま戻す。
+/// 鍵が無い古い控えは、本文の AI・不明の印から行を作る（印が無ければ行は作らず、人として戻す）。
+fn restore_map_sticky_authorship(
+    conn: &rusqlite::Connection,
+    sticky_id: &str,
+    payload: &Value,
+) -> anyhow::Result<()> {
+    let rows: Vec<Value> = match payload.get("authorshipSpans") {
+        Some(Value::Array(rows)) => rows.clone(),
+        Some(_) => anyhow::bail!("Trash restore authorshipSpans must be an array"),
+        None => body_authorship_rows(payload.get("body").and_then(Value::as_str).unwrap_or("")),
+    };
+    for (index, row) in rows.iter().enumerate() {
+        let source = required_string(row, "source")?;
+        anyhow::ensure!(
+            matches!(source, "human" | "ai" | "unknown"),
+            "Trash restore authorship source is invalid"
+        );
+        let from_pos = row
+            .get("fromPos")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow::anyhow!("Trash restore authorship fromPos is required"))?;
+        let to_pos = row
+            .get("toPos")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow::anyhow!("Trash restore authorship toPos is required"))?;
+        conn.execute(
+            "INSERT INTO authorship_spans
+                 (id, sticky_id, from_pos, to_pos, source, model, timestamp, chat_msg_id, trace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                format!("{sticky_id}:authorship:{index}"),
+                sticky_id,
+                from_pos,
+                to_pos,
+                source,
+                optional_string(row, "model"),
+                optional_string(row, "timestamp"),
+                optional_string(row, "chatMsgId"),
+                optional_string(row, "traceId"),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn restore_map_sticky_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -938,6 +1066,23 @@ fn restore_map_sticky_in_tx(
             optional_i64(payload, "zIndex").unwrap_or(0),
         ],
     )?;
+    // AI の印（控えの付箋の ai_derived・所属と、付箋単位の span）を、同じ取引で戻す。
+    // 所属の枝が今の板に無ければ所属だけ外し、印は残す。
+    let ai_derived = match payload.get("aiDerived").and_then(Value::as_i64) {
+        Some(flag) => i64::from(flag != 0),
+        None => i64::from(body_authorship_rows(payload.get("body").and_then(Value::as_str).unwrap_or(""))
+            .iter()
+            .any(|row| row.get("source").and_then(Value::as_str) == Some("ai"))),
+    };
+    let ai_branch_id = match payload.get("aiBranchId").and_then(Value::as_str) {
+        Some(branch) if map_ai_branch_on_board(conn, branch, board_id)? => Some(branch),
+        _ => None,
+    };
+    conn.execute(
+        "UPDATE map_stickies SET ai_derived = ?2, ai_branch_id = ?3 WHERE id = ?1",
+        params![new_id, ai_derived, ai_branch_id],
+    )?;
+    restore_map_sticky_authorship(conn, &new_id, payload)?;
     let snapshot = Database::execute_with_conn(
         conn,
         "SELECT s.*, p.x, p.y, p.pinned, p.z_index
@@ -970,6 +1115,7 @@ fn restore_foreshadow_in_tx(
     project_id: &str,
     item_id: &str,
     payload: &Value,
+    mechanism: Option<&str>,
 ) -> anyhow::Result<RestoredStructure> {
     if let Some(snapshot_project_id) = payload.get("projectId").and_then(Value::as_str) {
         anyhow::ensure!(
@@ -979,39 +1125,41 @@ fn restore_foreshadow_in_tx(
     }
     let new_id = restore_id("foreshadow", item_id);
     let mut broken_links = Vec::new();
-    let payoff_scene_id = match optional_string(payload, "payoffSceneRef") {
-        Some(scene_id) if phases::scene_exists(conn, project_id, &scene_id)? => {
-            Some(scene_id)
-        }
-        Some(_) => {
+    let (scene, from, to) = match (payload.get("payoffSceneRef"), links::PayoffRange::deserialize(payload)) {
+        (Some(Value::String(id)), Ok(range)) if crate::foreshadow::payoff_fits_document(
+            conn, project_id, id, range.payoff_from_pos, range.payoff_to_pos,
+        )? => (Some(id), range.payoff_from_pos, range.payoff_to_pos),
+        (None | Some(Value::Null), _) => (None, None, None),
+        _ => {
+            // 対応する場面の写しや保留は、紐づけの復元で位置と一緒に扱う。
             broken_links.push("payoffScene".to_string());
-            None
+            (None, None, None)
         }
-        None => None,
     };
     let now = Utc::now().timestamp_millis();
     conn.execute(
         "INSERT INTO foreshadows (
              id, project_id, title, intent, notes, payoff_scene_id,
              payoff_from_pos, payoff_to_pos, payoff_confirmed, abandoned,
-             secret, load_bearing, version, codex_link_dirty_at, created_at, updated_at
+             secret, load_bearing, version, codex_link_dirty_at, created_at, updated_at, mechanism
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                   ?11, ?12, 0, ?13, ?14, ?14)",
+                   ?11, ?12, 0, ?13, ?14, ?14, ?15)",
         params![
             new_id,
             project_id,
             required_string(payload, "title")?,
             optional_string(payload, "intent"),
             optional_string(payload, "notes"),
-            payoff_scene_id,
-            optional_i64(payload, "payoffFromPos"),
-            optional_i64(payload, "payoffToPos"),
+            scene,
+            from,
+            to,
             optional_bool(payload, "payoffConfirmed", false),
             optional_bool(payload, "abandoned", false),
             optional_bool(payload, "secret", false),
             optional_string(payload, "loadBearing"),
             optional_i64(payload, "codexLinkDirtyAt"),
             now,
+            mechanism,
         ],
     )?;
     let snapshot = Database::execute_with_conn(
@@ -1115,6 +1263,7 @@ pub fn restore(
         let item_payload: Value = serde_json::from_str(&trash_row.2)?;
         let mut phase_events = Vec::new();
         let mut withhold_sessions = false;
+        let mut deleted_foreshadow = None;
         let mut restored = match trash_row.1.as_str() {
             "scene" => {
                 restore_scene_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
@@ -1144,7 +1293,13 @@ pub fn restore(
                 &payload,
             )?,
             "foreshadow" => {
-                restore_foreshadow_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
+                if let Some(original) = item_payload["originalId"].as_str() {
+                    deleted_foreshadow = links::deleted_foreshadow(&tx, &payload.project_id, original)?;
+                }
+                restore_foreshadow_in_tx(
+                    &tx, &payload.project_id, &payload.item_id, &item_payload,
+                    deleted_foreshadow.as_ref().and_then(|before| before.mechanism.as_deref()),
+                )?
             }
             other => anyhow::bail!("unsupported structural Trash subKind '{other}'"),
         };
@@ -1157,7 +1312,7 @@ pub fn restore(
             &mut restored,
         )?;
         let mut skipped_links = Vec::new();
-        if matches!(trash_row.1.as_str(), "scene" | "codex-entry" | "snippet") {
+        if matches!(trash_row.1.as_str(), "scene" | "codex-entry" | "snippet" | "foreshadow") {
             let links = match item_payload["originalId"]
                 .as_str()
                 .filter(|id| !id.is_empty())
@@ -1173,36 +1328,21 @@ pub fn restore(
                 )?,
                 None => None,
             };
-            if links.as_ref().is_none_or(|outcome| outcome.unrecorded) {
+            let unrecorded = if trash_row.1 == "foreshadow" {
+                deleted_foreshadow.is_none()
+            } else {
+                links.as_ref().is_none_or(|outcome| outcome.unrecorded)
+            };
+            if unrecorded {
                 restored.broken_links.push("linksNotSaved".into());
             }
             let mut outcome = links.unwrap_or_default();
             links::finish(
                 &tx, &payload.project_id, &trash_row.1, &item_payload, &mut restored, &mut outcome,
+                deleted_foreshadow,
             )?;
             skipped_links = outcome.skipped;
             phase_events.extend(outcome.events);
-        }
-        if trash_row.1 == "foreshadow" {
-            // 伏線の持ち物は控えないので、削除の履歴から件数だけを知らせる。
-            let unsaved = match item_payload["originalId"].as_str() {
-                Some(original) => links::foreshadow_unsaved(&tx, &payload.project_id, original)?,
-                None => None,
-            };
-            match unsaved {
-                Some(unsaved) => skipped_links = unsaved,
-                None => restored.broken_links.push("linksNotSaved".into()),
-            }
-            if let Some(original) = item_payload["originalId"].as_str() {
-                let mut outcome = links::restore(
-                    &tx, &payload.project_id, "foreshadow", original, &payload.item_id, &restored.new_id, false,
-                )?.unwrap_or_default();
-                links::finish(
-                    &tx, &payload.project_id, "foreshadow", &item_payload, &mut restored, &mut outcome,
-                )?;
-                skipped_links.extend(outcome.skipped);
-                phase_events.extend(outcome.events);
-            }
         }
         let object_key = narrative_object_key(restored.entity_kind, &restored.new_id);
         // 同じ復元で作った本体や段階の参照は、最終状態を復元の事象に含める。
@@ -1393,6 +1533,7 @@ mod tests {
     mod fields;
     mod link_writers;
     mod links;
+    mod map_sticky_authorship;
     mod notices;
     mod phases;
     mod stickies;
@@ -1567,6 +1708,47 @@ mod tests {
             )?;
             assert_eq!(rows[0]["readings"], Value::Null);
         }
+        Ok(())
+    }
+
+    fn body_mention_generation(db: &Database) -> Option<String> {
+        let rows = db
+            .execute(
+                "SELECT value FROM project_settings WHERE project_id = ?1 AND key = ?2",
+                &[
+                    json!(PROJECT),
+                    json!(grimodex_core::body_mention_index::BODY_MENTION_GENERATION_KEY),
+                ],
+                "all",
+            )
+            .expect("read the body mention generation");
+        rows.first()
+            .and_then(|row| row["value"].as_str())
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn only_restoring_a_codex_entry_renews_the_body_mention_generation() -> anyhow::Result<()> {
+        let db = test_db();
+        create(&db, scene_structure_payload("scene"))?;
+        restore(&db, restore_request("scene"))?;
+        assert_eq!(body_mention_generation(&db), None);
+
+        let fields = json!({"name": "霞", "category": "lore"});
+        create(
+            &db,
+            structure_payload("first", "codex-entry", fields.clone()),
+        )?;
+        restore(&db, restore_request("first"))?;
+        let first = body_mention_generation(&db);
+        assert!(first.is_some());
+        restore(&db, restore_request("first"))?;
+        assert_eq!(body_mention_generation(&db), first, "replay");
+
+        create(&db, structure_payload("second", "codex-entry", fields))?;
+        restore(&db, restore_request("second"))?;
+        let second = body_mention_generation(&db);
+        assert!(second.is_some() && second != first);
         Ok(())
     }
 

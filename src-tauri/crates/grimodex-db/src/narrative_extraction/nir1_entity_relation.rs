@@ -4064,8 +4064,61 @@ struct A3RankedPhase<'phase, 'authority> {
     created_at_millis: i64,
 }
 
-fn is_a3_visible_context_mode(context_mode: &str) -> bool {
+pub(crate) fn is_a3_visible_context_mode(context_mode: &str) -> bool {
     matches!(context_mode, "always" | "mentioned")
+}
+
+/// Resolve an explicit stored phase, never the A3 `draft` selector.
+pub(super) fn a3_phase_context_mode_at_scene(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    phase_id: &str,
+    scene_id: &str,
+    mode: &str,
+) -> anyhow::Result<Option<String>> {
+    use super::retrieval_admission::{read_static_scope_authority, scene_axis};
+
+    let phases = load_a3_phases(conn, project_id, entry_id)?;
+    if phase_id == "draft" || matches!(phases.base_context_mode.as_str(), "hidden" | "suppress") {
+        return Ok(None);
+    }
+    let Some(authority) = read_static_scope_authority(conn, project_id)? else {
+        return Ok(None);
+    };
+    let Some(axis) = scene_axis::resolve(&authority, mode, scene_id)?.axis_used else {
+        return Ok(None);
+    };
+    let scene_ref = format!("scene:{scene_id}");
+    let Some(query) = authority.mappings.iter().find(|m| m.scene_ref == scene_ref) else {
+        return Ok(None);
+    };
+    let resolution = resolve_a3_phase_set(
+        &phases,
+        phase_id,
+        &authority,
+        query,
+        mode,
+        &axis,
+        &build_a3_story_status_index(&authority),
+    );
+    // A3 keeps applicable phases only after validating the target and axis.
+    let Some(target) = resolution.applicable.iter().find(|phase| phase.id == phase_id) else {
+        return Ok(None);
+    };
+    if let Some(mode) = &target.context_mode_override {
+        if !is_a3_visible_context_mode(mode) {
+            return Ok(None);
+        }
+        // At its own anchor, the field follows its phase, not a sibling created later.
+        if target.anchor_scene_id.as_deref() == Some(scene_id) {
+            return Ok(Some(mode.clone()));
+        }
+    }
+    Ok(resolution
+        .reason
+        .is_none()
+        .then_some(resolution.effective_context_mode))
 }
 
 fn resolve_a3_phase_set<'a>(

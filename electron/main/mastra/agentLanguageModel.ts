@@ -252,17 +252,8 @@ function invalidPrompt(message: string): AgentModelError {
   return new AgentModelError("invalid-prompt", message);
 }
 
-/** key 順を無視した同値判定（tool_use の input を戻してよいかの確認用）。 */
-function canonical(value: unknown): string {
-  return JSON.stringify(value, (_key, inner: unknown) => {
-    if (isRecord(inner)) {
-      return Object.fromEntries(
-        Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-      );
-    }
-    return inner;
-  });
-}
+import { canonical } from "../agentArgsDigest.js";
+export { canonical };
 
 export function sameJsonValue(left: unknown, right: unknown): boolean {
   return canonical(left) === canonical(right);
@@ -584,7 +575,10 @@ const optionalNumber = (
   return value;
 };
 
-function parseBlock(value: unknown): AgentWireBlock {
+function parseBlock(
+  value: unknown,
+  onMalformedInput?: () => void,
+): AgentWireBlock {
   if (!isRecord(value)) throw invalidResponse("a block is not an object");
   switch (value.type) {
     case "text":
@@ -592,18 +586,19 @@ function parseBlock(value: unknown): AgentWireBlock {
         throw invalidResponse("text block without content");
       return { type: "text", content: value.content };
     case "tool_use": {
-      // 図の形式エラーは道具の検査で返し、会話を続ける。
-      const input =
-        (value.name === SHOW_FIGURE || value.name === SHOW_PAGE) &&
-        !isRecord(value.input)
-          ? {}
-          : value.input;
-      if (
-        typeof value.id !== "string" ||
-        typeof value.name !== "string" ||
-        !isRecord(input)
-      ) {
+      if (typeof value.id !== "string" || typeof value.name !== "string")
         throw invalidResponse("malformed tool_use block");
+      const unreadable = value.inputUnreadable === true;
+      const input = isRecord(value.input) && !unreadable ? value.input : {};
+      // 図の形式エラーは道具の検査で返し、会話を続ける。
+      if (
+        input !== value.input &&
+        value.name !== SHOW_FIGURE &&
+        value.name !== SHOW_PAGE
+      ) {
+        if (onMalformedInput) onMalformedInput();
+        // 渡さない呼び手は道具を実行しない。1 往復の枠は元の応答を返し、画面の loop が印を見て断る。
+        else if (!unreadable) throw invalidResponse("malformed tool_use block");
       }
       return {
         type: "tool_use",
@@ -671,8 +666,15 @@ function parseGrant(value: unknown): AgentWireCapabilityGrant {
   };
 }
 
-/** 注入された send の戻り値を検証して、既知の field だけを持つ値にする。 */
-export function parseWireResponse(value: unknown): AgentWireResponse {
+/**
+ * 注入された send の戻り値を検証して、既知の field だけを持つ値にする。
+ * `onMalformedToolInput` を渡した呼び手だけ、object でない道具の引数を `{}` で受ける。
+ * Native が読めなかった印を付けた引数は、どの呼び手でも `{}` で受ける。
+ */
+export function parseWireResponse(
+  value: unknown,
+  onMalformedToolInput?: (position: number) => void,
+): AgentWireResponse {
   if (!isRecord(value)) throw invalidResponse("not an object");
   if (!Array.isArray(value.blocks))
     throw invalidResponse("blocks is not an array");
@@ -702,7 +704,12 @@ export function parseWireResponse(value: unknown): AgentWireResponse {
   );
   const cost = optionalNumber(value.cost, "cost");
   return {
-    blocks: value.blocks.map(parseBlock),
+    blocks: value.blocks.map((block, position) =>
+      parseBlock(
+        block,
+        onMalformedToolInput && (() => onMalformedToolInput(position)),
+      ),
+    ),
     stopReason: value.stopReason,
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),
@@ -924,6 +931,11 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly priorToolResponseCount?: number;
   /** turn 内で tool adapter・段照合・記憶の保存と共有する SDK ID → 元 ID。 */
   readonly providerIdsBySdkId?: Map<string, string>;
+  /**
+   * 今の応答のうち、引数が object でない・読めなかった呼出しの SDK ID。渡した回は、その呼出しを `{}` で受けて続ける。
+   * 道具の側は、この集合にある呼出しを実行しない。
+   */
+  readonly malformedToolCalls?: Set<string>;
   /** 要約と 1 往復は main の固定経路を使う。SDK の指定では対象を広げない。 */
   readonly fixedRequestOptions?: AgentGrimodexOptions & {
     roundTrip?: true;
@@ -1018,10 +1030,13 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     const args = buildWireArgs(preparedRequest, handle);
 
     let raw: AgentWireResponse;
+    const { malformedToolCalls } = options;
+    const malformedPositions = new Set<number>();
     try {
       await options.audit.dispatched(handle);
       raw = parseWireResponse(
         await options.send(args, { signal: callOptions.abortSignal }),
+        malformedToolCalls && ((position) => malformedPositions.add(position)),
       );
     } catch (error) {
       try {
@@ -1097,8 +1112,12 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
           ++toolResponseNumber,
         );
       const response = live ? { ...forAudit, blocks: live.sdkBlocks } : raw;
-      for (const block of response.blocks) {
-        if (block.type === "tool_use") rememberToolUse(block);
+      // 前の応答の道具は全部済んでいる。ID は次の応答で使い回されうるので、応答ごとに作り直す。
+      malformedToolCalls?.clear();
+      for (const [position, block] of response.blocks.entries()) {
+        if (block.type !== "tool_use") continue;
+        rememberToolUse(block);
+        if (malformedPositions.has(position)) malformedToolCalls?.add(block.id);
       }
       for (const [toolCallId, grant] of Object.entries(
         agentAuthorityCapabilities ?? {},

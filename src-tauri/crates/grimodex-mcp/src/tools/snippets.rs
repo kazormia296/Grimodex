@@ -5,8 +5,9 @@ use rmcp::ErrorData;
 use schemars;
 use serde::{Deserialize, Serialize};
 
-use crate::convert::prosemirror_to_markdown;
+use crate::convert::body_to_markdown;
 use crate::db;
+use crate::mention_names::MentionNames;
 use crate::sanitize;
 use crate::server::{internal_err, GrimodexServer};
 use crate::tools::mention_spans::{read_tag, strip_mentions};
@@ -31,7 +32,7 @@ struct SnippetResult {
     updated_at: String,
 }
 
-fn is_stored_html(raw: &str) -> bool {
+pub(crate) fn is_stored_html(raw: &str) -> bool {
     let Some((name, _)) = raw.split_once([' ', '\t', '\r', '\n', '\x0c', '/', '>']) else {
         return false;
     };
@@ -112,8 +113,18 @@ pub(crate) fn snippet_mention_secrets(raw: &str) -> Vec<String> {
     strip_mentions(raw).secrets
 }
 
+/// 名前を引かない版。製品では `snippet_text` が使う形と同じ。
+#[cfg(test)]
 fn snippet_html_text(html: &str) -> String {
-    let stripped = strip_mentions(html).html;
+    snippet_html_text_named(html, None)
+}
+
+/// 保存された HTML を平文にする。`names` がある時は、言及を今の名前に替えてから平文にする。
+pub(crate) fn snippet_html_text_named(html: &str, names: Option<&MentionNames>) -> String {
+    let stripped = match names {
+        Some(names) => names.resolve_html(html),
+        None => strip_mentions(html).html,
+    };
     let mut raw = stripped.as_str();
     let mut text = String::new();
     let mut skip_until = None;
@@ -227,13 +238,21 @@ fn snippet_html_text(html: &str) -> String {
 }
 
 pub(crate) fn snippet_text(raw: String) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+    snippet_text_named(raw, None)
+}
+
+/// 断片の本文を AI に渡す平文にする。`names` がある時は、言及を今の名前に替える。
+pub(crate) fn snippet_text_named(raw: String, names: Option<&MentionNames>) -> String {
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
         if v.get("type").and_then(serde_json::Value::as_str) == Some("doc") {
-            return prosemirror_to_markdown(&v);
+            if let Some(names) = names {
+                names.resolve_doc(&mut v);
+            }
+            return body_to_markdown(&v);
         }
     }
     if is_stored_html(&raw) {
-        snippet_html_text(&raw)
+        snippet_html_text_named(&raw, names)
     } else {
         raw
     }
@@ -250,6 +269,9 @@ pub async fn list_snippets(
     let raw = db::list_snippets(&conn, &server.project_id(), params.tag.as_deref(), limit)
         .map_err(internal_err)?;
 
+    // 言及の名前は、この一覧の本文の全部から id を集めて、一度にまとめて引く。
+    let texts: Vec<&str> = raw.iter().map(|s| s.content.as_str()).collect();
+    let names = MentionNames::load(&conn, &server.project_id(), &texts);
     drop(conn);
 
     let results: Vec<SnippetResult> = raw
@@ -257,7 +279,7 @@ pub async fn list_snippets(
         .map(|s| SnippetResult {
             id: s.id,
             title: s.title,
-            content: snippet_text(s.content),
+            content: snippet_text_named(s.content, Some(&names)),
             tags_cache: s.tags_cache,
             scene_id: s.scene_id,
             usage_count: s.usage_count,
@@ -416,6 +438,12 @@ mod tests {
             ),
             "本文"
         );
+    }
+
+    #[test]
+    fn snippet_markdown_preserves_paragraphs_and_inline_line_endings() {
+        let body = "　甲\r\n続き  \n\n\t乙\n末尾　";
+        assert_eq!(snippet_text(sanitize::markdown_to_prosemirror(body)), body);
     }
 
     #[test]
@@ -650,7 +678,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_snippets_reads_html_without_mentions_and_keeps_saved_content() {
+    async fn list_snippets_reads_current_mention_names_and_keeps_saved_content() {
         let server = make_writable_server();
         let html = concat!(
             r#"<p>@手書き<span data-label="旧>名" data-type="mention" data-id="v"><span>内</span>@旧名</span>"#,
@@ -661,6 +689,18 @@ mod tests {
         );
         let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文"},{"type":"mention","attrs":{"id":"v","label":"旧名"}}]}]}"#;
         let plain = "@手書き <span data-type=\"mention\">文字</span>";
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO codex_entries (id, project_id, name, type, context_mode) VALUES
+                    ('v', 'p1', '今の名', 'character', 'always'),
+                    ('h', 'p1', '秘名', 'character', 'hidden');
+                 INSERT INTO tree_nodes (id, project_id, node_type, title, status) VALUES
+                    ('s', 'p1', 'scene', '今の場面', 'draft');",
+            )
+            .unwrap();
         for (id, body) in [("html", html), ("doc", doc), ("plain", plain)] {
             server.conn.lock().unwrap().execute(
                 "INSERT INTO snippets (id, project_id, title, content) VALUES (?1, 'p1', '題', ?2)",
@@ -687,11 +727,8 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(content("plain"), plain);
-        assert_eq!(
-            content("doc"),
-            prosemirror_to_markdown(&serde_json::from_str(doc).unwrap())
-        );
-        assert_eq!(content("html"), "@手書き@場面散文@人物\n前");
+        assert_eq!(content("doc"), "本文@今の名");
+        assert_eq!(content("html"), "@手書き@今の名@今の場面散文@人物\n前");
         let saved: String = server
             .conn
             .lock()

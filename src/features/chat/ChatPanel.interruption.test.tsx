@@ -196,15 +196,21 @@ declare module "vitest" {
   }
 }
 
-const notifyOn = { meta: { notify: true }, timeout: 15_000 };
-const notifyOff = { meta: { notify: false }, timeout: 15_000 };
+// 試験ごとに module を読み直すので、混んだ機械では 1 件が数十秒かかる。
+const TEST_TIMEOUT_MS = 60_000;
+// 帯や確認の表示は遅延読込と IPC の応答を待つので、Testing Library の既定では足りない。
+const UI_WAIT = { timeout: 10_000 };
+vi.setConfig({ testTimeout: TEST_TIMEOUT_MS });
+const notifyOn = { meta: { notify: true }, timeout: TEST_TIMEOUT_MS };
+const notifyOff = { meta: { notify: false }, timeout: TEST_TIMEOUT_MS };
 
 // 混雑時は初回の変換だけで 15 秒を超える。監視モックと旗を設定してから、試験の計時と分けて読む。
+// この hook の上限は、固まった時にだけ切れる長さにする。
 beforeEach(async ({ task }) => {
   if (!("notify" in task.meta)) return;
   mocks.enabled = task.meta.notify === true;
   await import("./ChatPanel");
-}, 60_000);
+}, 180_000);
 
 async function setup() {
   const { ChatPanel } = await import("./ChatPanel");
@@ -237,7 +243,7 @@ async function region() {
   await act(async () => {
     await vi.dynamicImportSettled();
   });
-  return screen.findByRole("region", { name: title });
+  return screen.findByRole("region", { name: title }, UI_WAIT);
 }
 
 it(
@@ -433,7 +439,11 @@ it(
     const submit = screen.getByTestId("chat-send");
     expect(submit).toBeEnabled();
     fireEvent.click(submit);
-    const cancel = await screen.findByTestId("agent-run-discard-cancel");
+    const cancel = await screen.findByTestId(
+      "agent-run-discard-cancel",
+      undefined,
+      UI_WAIT,
+    );
     expect(isChatNavigationBlocked()).toBe(false);
     expect(mocks.saveDocuments).not.toHaveBeenCalled();
     await act(async () => fireEvent.click(cancel));
@@ -1021,6 +1031,43 @@ async function useActualResume() {
   mocks.resume.mockImplementation(resumeAgentRun);
 }
 
+it.each(["not_resumable", "unavailable", "error", "conflict", "blocked"])(
+  "再開の claim が %s のとき、再開不可が確定した場合だけ通知する",
+  notifyOn,
+  async (status) => {
+    await useActualResume();
+    await enableChatSending();
+    const { toast } = await import("sonner");
+    const failure = vi.spyOn(toast, "error");
+    onTestFinished(() => failure.mockRestore());
+    mocks.invoke.mockImplementation(async (command) => {
+      if (command === statusCommand) return found;
+      if (command === "agent_run_notify") return { status: "recorded" };
+      if (command !== resumeCommand) return otherIpcResponse(command);
+      if (status === "error") throw new Error("応答喪失");
+      if (status === "blocked") return { status, reason: "ai_policy" };
+      return { status };
+    });
+    const { ChatPanel, open, select } = await setup();
+    open(1);
+    await select("chat-a");
+    render(<ChatPanel />);
+    const band = await region();
+    const resume = within(band).getByRole("button", { name: "続きから再開" });
+    fireEvent.click(resume);
+    await waitFor(() => expect(statusCalls()).toHaveLength(2));
+    expect(resume).toBeEnabled();
+    expect(mocks.invoke).toHaveBeenCalledWith(resumeCommand, expect.anything());
+    if (status === "not_resumable") {
+      expect(failure).toHaveBeenCalledExactlyOnceWith(
+        "中断した実行を再開できませんでした。",
+      );
+    } else {
+      expect(failure).not.toHaveBeenCalled();
+    }
+  },
+);
+
 it.each(["再開", "破棄"])(
   "再開チャンクの読み込みに失敗しても次の%sを受け付ける",
   async (next) => {
@@ -1238,7 +1285,7 @@ it("ライセンスが制限されると再開を押せない理由を出し、�
   ).toBe(false);
 });
 
-it("回収待ちは状態を受け取っても帯を表示しない", async () => {
+it("下限前の回収待ちは前の回の案内だけを表示する", async () => {
   mocks.invoke.mockImplementation(async (command) =>
     command === statusCommand
       ? {
@@ -1260,6 +1307,13 @@ it("回収待ちは状態を受け取っても帯を表示しない", async () =
     await vi.dynamicImportSettled();
   });
   expect(statusCalls()).toHaveLength(1);
+  const band = screen.getByRole("region", {
+    name: "前の回の状態を、まだ確かめられていません。",
+  });
+  expect(band).toHaveTextContent(
+    "前の回は、別の画面や別のパソコンで、まだ動いているかもしれません。30 分を過ぎると、続けられるかを確かめられます。",
+  );
+  expect(within(band).queryByRole("button")).toBeNull();
   expect(screen.queryByRole("region", { name: title })).toBeNull();
 });
 
@@ -1650,7 +1704,8 @@ describe("中断した回の保存", () => {
       }
       return otherIpcResponse(command);
     });
-  });
+    // module の読み直しと DB の作成を含む。混むと hook の既定 10 秒を超える。
+  }, 180_000);
 
   afterEach(() => {
     browser?.close();
@@ -1723,19 +1778,25 @@ describe("中断した回の保存", () => {
       );
       const band = await region();
       fireEvent.click(within(band).getByRole("button", { name: "破棄" }));
-      fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+      fireEvent.click(
+        await screen.findByTestId(
+          "agent-run-discard-accept",
+          undefined,
+          UI_WAIT,
+        ),
+      );
       if (delayed) {
         await waitFor(() => {
           expect(closeCalls()).toHaveLength(1);
           expect(useAgentRunInterruptionStore.getState().saving).toBe(false);
-        });
+        }, UI_WAIT);
         expect(useChatStore.getState().messages).toContain(reply);
         readStatus = () => ({ status: "none" });
         await act(async () => {
           await useAgentRunInterruptionStore.getState().refresh();
         });
       }
-      await waitFor(() => expect(band).not.toBeInTheDocument());
+      await waitFor(() => expect(band).not.toBeInTheDocument(), UI_WAIT);
       if (mode === "場面移動中") {
         expect(navigation).not.toBeNull();
         navigation!.release();
@@ -1751,7 +1812,7 @@ describe("中断した回の保存", () => {
       expect(contentCalls()).toHaveLength(2);
       expect(closeCalls()).toHaveLength(1);
     },
-    15_000,
+    TEST_TIMEOUT_MS,
   );
 
   async function openReplay() {

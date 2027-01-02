@@ -1,4 +1,8 @@
 import * as chatApi from "@/features/chat/chatApi";
+import {
+  classifyStreamEnd,
+  hasStreamStopReason,
+} from "../../../electron/shared/chatStreamEnd";
 import { cliFailureText } from "@/features/chat/cliFailureText";
 // 失敗の文の識別子と訳は、初期の経路で登録する（遅延側から読むと chunk が割れて、動的 import の一覧が増えるため）。
 import "@/features/chat/cliFailureTranslations";
@@ -9,10 +13,16 @@ import { IpcInvokeError, isD2aEgressDenied } from "@/lib/tauri";
 import type { ProjectContext } from "@/features/chat/contextBuilder";
 import { isCodexContextReadError } from "@/features/chat/context/codexContextReadError";
 import { isTruncatedStopReason } from "@/features/chat/agent/agentTypes";
+import type { AgentLoopResult } from "@/features/chat/agent/agentLoop";
 import type { CodexAppItem } from "@/features/chat/codexAppApi";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { fetchProjectContext as fetchProjectContextAtom } from "@/features/project/contextAtoms";
 import { readDocumentRuntimeTarget } from "@/runtime/runtimeDocumentTarget";
+import { replacesOriginalReply } from "./chatAssistantRowReservation";
+import {
+  isNormalEndWord,
+  terminalWordForAgentLoop,
+} from "./agentRunTerminalWord";
 
 // ---------------------------------------------------------------------------
 // D-17: Error classification and retry helpers
@@ -37,10 +47,35 @@ function hasMastraFailureCode(message: string): boolean {
   );
 }
 
+/**
+ * 入力の全体が AI の上限を超えたと明言する文と、必ず入れる焦点の文だけで入力の枠を超えた時の
+ * 文（`RequiredFocusBudgetError`）だけを当てる。単独の「too long」
+ * や出力の上限、道具の引数の長さ、429・401 の判定（再試行に使う分類）は当てない。
+ * 分類（classifyError）は変えず、表示の文だけをこの関数で決める。
+ */
+export function isContextWindowOverflow(message: string): boolean {
+  return (
+    /\bAI_CONTEXT_WINDOW_EXCEEDED\b/.test(message) ||
+    /\bcontext_length_exceeded\b/i.test(message) ||
+    /\bcontext window exceeded\b/i.test(message) ||
+    message.includes("required focus context exceeds the available budget")
+  );
+}
+
 export function chatFailure(error: unknown, mastra = false) {
   const { kind, msg } = turnFailure(error);
   if (kind === "context") return { msg, fixed: null, kind };
   const fixed = cliFailureText(msg);
+  // Ollama の割当の診断（不明・小さすぎる）は、原因と対処の文をそのまま出すため、上限超過の文に置き換えない。
+  const ollamaDiagnostic =
+    /OLLAMA_CONTEXT_WINDOW_(?:UNKNOWN|TOO_SMALL)|OllamaContextWindow(?:Unknown|TooSmall)|Ollama context allocation is unknown|Ollama (?:effective|model maximum) context window is/.test(
+      msg,
+    );
+  if (!fixed && !ollamaDiagnostic && isContextWindowOverflow(msg)) {
+    // 入力の全体が上限を超えたと明言する失敗は、経路によらず同じ文を出し、生のエラー文は画面にも保存にも入れない。
+    const text = i18next.t("chat.contextLimitExceeded");
+    return { msg: text, fixed: text, kind: null };
+  }
   if (
     mastra &&
     !fixed &&
@@ -186,13 +221,18 @@ export {
 export {
   createAssistantReplacement,
   createAssistantRowReservation,
+  replacesOriginalReply,
+  historyToSend,
   sendableHistory,
   parseMetadataRecord,
 } from "./chatAssistantRowReservation";
+export { readSentSummaries } from "./chatSummaryRestore";
 
 export { isTruncatedStopReason };
 export {
   createDraftStream,
+  rebuiltSystemRecorder,
+  untilStoppedBeforeSend,
   runMastraChatStream,
   shouldUseMastraChatStream,
   normalTurnLoopOptions,
@@ -203,8 +243,9 @@ export {
   removeTurnRows,
   markFailedReply,
   mentionedScenesMetadata,
-  replaceReplyRow,
+  replaceReplyInView,
   retryOptions,
+  settleReplyRow,
   userRowApi,
   withTurnRows,
 } from "./chatTurnUserRow";
@@ -227,12 +268,68 @@ export function agentContinuationReason(
     : null;
 }
 
+/** 作り直しで元の返答が残る回は、続行の釦を出さない。 */
+export function continuationReasonAfterTurn(
+  turn: { regenerates: boolean; reserved: boolean; completedNormally: boolean },
+  result: Parameters<typeof agentContinuationReason>[0],
+  outputContinuable: boolean,
+): ReturnType<typeof agentContinuationReason> {
+  const keepsOriginal =
+    turn.regenerates &&
+    !replacesOriginalReply({
+      reserved: turn.reserved,
+      normalEnd: turn.completedNormally,
+      // 普通に終わって続行できるのは上限に達した回で、道具の記録がある。本文の有無は区別しない。
+      hasBody: true,
+    });
+  return keepsOriginal
+    ? null
+    : agentContinuationReason(result, outputContinuable);
+}
+
+/**
+ * 上限の後に普通に答え終わった回も含め、最後まで普通に答え終わったか。
+ * 断り・内容の制限・途中の中断で終わった回と、上限の後も道具を呼ぶ回は含まない。
+ */
+export function endedNormallyAfterTurn(
+  result: Pick<
+    AgentLoopResult,
+    "stoppedReason" | "outputTruncated" | "endedEarly"
+  >,
+  control: Parameters<typeof terminalWordForAgentLoop>[1],
+): boolean {
+  return (
+    !result.endedEarly &&
+    isNormalEndWord(terminalWordForAgentLoop(result, control))
+  );
+}
+
+/**
+ * Agent の返答の終わり方の印。作り直しで元の返答と並ぶ行は、通常の経路
+ * （streamAssistantMetadata）と同じ印で見分け、次の送信から除く。
+ */
+export function agentEndMetadata(
+  result: Pick<AgentLoopResult, "outputTruncated" | "endedEarly">,
+  regenerating: boolean,
+): { output_truncated?: true; stop_reason?: "other" } {
+  if (result.outputTruncated) return { output_truncated: true };
+  return regenerating && result.endedEarly ? { stop_reason: "other" } : {};
+}
+
+export { classifyStreamEnd };
+export {
+  normalStreamReplyTime,
+  persistNormalStreamReply,
+  settleReplyInStore,
+} from "./chatNormalStreamSave";
+
 /**
  * stream の応答の行の metadata。thinking、codex app-server の記録、停止と
  * 出力の打ち切りの印をまとめる。何も無ければ undefined。
  */
 export function streamAssistantMetadata(input: {
   stopReason: string;
+  regenerating?: boolean;
   thinking: string;
   codex: {
     threadId: string | undefined;
@@ -264,11 +361,15 @@ export function streamAssistantMetadata(input: {
       metadataObj.codex_warnings = codex.warnings;
     }
   }
-  if (input.stopReason === "stopped") {
-    metadataObj.stopped = true;
-  }
-  if (isTruncatedStopReason(input.stopReason)) {
-    metadataObj.output_truncated = true;
+  const reason = input.stopReason;
+  if (classifyStreamEnd(reason) !== "normal") {
+    if (reason === "stopped") metadataObj.stopped = true;
+    else if (reason === "error") metadataObj.runtime_error = reason;
+    else if (reason === "missing_terminal" || !hasStreamStopReason(reason))
+      metadataObj.missing_terminal = true;
+    else if (isTruncatedStopReason(reason)) metadataObj.output_truncated = true;
+    // 元の返答と並ぶ行を通常の続きと区別する。提供元の任意の文字列は保存しない。
+    else if (input.regenerating && !codex) metadataObj.stop_reason = "other";
   }
   return Object.keys(metadataObj).length > 0
     ? JSON.stringify(metadataObj)

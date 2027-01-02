@@ -1,4 +1,8 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import {
+  flushAutoSavesForEntity,
+  hasPendingOrFailedAutoSaveForEntity,
+} from "@/hooks/useAutoSave";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { X, ClipboardCopy, Check, Download } from "lucide-react";
@@ -6,7 +10,10 @@ import { toast } from "sonner";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { getProject } from "@/features/project/api";
-import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  getCurrentProjectId,
+  useCurrentProjectId,
+} from "@/features/project/projectStore";
 import {
   ExportTree,
   buildInitialTreeState,
@@ -14,7 +21,12 @@ import {
 } from "./ExportTree";
 import type { ExportTreeState } from "./ExportTree";
 import { ExportSettingsPanel } from "./ExportSettingsPanel";
-import { generateExport } from "./exportEngine";
+import {
+  SceneBodyRenderError,
+  generateExport,
+  isReadableBody,
+} from "./exportEngine";
+import { exportFailedText } from "./exportFailedText";
 import type { TateChuYokoPolicy } from "@/features/editor/tateChuYokoPolicy";
 import { currentCodexMentionResolver } from "@/features/codex/mentionNameResolver";
 import type { ExportSettings } from "./types";
@@ -72,6 +84,7 @@ interface Props {
 export function ExportDialog({ open, onClose, modeRequest }: Props) {
   const { t } = useTranslation();
   const phoneWorkspace = useWorkspaceViewportProfile() === "phone";
+  const currentProjectId = useCurrentProjectId();
   const nodes = useTreeStore((s) => s.nodes);
   const expandedIds = useTreeStore((s) => s.expandedIds);
   const settingsStore = useSettingsStore();
@@ -86,6 +99,9 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
   const [userPresets, setUserPresets] = useState<UserExportPreset[]>([]);
   const [isCopied, setIsCopied] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [isCopying, setIsCopying] = useState(false);
+  // 出力する本文を読んでいる間。
+  const [isLoadingBodies, setIsLoadingBodies] = useState(false);
   const [projectTitle, setProjectTitle] = useState("Untitled Project");
   const [projectLanguage, setProjectLanguage] = useState("ja");
   // テキスト出力 / AI 使用開示 / タイムラプス動画 / 本の書き出し の切り替え。
@@ -102,6 +118,11 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
   const [isLoadingAuthorship, setIsLoadingAuthorship] = useState(false);
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 出力の番号。開くたびと、閉じる（画面が外れる）時に進める。
+  const outputSessionRef = useRef(0);
+  const openedProjectIdRef = useRef<string | null>(null);
+  // 処理中の出力の番号。同じ番号の二度目は始めない。
+  const runningSessionRef = useRef<number | null>(null);
 
   // タブ指定つきの open 要求を適用する。seq の変化で発火するため、
   // ダイアログが既に開いているときの再要求でもタブが切り替わる。
@@ -110,6 +131,25 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     // intentionally keyed on seq: same-mode re-requests must re-apply
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modeRequest?.seq]);
+
+  useEffect(() => {
+    if (!open) return;
+    outputSessionRef.current += 1;
+    openedProjectIdRef.current = getCurrentProjectId();
+    // 前に開いた時の処理の表示は引き継がない
+    setIsExporting(false);
+    setIsCopying(false);
+    setIsLoadingBodies(false);
+    setIsCopied(false);
+    return () => {
+      outputSessionRef.current += 1;
+    };
+  }, [open]);
+
+  // 開いている間に作品が切り替わったら閉じる
+  useEffect(() => {
+    if (open && getCurrentProjectId() !== openedProjectIdRef.current) onClose();
+  }, [open, currentProjectId, onClose]);
 
   // ダイアログが開いた時に状態を初期化
   useEffect(() => {
@@ -274,8 +314,26 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     includeFullSystemPrompt,
   ]);
 
+  // 失敗の文を出す。
+  const fail = (error: string) => {
+    toast.error(exportFailedText(t, error));
+    return null;
+  };
+  // 出力できない場面は、最初の題名と残りの件数で知らせる
+  const failScenes = ([first, ...rest]: typeof nodes) =>
+    fail(
+      rest.length > 0
+        ? `${first.title} ${t("export.settings.validation.moreCount", { count: rest.length })}`
+        : first.title,
+    );
+  // 描画で止まった場面を、題名で知らせる（題名が引けない時は、今の失敗の文）。
+  const reportUnrenderableScene = (err: SceneBodyRenderError) => {
+    const scene = nodes.find((n) => n.id === err.sceneId);
+    return scene ? failScenes([scene]) : fail(d2aFailureText(err, String(err)));
+  };
+
   // エクスポートコンテンツを生成
-  function buildContent(): string {
+  function buildContent(bodies: Record<string, string>): string {
     if (mode === "authorship") {
       if (!authorshipReport) return "";
       switch (exportSettings.format) {
@@ -295,7 +353,7 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     }
     return generateExport({
       nodes,
-      contentMap,
+      contentMap: bodies,
       checkedIds: treeState.checkedIds,
       settings: exportSettings,
       projectTitle,
@@ -309,18 +367,89 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
     });
   }
 
+  // 書き出し・コピーを 1 回始める。処理中なら null。isCurrent は、閉じる・開き直す・
+  // 作品が替わると偽になる。
+  function beginOutput() {
+    const session = outputSessionRef.current;
+    if (runningSessionRef.current === session) return null;
+    runningSessionRef.current = session;
+    const isSameSession = () => outputSessionRef.current === session;
+    return {
+      isSameSession,
+      isCurrent: () =>
+        isSameSession() && getCurrentProjectId() === openedProjectIdRef.current,
+      finish(clearBusy: () => void) {
+        if (!isSameSession()) return;
+        runningSessionRef.current = null;
+        clearBusy();
+      },
+    };
+  }
+
+  // 出力する本文は、押した時に保存を済ませてから読み直す。開いた時の contentMap は
+  // プレビュー用。出力しない時は null を返し、今の操作の場合は理由も知らせる。
+  async function loadOutputBodies(
+    run: NonNullable<ReturnType<typeof beginOutput>>,
+  ): Promise<Record<string, string> | null> {
+    // 開示は本文の地図を使わない
+    if (mode !== "text") return contentMap;
+    const selected = nodes.filter(
+      (n) => n.nodeType === "scene" && treeState.checkedIds.has(n.id),
+    );
+    setIsLoadingBodies(true);
+    try {
+      // 待つのは選んだ場面の保存だけ。ほかの文書の保存の失敗では止めない。
+      const flushed = await Promise.allSettled(
+        selected.map((n) => flushAutoSavesForEntity("tree", n.id)),
+      );
+      if (!run.isCurrent()) return null;
+      // 鍵を読めない保存欄はどの呼び出しでも流れるので、その場面に未保存が
+      // 残る時だけ失敗に数える。
+      const unsaved = selected.filter(
+        (n, i) =>
+          flushed[i]?.status === "rejected" &&
+          hasPendingOrFailedAutoSaveForEntity("tree", n.id),
+      );
+      if (unsaved.length > 0) return failScenes(unsaved);
+      const bodies = await loadContentMap();
+      if (!run.isCurrent()) return null;
+      // 値が空の場面は通すので、読めていないかは値ではなく key の有無で見る
+      const unreadable = selected.filter(
+        (n) => !Object.hasOwn(bodies, n.id) || !isReadableBody(bodies[n.id]),
+      );
+      return unreadable.length > 0 ? failScenes(unreadable) : bodies;
+    } catch (err) {
+      return run.isCurrent() ? fail(d2aFailureText(err, String(err))) : null;
+    } finally {
+      if (run.isSameSession()) setIsLoadingBodies(false);
+    }
+  }
+
   // コピーボタン
   async function handleCopy() {
     if (mode === "text" && sceneCount === 0) return;
     if (mode === "authorship" && !authorshipReport) return;
+    const run = beginOutput();
+    if (!run) return;
+    setIsCopying(true);
     try {
-      const text = buildContent();
+      const bodies = await loadOutputBodies(run);
+      // クリップボードに触る直前にも確かめる
+      if (!bodies || !run.isCurrent()) return;
+      const text = buildContent(bodies);
       await navigator.clipboard.writeText(text);
+      if (!run.isCurrent()) return;
       setIsCopied(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setIsCopied(false), 1500);
-    } catch {
-      toast.error(t("export.dialog.clipboardFailed"));
+    } catch (err) {
+      if (err instanceof SceneBodyRenderError) {
+        if (run.isCurrent()) reportUnrenderableScene(err);
+      } else {
+        toast.error(t("export.dialog.clipboardFailed"));
+      }
+    } finally {
+      run.finish(() => setIsCopying(false));
     }
   }
 
@@ -328,10 +457,14 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
   async function handleExport() {
     if (mode === "text" && sceneCount === 0) return;
     if (mode === "authorship" && !authorshipReport) return;
-    if (isExporting) return;
+    const run = beginOutput();
+    if (!run) return;
     setIsExporting(true);
     try {
-      const content = buildContent();
+      const bodies = await loadOutputBodies(run);
+      // 保存先を開く直前にも確かめる
+      if (!bodies || !run.isCurrent()) return;
+      const content = buildContent(bodies);
       const savedPath = await saveFile(
         content,
         exportSettings.format,
@@ -341,13 +474,17 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
         toast.success(t("export.dialog.exportComplete", { path: savedPath }));
       }
     } catch (err) {
-      toast.error(
-        t("export.dialog.exportFailed", {
-          error: d2aFailureText(err, String(err)),
-        }),
-      );
+      if (err instanceof SceneBodyRenderError) {
+        if (run.isCurrent()) reportUnrenderableScene(err);
+      } else {
+        toast.error(
+          t("export.dialog.exportFailed", {
+            error: d2aFailureText(err, String(err)),
+          }),
+        );
+      }
     } finally {
-      setIsExporting(false);
+      run.finish(() => setIsExporting(false));
     }
   }
 
@@ -527,15 +664,23 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
             onClick={handleCopy}
             disabled={
               mode === "text"
-                ? sceneCount === 0
-                : !authorshipReport || isLoadingAuthorship
+                ? sceneCount === 0 || isExporting || isCopying
+                : !authorshipReport ||
+                  isLoadingAuthorship ||
+                  isExporting ||
+                  isCopying
             }
             className={cn(
               "flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-40",
               phoneWorkspace && "min-h-11 flex-1 justify-center",
             )}
           >
-            {isCopied ? (
+            {isCopying && isLoadingBodies ? (
+              <>
+                <ClipboardCopy className="h-3.5 w-3.5" />
+                {t("common.loadingContent")}
+              </>
+            ) : isCopied ? (
               <>
                 <Check className="h-3.5 w-3.5 text-green-500" />
                 {t("export.dialog.copied")}
@@ -553,8 +698,11 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
             onClick={handleExport}
             disabled={
               mode === "text"
-                ? sceneCount === 0 || isExporting
-                : !authorshipReport || isLoadingAuthorship || isExporting
+                ? sceneCount === 0 || isExporting || isCopying
+                : !authorshipReport ||
+                  isLoadingAuthorship ||
+                  isExporting ||
+                  isCopying
             }
             className={cn(
               "flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-40",
@@ -563,7 +711,9 @@ export function ExportDialog({ open, onClose, modeRequest }: Props) {
           >
             <Download className="h-3.5 w-3.5" />
             {isExporting
-              ? t("export.dialog.saving")
+              ? isLoadingBodies
+                ? t("common.loadingContent")
+                : t("export.dialog.saving")
               : t("export.dialog.export")}
           </button>
         </div>

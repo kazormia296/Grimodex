@@ -409,3 +409,58 @@ test("scope child binds immutable root and unchanged semantic core and Evidence"
     assert.throws(() => assertScopeOverrideLineage(root, altered));
   }
 });
+
+function policyHarness(initialMode) {
+  let state = {
+    runtimeMode: initialMode,
+    effectiveMode: initialMode,
+    version: 1,
+    maintenanceEnabled: false,
+    genericImportEnabled: false,
+    backgroundAiEnabled: false,
+    maintenancePreviewAllowed: false,
+  };
+  const commands = [];
+  return {
+    commands,
+    version: () => state.version,
+    invokeOk: async (_page, command, args) => {
+      commands.push(command);
+      if (command === "narrative_runtime_policy_set") {
+        const { expectedVersion, runtimeMode } = args.payload;
+        assert.equal(expectedVersion, state.version);
+        state = {
+          ...state,
+          runtimeMode,
+          effectiveMode: runtimeMode,
+          version: state.version + 1,
+        };
+      }
+      return { ...state };
+    },
+  };
+}
+
+test("a workspace in manual-apply is set to review-only once before it is read", async () => {
+  const harness = policyHarness("manual-apply");
+  const result = await readChronicleReviewOnlyPolicy(harness, {});
+  assert.equal(result.runtimeMode, "review-only");
+  assert.equal(result.effectiveMode, "review-only");
+  assert.equal(result.setup.before.runtimeMode, "manual-apply");
+  assert.equal(result.setup.after.runtimeMode, "review-only");
+  assert.equal(harness.version(), 2);
+  assert.equal(
+    harness.commands.filter((c) => c === "narrative_runtime_policy_set").length,
+    1,
+  );
+});
+
+test("a workspace already in review-only is not written", async () => {
+  const harness = policyHarness("review-only");
+  assert.deepEqual(await readChronicleReviewOnlyPolicy(harness, {}), {
+    runtimeMode: "review-only",
+    effectiveMode: "review-only",
+  });
+  assert.equal(harness.version(), 1);
+  assert.ok(!harness.commands.includes("narrative_runtime_policy_set"));
+});

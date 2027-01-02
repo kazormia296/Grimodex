@@ -138,6 +138,7 @@ function rig(
     async getAiSettings(): Promise<string> {
       return JSON.stringify({ provider: "anthropic" });
     },
+    abortChatStream: async () => true,
     async sendAgentMessage(args: unknown): Promise<string> {
       sends.push(args);
       return send(args);
@@ -307,6 +308,7 @@ describe("1 往復の Agent", () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(queryObjects(Agent, { format: "count" })).toBe(0);
     },
+    60_000,
   );
 
   it.each(["generate", "stream"] as const)(
@@ -629,11 +631,11 @@ describe("the real Agent in the third bundle", () => {
 });
 
 describe("the runtime tool allow-list (DR-MP3-14, layer 2)", () => {
-  it("matches the M4 and MP-5 shared names, and a tool outside it is refused by name", () => {
-    // 手順の読み（get_session_plan）と書込み（update_session_plan）を足した。それ以外の並びは変えない。
+  it("調べ役を含む共有の道具と手順の道具を許し、ほかの名前を断る", () => {
     expect([...MASTRA_AGENT_TOOL_ALLOWLIST]).toEqual([
       ...M4_READ_TOOL_NAMES,
       ...MASTRA_UI_TOOL_NAMES,
+      "run_research",
       SESSION_PLAN_READ_TOOL_NAME,
       SESSION_PLAN_UPDATE_TOOL_NAME,
       ...MASTRA_AGENT_WRITE_TOOL_NAMES,

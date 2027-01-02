@@ -16,7 +16,7 @@ import {
   listPinnedSnippetEntries,
   listPinnedStickyEntries,
 } from "@/features/chat/chatApi";
-import { prosemirrorToText, tiptapContentFromDb } from "@/lib/prosemirror";
+import { prosemirrorToSceneText, tiptapContentFromDb } from "@/lib/prosemirror";
 // 断片の本文を読む口（登録は起動時。chat の文脈と同じ文字になる）。
 import {
   readSnippetBodyForAi,
@@ -43,13 +43,13 @@ function clampBody(s: string): string {
 }
 
 /**
- * 断片の本文の文字。JSON の doc だけ今までの `prosemirrorToText`（段落ごとの改行）で、
+ * 断片の本文の文字。JSON の doc だけ `prosemirrorToSceneText`（段落ごとの改行）で、
  * それ以外は送信前に判定するまで、言及先の名前を付けない。
  */
 function snippetBodyForAi(raw: string | null | undefined) {
   const content = tiptapContentFromDb(raw);
   if (typeof content !== "string" && content.type === "doc") {
-    return { body: clampBody(prosemirrorToText(raw!)) || undefined };
+    return { body: clampBody(prosemirrorToSceneText(raw!)) || undefined };
   }
   return {
     body: clampBody(readSnippetBodyForAi(raw, new Map())) || undefined,
@@ -108,7 +108,7 @@ export function collectAiBranchSeeds(
       // summary を主、空なら content の本文を fallback。
       const rawBody =
         summaryLineForAi(entry, useSettingsStore.getState().projectLanguage) ||
-        (entry.content ? prosemirrorToText(entry.content).trim() : "");
+        (entry.content ? prosemirrorToSceneText(entry.content).trim() : "");
       seeds.push({
         type: "codex",
         title: entry.name || "(無題)",
@@ -119,7 +119,9 @@ export function collectAiBranchSeeds(
       const id = n.id.slice("sticky:".length);
       const sticky = stickies.find((s) => s.id === id);
       if (!sticky) continue;
-      const body = sticky.body ? prosemirrorToText(sticky.body).trim() : "";
+      const body = sticky.body
+        ? prosemirrorToSceneText(sticky.body).trim()
+        : "";
       seeds.push({
         type: "sticky",
         title: sticky.title || sticky.previewText || "(Sticky)",
@@ -209,7 +211,7 @@ export async function fetchActiveSessionSpotlight(): Promise<
       if (isCodexContextModeHiddenFromAi(entry.contextMode)) continue;
       const rawBody =
         summaryLineForAi(entry, useSettingsStore.getState().projectLanguage) ||
-        (entry.content ? prosemirrorToText(entry.content).trim() : "");
+        (entry.content ? prosemirrorToSceneText(entry.content).trim() : "");
       out.push({
         type: "codex",
         title: entry.name || "(無題)",
@@ -227,7 +229,7 @@ export async function fetchActiveSessionSpotlight(): Promise<
     }
 
     for (const st of stickyPins) {
-      const body = st.content ? prosemirrorToText(st.content).trim() : "";
+      const body = st.content ? prosemirrorToSceneText(st.content).trim() : "";
       out.push({
         type: "sticky",
         title: st.title || "(Sticky)",

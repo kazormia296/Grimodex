@@ -1275,7 +1275,40 @@ const TRASH_RESTORE_ONLY_FIELDS = new Map<string, readonly string[]>([
   ],
   ["codex-entry", ["tagsCache", "sourceChatMessageId"]],
   ["snippet", ["usageCount", "sourceChatMessageId"]],
+  ["map-sticky", ["aiDerived", "aiBranchId", "authorshipSpans"]],
 ]);
+
+/** 文字屑の payload に、ルビの読みを持つ span が 1 つでもあるかを返す。 */
+function hasTextFragmentReading(
+  row: LegacyEvidenceScopedRow["row"],
+  parsed: Readonly<Record<string, unknown>>,
+): boolean {
+  if (row.kind !== "text-fragment" && row.subKind !== "text-fragment") {
+    return false;
+  }
+  if (!Array.isArray(parsed.spans)) return false;
+  return parsed.spans.some(
+    (span) =>
+      span !== null &&
+      typeof span === "object" &&
+      !Array.isArray(span) &&
+      "ruby" in span,
+  );
+}
+
+/** 配列の要素はそのまま残し、オブジェクトの span からだけ読みの欄を外す。 */
+function withoutReadings(spans: readonly unknown[]): unknown[] {
+  return spans.map((span) => {
+    if (span === null || typeof span !== "object" || Array.isArray(span)) {
+      return span;
+    }
+    const copy: Record<string, unknown> = {
+      ...(span as Record<string, unknown>),
+    };
+    delete copy.ruby;
+    return copy;
+  });
+}
 
 export function withoutTrashRestoreOnlyFields(
   scopedRow: LegacyEvidenceScopedRow,
@@ -1289,10 +1322,16 @@ export function withoutTrashRestoreOnlyFields(
   );
   // 場面の控えは、行の選択と同じく未配置ビートを空配列として書き出す。
   const emptyBeats = scopedRow.row.subKind === "scene" && "beats" in parsed;
-  if (present.length === 0 && !emptyBeats) return scopedRow;
-  const rest: Record<string, unknown> = { ...parsed };
+  // 文字屑の span に残すルビの読みは、監査の書き出しに含めない（親文字と出典は残す）。
+  const record = parsed as Record<string, unknown>;
+  const stripReadings = hasTextFragmentReading(scopedRow.row, record);
+  if (present.length === 0 && !emptyBeats && !stripReadings) return scopedRow;
+  const rest: Record<string, unknown> = { ...record };
   if (emptyBeats) rest.beats = "[]";
   for (const key of present) delete rest[key];
+  if (stripReadings && Array.isArray(record.spans)) {
+    rest.spans = withoutReadings(record.spans);
+  }
   return {
     ...scopedRow,
     row: { ...scopedRow.row, payload: JSON.stringify(rest) },

@@ -14,6 +14,9 @@ export const CHAT_STOP_CONFIRM_TRANSLATIONS = {
       switchDescription:
         "中断して切り替えますか？途中までの応答は「停止」として保存します。",
       switchConfirm: "中断して切り替える",
+      restoreDescription:
+        "中断して復元しますか？復元後の作品には、この応答は残りません。",
+      restoreConfirm: "中断して復元",
     },
   },
   en: {
@@ -25,6 +28,9 @@ export const CHAT_STOP_CONFIRM_TRANSLATIONS = {
       switchDescription:
         "Stop it and switch? The partial response is saved as stopped.",
       switchConfirm: "Stop and switch",
+      restoreDescription:
+        "Stop it and restore? This response will not be in the restored project.",
+      restoreConfirm: "Stop and restore",
     },
   },
 } as const;

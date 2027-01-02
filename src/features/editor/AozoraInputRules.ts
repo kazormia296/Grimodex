@@ -6,6 +6,7 @@ import {
   AOZORA_PIPE_RUBY_INPUT_RE,
   AOZORA_TCY_RANGE_INPUT_RE,
 } from "@/features/editor/aozoraNotation";
+import { rubyNodeForRange } from "@/features/editor/RubyNode";
 
 /**
  * 青空文庫/カクヨム系記法の入力時自動変換 (`editor.aozoraInput`, 既定 ON)。
@@ -63,7 +64,10 @@ function tcyRule(): InputRule {
   });
 }
 
-/** `｜base《reading》` / `漢字《reading》` を ruby ノードへ置換する InputRule。 */
+/**
+ * `｜base《reading》` / `漢字《reading》` を ruby ノードへ置換する InputRule。
+ * 親文字は打ち直していないので、文字の印（AI の字など）をルビへ継ぐ。
+ */
 function rubyRule(find: RegExp): InputRule {
   return new InputRule({
     find,
@@ -73,10 +77,21 @@ function rubyRule(find: RegExp): InputRule {
       const base = match[1];
       const annotation = match[2];
       if (!base || !annotation) return null;
+      const baseFrom = range.from + match[0].indexOf(base);
+      const node = rubyNodeForRange(
+        state.doc,
+        baseFrom,
+        Math.min(baseFrom + base.length, range.to),
+        base,
+        annotation,
+      );
+      if (node?.marks.some((m) => m.type.name === "authorship")) {
+        state.tr.setMeta("programmaticInsert", true);
+      }
       state.tr.replaceRangeWith(
         range.from,
         range.to,
-        rubyType.create({ base, annotation }),
+        node ?? rubyType.create({ base, annotation }),
       );
     },
   });

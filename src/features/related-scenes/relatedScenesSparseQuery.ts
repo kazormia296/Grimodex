@@ -30,7 +30,7 @@ const SPARSE_MIN_TERM_CODEPOINTS = 3;
 export interface RelatedScenesSparseQueryArgs {
   /** `buildSemanticRecallQuery` の結果（本文の末尾）。戻すときに使う。 */
   tailQuery: string;
-  /** `prosemirrorToText` の結果。戻すとき、および docJson が読めないときに使う。 */
+  /** `prosemirrorToSavedQueryText` の結果。戻すとき、および docJson が読めないときに使う。 */
   body: string;
   /** `loadSceneContent` の結果（ProseMirror の JSON 文字列）。ルビの base を拾うために使う。 */
   docJson: string;
@@ -100,6 +100,9 @@ function matcherFor(
 ): ReturnType<typeof createCodexMatcher> {
   const cached = matcherCache.get(codexTargets);
   if (cached) return cached;
+  // 従来の挙動: 真の値の文字列でない別名は、照合の組み立ての時点で全項目について例外になる。
+  for (const target of codexTargets)
+    assertNoTruthyNonStringAliases(target.aliases);
   const matcher = createCodexMatcher([...codexTargets]);
   matcherCache.set(codexTargets, matcher);
   return matcher;
@@ -136,6 +139,8 @@ function mentionedCodexTerms(
   for (const [entryId] of ordered) {
     const target = byId.get(entryId);
     if (!target) continue;
+    // 言及された項目の除外の列に、真の値の文字列でない要素があれば、従来どおり従来の query に戻す。
+    assertNoTruthyNonStringAliases(target.excludedAliases);
     const excluded = new Set(
       parseAliases(target.excludedAliases)
         .filter((alias) => typeof alias === "string")
@@ -150,6 +155,24 @@ function mentionedCodexTerms(
     out.push(...names);
   }
   return out;
+}
+
+function assertNoTruthyNonStringAliases(raw: unknown): void {
+  if (raw == null) return;
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+  }
+  if (
+    Array.isArray(parsed) &&
+    parsed.some((value) => Boolean(value) && typeof value !== "string")
+  ) {
+    throw new Error("alias column has a non-string element");
+  }
 }
 
 interface PmJsonNode {

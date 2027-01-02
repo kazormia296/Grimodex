@@ -1,5 +1,7 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
+import { childLines, detailReference } from "../../chatSendContext";
+import { copyBodySource } from "../chatBodySources";
 import type { CodexContextEntry, CodexEntry } from "@/features/codex/api";
 import type { ContextDecision } from "@/features/ai-context/types";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
@@ -61,6 +63,8 @@ import type { ChatScope } from "@/features/chat/chatScope";
 import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailability";
 import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
+import type { ChatSummary } from "../../chatTypes";
+import { collectConversationSummary } from "./conversationSummarySource";
 import {
   assertCodexContextModes,
   CodexContextReadError,
@@ -120,6 +124,9 @@ export interface CodexScopeBlocks {
 
 export interface NonSceneContextSourceDeps extends CodexContextReadDeps {
   injectionExposure?: InjectionExposureEvidence;
+  completeSceneBodies?: (
+    context: NonSceneContextCollection,
+  ) => Promise<ReadonlySet<string>>;
   fetchProjectContext: (projectId: string) => Promise<ProjectContext | null>;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
   listCodexEntriesByIds: (
@@ -146,6 +153,7 @@ export interface NonSceneContextSourceDeps extends CodexContextReadDeps {
   listPinnedSnippets: (
     sessionId: string,
   ) => Promise<PinnedSnippetEntryWithData[]>;
+  listSummaries: (sessionId: string) => Promise<ChatSummary[]>;
   listContextDetails: (entryIds: string[]) => Promise<
     Array<{
       entryId: string;
@@ -189,6 +197,7 @@ export function createNonSceneContextSourceDeps(
     buildAggregatedScene: async () => null,
     listPinnedCodex: async () => [],
     listPinnedSnippets: async () => [],
+    listSummaries: async () => [],
     listContextDetails: async () => [],
     loadMapBoardMarkdown: async () => undefined,
     ...overrides,
@@ -258,12 +267,12 @@ function buildChildrenCtxForEntry(
   resolvedById?: ReadonlyMap<string, ResolvedCodexState>,
   exposure?: InjectionExposureEvidence,
   focusMark?: (mark: string) => void,
-): string | undefined {
+) {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
   const budget = computeChildrenTokenBudget(preset, l4Budget);
   if (budget <= 0) return undefined;
-  const lines: string[] = [];
+  const lines = new Map<string, string>();
   let usedTokens = 0;
   const childIds =
     AGENT_RUN_NOTIFY_ENABLED && exposure ? ([] as string[]) : undefined;
@@ -287,14 +296,16 @@ function buildChildrenCtxForEntry(
     if (resolvedSummary.summaryUnreadable && includeSummary)
       focusMark?.(summary);
     if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
-    lines.push(line);
+    lines.set(descendant.id, line);
     usedTokens += lineTokens;
   }
   if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
     if (exposure && focusMark) exposure.focusChildren = childIds;
     else exposure?.children.set(entry.id, childIds);
   }
-  return lines.join("\n") || undefined;
+  return lines.size
+    ? { childrenContext: [...lines.values()].join("\n"), [childLines]: lines }
+    : undefined;
 }
 
 async function enrichWithCustomDetails<T extends CodexContext>(
@@ -328,7 +339,13 @@ async function enrichWithCustomDetails<T extends CodexContext>(
     if (AGENT_RUN_NOTIFY_ENABLED && detail.fieldType === "codex_reference") {
       deps.injectionExposure?.referenceDetails.add(detail.entryId);
     }
-    values.push({ fieldName: detail.fieldName, value });
+    values.push({
+      fieldName: detail.fieldName,
+      value,
+      ...(detail.fieldType === "codex_reference" && {
+        [detailReference]: effectiveValue,
+      }),
+    });
     byEntryId.set(detail.entryId, values);
   }
   return entries.map((entry) => {
@@ -459,7 +476,7 @@ async function buildResolvedCodexScopeBlocks(input: {
     withChildren: false,
     ...(aliases ? { aliases } : {}),
     ...(tags ? { tags } : {}),
-    ...(childrenContext ? { childrenContext } : {}),
+    ...childrenContext,
     ...(activePhase ? { phaseLabel: activePhase.label } : {}),
   };
   selectedPinned = (
@@ -593,10 +610,6 @@ export async function collectNonSceneContext(
   deps: NonSceneContextSourceDeps,
 ): Promise<NonSceneContextCollection> {
   const diagnostics: ContextDiagnostic[] = [];
-  const mentionedScenes = await deps.loadMentionedScenes(
-    request.projectId,
-    request.mentionedSceneIds,
-  );
   const allNodes = [...request.sourceSnapshot.treeNodes];
   const foreignNode = allNodes.find(
     (node) => node.projectId !== request.projectId,
@@ -679,6 +692,10 @@ export async function collectNonSceneContext(
       resolvedIndexContexts.resolvedById,
       resolvedIndexContexts.phasesByEntry,
     );
+  const mentionedScenes = await deps.loadMentionedScenes(
+    request.projectId,
+    request.mentionedSceneIds,
+  );
   const effectiveIndexEntries: CodexContextIndexEntry[] = indexEntries.map(
     (entry) => {
       const resolved = resolvedIndexContexts.resolvedById.get(entry.id);
@@ -1125,7 +1142,7 @@ export async function collectNonSceneContext(
       children: withChildren ? children : undefined,
       ...(aliases ? { aliases } : {}),
       ...(tags ? { tags } : {}),
-      ...(childrenContext ? { childrenContext } : {}),
+      ...childrenContext,
       ...(activePhase ? { phaseLabel: activePhase.label } : {}),
     };
   };
@@ -1266,7 +1283,7 @@ export async function collectNonSceneContext(
       resolvedContexts.resolvedById,
       AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
-    return childrenContext ? { ...context, childrenContext } : context;
+    return childrenContext ? { ...context, ...childrenContext } : context;
   });
   const globalCodexEntries = await enrichWithCustomDetails(
     globalWithChildren,
@@ -1368,6 +1385,7 @@ export async function collectNonSceneContext(
       name: request.scope.title,
       body: aggregatedScene?.content ?? "",
     };
+    if (aggregatedScene) copyBodySource(aggregatedScene, focusSubject);
   } else if (codexBlocks?.selectedPinned) {
     focusSubject = { kind: "codex", entry: codexBlocks.selectedPinned };
     scopeAnchor = {
@@ -1388,13 +1406,19 @@ export async function collectNonSceneContext(
     };
   }
 
-  await recheckCodexContextModes(
-    request.projectId,
-    reads,
-    temporalAnchor,
-    deps,
+  const explicitIds = new Set([
+    ...selectionReasonById.keys(),
+    ...manualDirectChildIds,
+  ]);
+  if (focusSubject?.kind === "codex") explicitIds.add(focusSubject.entry.id);
+  if (visibleActiveTabCodexId) explicitIds.add(visibleActiveTabCodexId);
+  const conversationSummary = await collectConversationSummary(
+    request,
+    deps.listSummaries,
+    diagnostics,
+    contextDecisions,
   );
-  return {
+  const context: NonSceneContextCollection = {
     promptInput: {
       approvedCodexRanker,
       scene:
@@ -1428,6 +1452,7 @@ export async function collectNonSceneContext(
         request.sessionStableContextInitialized === true,
       focusSubject,
       activeTabContent,
+      conversationSummary,
       lang: project?.language ?? "ja",
       mapBoardMarkdown,
       mapBoardId:
@@ -1442,4 +1467,18 @@ export async function collectNonSceneContext(
     chapterOutlines: scopeOutlines,
     diagnostics,
   };
+  const bodyIds = await deps.completeSceneBodies?.(context);
+  if (temporalAnchor.kind !== "latest") {
+    for (const id of bodyIds ?? [])
+      if (!reads.has(id)) reads.set(id, new Set());
+  }
+  await recheckCodexContextModes(
+    request,
+    reads,
+    temporalAnchor,
+    deps,
+    explicitIds,
+    temporalAnchor.kind === "latest" ? bodyIds : undefined,
+  );
+  return context;
 }

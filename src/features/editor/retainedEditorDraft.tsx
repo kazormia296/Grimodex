@@ -2,6 +2,7 @@ import type { Editor, JSONContent } from "@tiptap/core";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { retainedDraftFor } from "./editorSaveRegistry";
+import type { DocumentKey } from "./document/documentKey";
 import type { LoadedEditorBinding } from "./document/types";
 import type { UnplacedBeat } from "./beat/unplacedBeatsStore";
 
@@ -101,6 +102,7 @@ export type UnplacedBeatsAccess = {
 export function restoreDraftBody(
   editor: Editor,
   binding: LoadedEditorBinding,
+  key: DocumentKey,
   draft: NonNullable<ReturnType<typeof retainedDraftFor>>,
   shown: UnplacedBeat[],
   store: UnplacedBeatsAccess | null,
@@ -125,6 +127,6 @@ export function restoreDraftBody(
   return {
     ...binding,
     loadedVersion: draft.base.version,
-    restoredFrom: draft.instanceId,
+    restoredFrom: { key, instanceId: draft.instanceId },
   };
 }

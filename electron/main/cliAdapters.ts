@@ -1,4 +1,8 @@
 import { StringDecoder } from "node:string_decoder";
+import {
+  classifyStreamEnd,
+  hasStreamStopReason,
+} from "../shared/chatStreamEnd.js";
 
 export type CliKind = "claude" | "codex" | "opencode";
 
@@ -214,15 +218,24 @@ class ClaudeLineAdapter implements CliLineAdapter {
     }
     if (eventType === "result") {
       const usage = getProperty(json, "usage");
+      const isError = getProperty(json, "is_error") === true;
+      const reason = getString(json, "stop_reason");
+      let stopReason = hasStreamStopReason(reason) ? reason : "end_turn";
+      // is_error と同居した正常・未知の理由で失敗を隠さない。上限切れはそのまま残す。
+      if (
+        isError &&
+        (stopReason === "missing_terminal" ||
+          classifyStreamEnd(stopReason) !== "abnormal")
+      ) {
+        stopReason = "error";
+      }
       return [
         {
           type: "done",
           inputTokens: getTokenCount(getProperty(usage, "input_tokens")),
           outputTokens: getTokenCount(getProperty(usage, "output_tokens")),
-          stopReason: getString(json, "stop_reason") ?? "end_turn",
-          ...(getProperty(json, "is_error") === true
-            ? { isError: true as const }
-            : {}),
+          stopReason,
+          ...(isError ? { isError: true as const } : {}),
         },
       ];
     }
@@ -343,19 +356,12 @@ class CodexLineAdapter implements CliLineAdapter {
 
   private parseUsage(json: unknown): CliAdapterEvent[] {
     const usage = getProperty(json, "usage");
-    if (usage === undefined) {
-      return [];
-    }
-
     const inputTokens = getTokenCount(
       getPreferredProperty(usage, "input_tokens", "prompt_tokens"),
     );
     const outputTokens = getTokenCount(
       getPreferredProperty(usage, "output_tokens", "completion_tokens"),
     );
-    if (inputTokens === null && outputTokens === null) {
-      return [];
-    }
 
     return [
       {
@@ -397,7 +403,10 @@ class OpenCodeLineAdapter implements CliLineAdapter {
         return [];
       }
 
-      const reason = getString(part, "reason");
+      const reason =
+        getProperty(json, "error") != null || getProperty(part, "error") != null
+          ? "error"
+          : getString(part, "reason");
       if (reason === "tool-calls") {
         return [];
       }
@@ -407,7 +416,7 @@ class OpenCodeLineAdapter implements CliLineAdapter {
           type: "done",
           inputTokens: getTokenCount(getProperty(tokens, "input")),
           outputTokens: getTokenCount(getProperty(tokens, "output")),
-          stopReason: reason ?? "end_turn",
+          stopReason: hasStreamStopReason(reason) ? reason : "end_turn",
         },
       ];
     }

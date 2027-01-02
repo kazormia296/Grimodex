@@ -68,6 +68,8 @@ vi.mock("@/features/timelapse/recorder", () => ({
     commit: vi.fn(),
     release: vi.fn(),
   }),
+  isTimelapseReplacementFenceActiveForDocument: () => false,
+  subscribeTimelapseReplacementFence: () => () => {},
   flushStrict: vi.fn(async () => {}),
 }));
 vi.mock("@/features/semantic-search/scheduler", () => ({
@@ -464,9 +466,11 @@ it("非正規の概要を複製すると写しだけが正規形になり AI の
   expect(await read(id)).toEqual(source);
 });
 
-it("store の updateText に CRLF の平文を渡しても LF の概要の AI の印を保つ", async () => {
-  const id = await createCodex("改行と出典");
-  const entry = codex().entries.find((row) => row.id === id)!;
+async function expectMarkedSummaryAfterCRLF(
+  entry: { id: string; version: number },
+  save: (value: string, stored: boolean) => Promise<void>,
+) {
+  const { id } = entry;
   const marked = JSON.parse(markedSummary());
   marked.content = ["甲", "乙"].map((text) => ({
     type: "paragraph",
@@ -477,13 +481,7 @@ it("store の updateText に CRLF の平文を渡しても LF の概要の AI �
   try {
     for (const [i, value] of [summary, "甲\r\n乙"].entries()) {
       invoke.mockClear();
-      expect(
-        await codex().updateText(
-          id,
-          { summary: value },
-          i === 0 ? { summaryForm: "stored" } : undefined,
-        ),
-      ).toMatchObject({ persisted: true });
+      await save(value, i === 0);
       const updates = invoke.mock.calls.filter(
         ([cmd]) => cmd === "codex_update",
       );
@@ -504,6 +502,248 @@ it("store の updateText に CRLF の平文を渡しても LF の概要の AI �
     }
   } finally {
     invoke.mockRestore();
+  }
+}
+
+it("store の updateText に CRLF の平文を渡しても LF の概要の AI の印を保つ", async () => {
+  const id = await createCodex("改行と出典");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  await expectMarkedSummaryAfterCRLF(entry, async (value, stored) => {
+    expect(
+      await codex().updateText(
+        id,
+        { summary: value },
+        stored ? { summaryForm: "stored" } : undefined,
+      ),
+    ).toMatchObject({ persisted: true });
+  });
+});
+
+it("詳細欄で概要の LF を CRLF に変えて保存しても DB の AI の印を保つ", async () => {
+  const { createElement } = await renderer("react");
+  const { act, render } = await renderer("@testing-library/react/pure");
+  const { flushAllAutoSaves } = await renderer("@/hooks/useAutoSave");
+  const { CodexDetailContent } = await renderer(
+    "@/features/codex/components/CodexDetailContent",
+  );
+  const tabs = await renderer("@/features/codex/components/DetailsTab");
+  const id = await createCodex("詳細欄の改行と出典");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  // 入力だけを差し替え、保存形式と版の選択は詳細欄に任せる。
+  let change: (value: string) => void;
+  const tab = vi.spyOn(tabs, "DetailsTab").mockImplementation((props) => {
+    change = (props as { onSummaryChange: typeof change }).onSummaryChange;
+    return null;
+  });
+  const view = render(
+    createElement(CodexDetailContent, { entry, onDelete: vi.fn() }),
+  );
+  try {
+    await expectMarkedSummaryAfterCRLF(entry, async (value) => {
+      act(() => change(value));
+      await act(async () => flushAllAutoSaves());
+    });
+  } finally {
+    view.unmount();
+    tab.mockRestore();
+  }
+});
+
+it("詳細の文字欄を編集して保存し、開き直しても書式と AI の印が同じで、書き直さない", async () => {
+  const { createElement } = await renderer("react");
+  const { act, render } = await renderer("@testing-library/react/pure");
+  const { flushAllAutoSaves } = await renderer("@/hooks/useAutoSave");
+  const { DetailsSection } = await renderer(
+    "@/features/codex/components/DetailsSection",
+  );
+  const { createDefinition } = await renderer("@/features/codex/detailApi");
+  const id = await createCodex("詳細の書式");
+  const entry = codex().entries.find((row) => row.id === id)!;
+  const definitionId = "def-format";
+  await createDefinition({
+    id: definitionId,
+    projectId,
+    typeSlug: "character",
+    name: "口調",
+  });
+  const saved = () =>
+    query<{ value: string; version: number }>(
+      "SELECT value, version FROM codex_detail_values WHERE entry_id = ? AND definition_id = ?",
+      [id, definitionId],
+    );
+  const save = () => act(async () => flushAllAutoSaves());
+  const open = async () => {
+    const view = render(createElement(DetailsSection, { entry }));
+    const field = await view.findByTestId(`detail-field-${definitionId}`);
+    return { view, editor: field.querySelector(".ProseMirror").editor };
+  };
+
+  const ai = {
+    type: "authorship",
+    attrs: { source: "ai", timestamp: "2026-01-01T00:00:00.000Z" },
+  };
+  const first = await open();
+  try {
+    act(() =>
+      first.editor.commands.setContent({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "太字", marks: [{ type: "bold" }] },
+              { type: "text", text: "生成した文", marks: [ai] },
+            ],
+          },
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "次の段落" },
+              { type: "hardBreak" },
+              { type: "text", text: "改行の後" },
+            ],
+          },
+        ],
+      }),
+    );
+    await save();
+    const created = first.editor.getJSON();
+    expect(created.content).toHaveLength(2);
+    expect(created.content[0].content).toMatchObject([
+      { text: "太字", marks: [{ type: "bold" }] },
+      { text: "生成した文", marks: [ai] },
+    ]);
+    expect(await saved()).toEqual([
+      { value: JSON.stringify(created), version: 1 },
+    ]);
+
+    act(() =>
+      first.editor.commands.insertContentAt(
+        first.editor.state.doc.content.size - 1,
+        "、追記",
+      ),
+    );
+    await save();
+  } finally {
+    first.view.unmount();
+  }
+  const edited = await saved();
+  expect(edited).toEqual([
+    { value: JSON.stringify(first.editor.getJSON()), version: 2 },
+  ]);
+  expect(edited[0].value).toContain("改行の後");
+  expect(edited[0].value).toContain("、追記");
+
+  const second = await open();
+  try {
+    expect(JSON.stringify(second.editor.getJSON())).toBe(edited[0].value);
+    await save();
+    expect(await saved()).toEqual(edited);
+  } finally {
+    second.view.unmount();
+  }
+});
+
+it("名前の一括変更は、詳細の文書の文字だけを置き換え、書式と印を保って取り消せる", async () => {
+  const { createDefinition, upsertValue } = await renderer(
+    "@/features/codex/detailApi",
+  );
+  const { prepareRenamePropagation, applyRenamePropagation } = await renderer(
+    "@/features/codex/rename/renameEngine",
+  );
+  // 文書の JSON の key・属性の値と同じ語を名前にする。
+  const oldName = "authorship";
+  const newName = 'Ann "The\\Ace"';
+  const entryId = await createCodex(newName);
+  const ownerId = await createCodex("詳細の持ち主");
+  const mark = {
+    type: "authorship",
+    attrs: {
+      source: "ai",
+      model: null,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      traceId: null,
+      chatMessageId: null,
+      toolName: null,
+      toolVersion: null,
+      originalLength: null,
+      manualOverride: false,
+    },
+  };
+  const text = (value: string, ...marks: object[]) => ({
+    type: "text",
+    text: value,
+    ...(marks.length > 0 ? { marks } : {}),
+  });
+  const document = (first: object[], last: string) => ({
+    type: "doc",
+    content: [
+      { type: "paragraph", content: first },
+      { type: "paragraph", content: [text(last)] },
+    ],
+  });
+  const values = {
+    // 名前の途中から太字と印が始まる。
+    "def-rename-doc": JSON.stringify(
+      document(
+        [
+          text("友人は "),
+          text("author"),
+          text("ship", { type: "bold" }, mark),
+          text(" です", mark),
+        ],
+        "authorship と呼ぶ",
+      ),
+    ),
+    "def-rename-plain": "相手は authorship です",
+  };
+  for (const [definitionId, value] of Object.entries(values)) {
+    await createDefinition({
+      id: definitionId,
+      projectId,
+      typeSlug: "character",
+      name: definitionId,
+    });
+    await upsertValue(ownerId, definitionId, value, { raw: true });
+  }
+  const saved = async (definitionId: string) =>
+    (
+      await query<{ value: string }>(
+        "SELECT value FROM codex_detail_values WHERE entry_id = ? AND definition_id = ?",
+        [ownerId, definitionId],
+      )
+    )[0]!.value;
+
+  const args = { projectId, entryId, oldName, newName };
+  const { occurrences } = await prepareRenamePropagation(args);
+  const selected = occurrences.filter(
+    (occurrence: { source: { refId: string } }) =>
+      occurrence.source.refId === ownerId,
+  );
+  expect(
+    selected.map((occurrence: Record<string, string>) => [
+      occurrence.before,
+      occurrence.hit,
+      occurrence.after,
+    ]),
+  ).toEqual([
+    ["友人は ", oldName, " です\nauthorship と呼ぶ"],
+    ["友人は authorship です\n", oldName, " と呼ぶ"],
+    ["相手は ", oldName, " です"],
+  ]);
+  expect((await applyRenamePropagation({ ...args, selected })).applied).toBe(3);
+
+  expect(JSON.parse(await saved("def-rename-doc"))).toEqual(
+    document(
+      [text("友人は "), text(`${newName} です`, mark)],
+      `${newName} と呼ぶ`,
+    ),
+  );
+  expect(await saved("def-rename-plain")).toBe(`相手は ${newName} です`);
+
+  await history().undo();
+  for (const [definitionId, value] of Object.entries(values)) {
+    expect(await saved(definitionId)).toBe(value);
   }
 });
 

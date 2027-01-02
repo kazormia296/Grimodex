@@ -23,6 +23,12 @@ const ALLOWED = {
     "AgentEventParticipantsPayload",
     "agent_event_relation_mutate_impl",
     "AgentEventRelationPayload",
+    // 保存された結果を読むだけで、書かない（同じ要求の再送の照合）。
+    "agent_event_delete_replay",
+    "agent_event_relation_replay",
+    "agent_event_update_replay",
+    "agent_event_participants_replay",
+    "agent_scene_event_replay",
   ],
   "tools/foreshadow.rs": [
     "agent_foreshadow_create_with_surface_impl",
@@ -37,12 +43,15 @@ const ALLOWED = {
   ],
   "tools/codex.rs": [
     "agent_codex_create_with_tags_impl",
-    "agent_codex_update_with_request_impl",
+    "mcp_codex_update_impl",
+    "McpCodexBodyRequest",
     "AgentCodexCreatePayload",
     "AgentCodexUpdatePayload",
     "AuthorshipSpanInput",
     "agent_undo_journal_impl",
     "AgentUndoJournalPayload",
+    // Error type only: it lets the tool report a version conflict, not write.
+    "CodexUpdateVersionConflict",
   ],
 };
 

@@ -36,6 +36,8 @@ export interface CommandCenterSection {
 export interface ProviderExtras {
   /** semantic の dialogue penalty */
   descriptionMode: boolean;
+  /** 意味検索の memo 用。検索要求には送らない。 */
+  indexGeneration?: number;
 }
 
 export interface ProviderSearchContext extends ProviderExtras {

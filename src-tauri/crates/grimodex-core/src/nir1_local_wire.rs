@@ -26,6 +26,9 @@ pub mod sse;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod dt5a_sample_tests;
+
 use thiserror::Error;
 
 use crate::narrative_nir1_receipt::{Completion, ProviderTerminal};

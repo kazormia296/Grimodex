@@ -12,17 +12,17 @@
 
 | 環境 | 公開区分 | 手動導入用形式 |
 | --- | --- | --- |
-| Windows x64 | Stable | .exe |
+| Windows x64 | Open Beta | .exe |
 | macOS Apple Silicon | Open Beta | .dmg |
-| Linux x86_64 | Stable | .AppImage / .deb / .rpm |
-| Arch Linux x86_64 | Stable | .pkg.tar.zst、またはAURのgrimodex-bin |
+| Linux x86_64 | Open Beta | .AppImage / .deb / .rpm |
+| Arch Linux x86_64 | Open Beta | .pkg.tar.zst、またはAURのgrimodex-bin |
 
 ブラウザで試す場合は[Web Editor](https://grimodex-try.pages.dev/)を使います。Web EditorとElectron版の保存先は別です。
 
 ## 事前に確認すること
 
 - Linux向け配布物はglibc 2.39以上が必要です。deb版はlibstdc++6 12以上も必要です。
-- macOS版はApple Silicon向けのOpen Betaです。重要な原稿を開く前に複製したワークスペースで確認してください。
+- どの環境の版もOpen Betaです（macOS版はApple Silicon向けです）。重要な原稿を開く前に複製したワークスペースで確認してください。
 - Windows版インストーラーはv2.0.10時点でAuthenticode未署名です。OSの警告が表示される場合があります。公式Releaseから取得したファイルだけを使い、配布元を確認してください。
 - macOS版はRelease workflowでDeveloper ID署名と公証を検証した配布物です。警告が出た場合も、取得元とファイルの整合性を確認してください。
 - Arch Linux版は環境に応じてXWayland経路を使います。XWaylandを利用できる環境で使用してください。
@@ -60,7 +60,7 @@ v0.10.4には自動更新がないため、v2.0.10の公式Releaseから対象�
 
 ## 外部へ送信されるデータ
 
-インストール自体は原稿本文を開発者サーバーへ送信しません。Electron版では、ライセンス検証、更新確認、意味検索モデルの取得などの通信が発生する場合があります。AI処理を実行した場合の送信内容は[データとプライバシー](Privacy-and-data.md)を参照してください。
+インストール自体は原稿本文を開発者サーバーへ送信しません。Electron版では、更新確認、意味検索モデルの取得などの通信が発生する場合があります。AI処理を実行した場合の送信内容は[データとプライバシー](Privacy-and-data.md)を参照してください。
 
 ## よくある問題
 

@@ -49,6 +49,11 @@ import {
   prepareAndApplyCodexCommit,
 } from "@/application/narrative-extraction/codexCommitCoordinator";
 import { isCurrentReviewWorkspace } from "./reviewWorkspace";
+import {
+  getEntityReviewGeneration,
+  useEntityDecisions,
+  waitForEntitySaves,
+} from "./entityReviewEdits";
 import { buildProjectNarrativeSnapshot } from "@/application/narrative-extraction/projectSnapshotAdapter";
 import {
   appendDecision,
@@ -5044,19 +5049,37 @@ interface DecideCodexStructureProposalArgs {
   readonly bulkExactBind?: boolean;
 }
 
-/** 待つ間に作業場が替わって書かなかった時だけ `false` を返す。 */
+/** 待つ間に作業場や承認対象の版が替わって書かなかった時は `false` を返す。 */
 export async function decideCodexStructureProposal(
   args: DecideCodexStructureProposalArgs,
 ): Promise<void | false> {
   return decideInWriteScope(args, captureReviewWriteScope());
 }
 
+type BulkApprovals = Map<string, { revisionId: string; isBind: boolean }>;
+
 async function decideInWriteScope(
   args: DecideCodexStructureProposalArgs,
   writeScope: ReviewWriteScope,
+  bulkApprovals?: BulkApprovals,
 ): Promise<void | false> {
+  // 順番待ちの先頭の保存や承認が進めた版に、後から同じ承認を書き直さない。
+  const generation = getEntityReviewGeneration();
+  const pressed =
+    args.kind !== "relation" && args.status === "approved"
+      ? useCodexStructureExtractionStore
+          .getState()
+          .projection?.proposals.find(
+            (item) => item.proposalId === args.proposalId,
+          )
+      : undefined;
   const decide = async (): Promise<void | false> => {
     if (!writeScope.isCurrent()) return false;
+    if (pressed && generation !== getEntityReviewGeneration()) {
+      if (bulkApprovals)
+        throw new BulkExactBindNoLongerSafeError("no-longer-safe");
+      return false;
+    }
     const projection = useCodexStructureExtractionStore.getState().projection;
     if (!projection)
       throw new Error("No active codex structure extraction review");
@@ -5072,6 +5095,11 @@ async function decideInWriteScope(
           );
     if (!proposal?.revisionId) {
       throw new Error(`Proposal ${args.proposalId} missing revisionId`);
+    }
+    if (pressed && pressed.revisionId !== proposal.revisionId) {
+      if (bulkApprovals)
+        throw new BulkExactBindNoLongerSafeError("no-longer-safe");
+      return false;
     }
     assertProposalNotApplied(proposal, "decide");
     if (
@@ -5295,6 +5323,10 @@ async function decideInWriteScope(
             createdBy: "codex-structure-extract-dialog",
           });
           revisionId = result.revisionId;
+          bulkApprovals?.set(args.proposalId, {
+            revisionId,
+            isBind: !!args.bulkExactBind,
+          });
         }
       } else {
         await appendHumanDecision({
@@ -5431,7 +5463,7 @@ export interface BulkApproveSafeCodexStructureResult {
     readonly error: string;
   }[];
   /**
-   * 一括の対象だったが、実行時の再検査で外した結び付け。承認せず 1 件ずつの確認に残す。
+   * 一括の対象だったが、個別判断中か実行時の再検査で外した提案。
    * `codex-unreadable` は今の Codex を読めなかったもの（新規作成は通す）。
    */
   readonly excluded: readonly {
@@ -5496,9 +5528,15 @@ export async function bulkApproveSafeCodexStructureProposals(
     !isLearnedRuleChangeBlocked(proposal) &&
     !proposal.identityRuleExclusionApplied &&
     isSafeForCodexEntityBulkApprove(proposal.safety);
-  const targets = projection.proposals.filter(isTarget);
+  const { bulk: batch, pending: individual } = useEntityDecisions.getState();
+  const pending = batch?.pending ?? individual;
+  const targets = projection.proposals.filter((proposal) =>
+    batch ? batch.ids.has(proposal.proposalId) : isTarget(proposal),
+  );
   const bindsExist = targets.some(
-    (proposal) => proposal.proposal.payload.binding.kind === "bind-existing",
+    (proposal) =>
+      !pending.has(proposal.proposalId) &&
+      proposal.proposal.payload.binding.kind === "bind-existing",
   );
 
   let entries: readonly CurrentCodexEntryRecord[] | null = null;
@@ -5514,8 +5552,7 @@ export async function bulkApproveSafeCodexStructureProposals(
     }
   }
 
-  let approvedCreateNew = 0;
-  let approvedBindExisting = 0;
+  const approved: BulkApprovals = new Map();
   const failed: { proposalId: string; error: string }[] = [];
   const excluded: {
     proposalId: string;
@@ -5540,7 +5577,12 @@ export async function bulkApproveSafeCodexStructureProposals(
     const proposal = latest.proposals.find(
       (item) => item.proposalId === initial.proposalId,
     );
-    if (!proposal || !isTarget(proposal)) {
+    if (
+      !proposal ||
+      !isTarget(proposal) ||
+      pending.has(initial.proposalId) ||
+      useEntityDecisions.getState().pending.has(initial.proposalId)
+    ) {
       excluded.push({
         proposalId: initial.proposalId,
         reason: "no-longer-safe",
@@ -5600,10 +5642,9 @@ export async function bulkApproveSafeCodexStructureProposals(
           ...(isBind && entries ? { entries, bulkExactBind: true } : {}),
         },
         writeScope,
+        approved,
       );
       if (decided === false) break;
-      if (isBind) approvedBindExisting += 1;
-      else approvedCreateNew += 1;
     } catch (error) {
       if (error instanceof BulkExactBindNoLongerSafeError) {
         excluded.push({
@@ -5618,8 +5659,34 @@ export async function bulkApproveSafeCodexStructureProposals(
       });
     }
   }
+  // 詳細欄は一括中も編集できる。承認の後ろに並んだ保存まで待ち、承認が残った版だけを数える。
+  if (approved.size && writeScope.isCurrent()) {
+    await waitForEntitySaves(
+      [...approved.keys()].map((id) => proposalEditQueues.get(id)),
+    );
+  }
+  const latest = useCodexStructureExtractionStore.getState().projection;
+  if (
+    writeScope.isCurrent() &&
+    latest &&
+    reviewEditScopeMatches(latest, scope)
+  ) {
+    for (const row of latest.proposals) {
+      const receipt = approved.get(row.proposalId);
+      if (
+        receipt &&
+        (row.status !== "approved" || row.revisionId !== receipt.revisionId)
+      ) {
+        approved.delete(row.proposalId);
+      }
+    }
+  }
+  const approvedBindExisting = [...approved.values()].filter(
+    (item) => item.isBind,
+  ).length;
+  const approvedCreateNew = approved.size - approvedBindExisting;
   return {
-    approved: approvedCreateNew + approvedBindExisting,
+    approved: approved.size,
     approvedCreateNew,
     approvedBindExisting,
     failed,

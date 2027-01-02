@@ -36,6 +36,8 @@ export async function migrateAppSettingsToScopedStores(): Promise<void> {
 
   for (const [key, value] of Object.entries(all)) {
     if (key.startsWith("meta.")) continue;
+    // 旧共通の字下げを既定の作品に割り当てる根拠はない。
+    if (key === "export.paragraphIndent") continue;
     const scope = KEY_SCOPE[key];
     if (scope === "global") {
       // main の save_global_settings は目録のキーを UI と同じ範囲・step・型で再検証し、通らない値が
@@ -173,7 +175,7 @@ export async function seedProjectSettingsFromDefaults(
   const defaults =
     (await globalSettingsRepository.read()).projectDefaults ?? {};
   for (const [key, value] of Object.entries(defaults)) {
-    if (key.startsWith(api.DEFERRED_PROSE_KEY_PREFIX)) continue;
+    if (api.isInternalProjectSettingKey(key)) continue;
     const existing = await api.getProjectSetting(projectId, key);
     if (existing === null) {
       await api.setProjectSetting(projectId, key, value);

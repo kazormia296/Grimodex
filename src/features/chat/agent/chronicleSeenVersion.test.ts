@@ -116,6 +116,14 @@ vi.mock("@/features/codex/phaseResolver", () => ({
       ["e2", 1],
     ]),
 }));
+vi.mock("./codexEntryReadContext", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./codexEntryReadContext")>()),
+  canResolveCodexEntry: async (
+    _projectId: string,
+    _sceneId: string | null | undefined,
+    id: string,
+  ) => id !== "hidden" && id !== "missing",
+}));
 vi.mock("@/features/codex/context/codexHiddenFromAi", () => ({
   listCodexIdsHiddenFromAi: async () => new Set(),
 }));

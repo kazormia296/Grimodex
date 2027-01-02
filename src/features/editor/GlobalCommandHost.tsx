@@ -17,6 +17,7 @@ import {
   matchesBinding,
 } from "@/features/settings/keybindings";
 import { handleEditorTabSwitchKeydown } from "@/features/editor/tabSwitchKeybinding";
+import { overlayCommandForKey } from "@/features/editor/overlayKeybinding";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { historyFailureMessage } from "@/features/history/historyFailureMessage";
@@ -61,17 +62,8 @@ export function GlobalCommandHost({
 
       // オーバーレイの開閉。layout を変えない（揮発の状態だけ）ので、
       // 静止待ちの guard より前に処理する。phone 幅と空の overlay では何もしない。
-      const overlayCommandId = matchesBinding(
-        event,
-        merged.toggleLeftOverlay ?? "",
-        mac,
-      )
-        ? "toggleLeftOverlay"
-        : matchesBinding(event, merged.toggleRightOverlay ?? "", mac)
-          ? "toggleRightOverlay"
-          : null;
+      const overlayCommandId = overlayCommandForKey(event, merged, ctx, mac);
       if (overlayCommandId !== null) {
-        if (!isAppCommandAvailable(overlayCommandId, ctx)) return;
         event.preventDefault();
         runAppCommand(overlayCommandId, ctx);
         return;

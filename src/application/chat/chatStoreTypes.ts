@@ -9,6 +9,7 @@ import type { ChatScope } from "@/features/chat/chatScope";
 import type {
   ChatMessage,
   ChatSession,
+  ChatSummary,
   MessageRole,
 } from "@/features/chat/chatTypes";
 import type { ChatContextPlan } from "@/features/chat/context/types";
@@ -41,6 +42,9 @@ export interface PendingUserQuestion {
   /** dismiss / abort 時に LLM へ返す制御メッセージ（ask 時の言語で確定）。 */
   dismissNote: string;
 }
+
+/** true は返却済み、false は未返却。overflow は返却済みだが表示行も残す。 */
+export type CliInputRecoveryResult = boolean | "overflow";
 
 export type ChatPromptPreviewResult =
   | {
@@ -105,6 +109,9 @@ export interface ChatState {
 
   // Messages & streaming
   messages: ChatMessage[];
+  queuedMessages: readonly { id: string; sessionId: string; content: string }[];
+  cancelQueuedMessage: (id: string) => void;
+  hasQueuedSend: boolean;
   /**
    * 生成中 assistant の本文だけを確定済み messages から分離する。
    * delta publish で messages の配列参照と過去 message の identity を維持する。
@@ -358,12 +365,17 @@ export interface ChatState {
         saved(): void;
         aborted(): void;
       };
+      _queueTurn?: import("./chatSendQueue").QueueTurn;
+      _onQueued?: () => void;
+      _prepareQueued?: () => Promise<boolean>;
+      /** 入力欄だけを解放する。照合・IPC 待ちに入ってもまだ受理ではない。 */
+      _onSendCheck?: (sessionId: string) => void;
       /** Internal UI handshake fired exactly when this draft is accepted. */
       _onAccepted?: () => void;
       _onCliNoResponse?: (
         sessionId: string,
         returnAs?: { text: string },
-      ) => boolean;
+      ) => CliInputRecoveryResult;
     },
   ) => Promise<void>;
   buildPromptForCopy: (
@@ -413,6 +425,7 @@ export interface ChatState {
     purpose?: ContextPlanningPurpose;
     /** Exact conversation snapshot for this turn; defaults to current store messages. */
     conversationMessages?: ChatMessage[];
+    conversationSummaries?: readonly ChatSummary[];
     /** Current composer text used by turn-scoped recall and diagnostics. */
     outgoingUserMessage?: string;
     /** One-turn instruction captured with the same immutable request. */
@@ -459,6 +472,7 @@ export interface ChatState {
     volatileTail?: string;
     fullyInjectedIds: string[];
     injectionExposure?: PreparedChatContext["injectionExposure"];
+    sendSources?: PreparedChatContext["sendSources"];
     contextWindowUsage: ContextWindowUsage | null;
   } | null>;
   clearMessages: () => void;

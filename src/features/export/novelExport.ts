@@ -17,7 +17,7 @@ import {
   type NovelCharBookEntry,
   type NovelFile,
 } from "@/lib/novelFormat";
-import type { MentionNameResolver } from "./exportEngine";
+import { SceneBodyRenderError, type MentionNameResolver } from "./exportEngine";
 import { renderRubyText } from "./rubyFormats";
 
 interface PMNode {
@@ -47,6 +47,29 @@ interface NovelRenderCtx {
 export function pmDocToNovelLines(
   contentJson: string | undefined,
   ctx: NovelRenderCtx = {},
+): string[] {
+  if (!contentJson || contentJson === "{}") return [];
+  // 読めない JSON と doc でない本文は投げる（場面を空にしたまま書き出さない）。
+  const doc = JSON.parse(contentJson) as PMNode | null;
+  if (doc?.type !== "doc" || !hasListContent(doc)) {
+    throw new Error("body is not a ProseMirror doc");
+  }
+  return blockNodesToLines(doc.content ?? [], ctx);
+}
+
+/** どの node も、子は無いか node の配列。文字列などの子は、行にすると黙って空になる。 */
+function hasListContent(node: PMNode | null): boolean {
+  if (!node || typeof node !== "object") return false;
+  return (
+    node.content == null ||
+    (Array.isArray(node.content) && node.content.every(hasListContent))
+  );
+}
+
+/** Codex の説明の行。JSON でない本文は [] を返し、呼び手が概要を使う。 */
+function codexDescriptionLines(
+  contentJson: string,
+  ctx: NovelRenderCtx,
 ): string[] {
   if (!contentJson || contentJson === "{}") return [];
   let doc: PMNode;
@@ -232,6 +255,8 @@ export interface GenerateNovelExportInput {
   aiInstructions: string;
   /** 表示順に並んだシーンの ProseMirror JSON 文字列。 */
   sceneDocs: string[];
+  /** sceneDocs と同じ並びの場面 id。読めない場面の例外が持つ。 */
+  sceneIds?: string[];
   codexEntries: NovelExportCodexEntry[];
   resolveMentionName?: MentionNameResolver;
 }
@@ -242,13 +267,19 @@ export interface GenerateNovelExportInput {
  * - 本文 = シーンを 1 空行区切りで結合し `<br>` 改行にエンコード
  * - キャラクターブック = name+aliases → タグ列、説明文 = `[...]` で wrap
  * - パラメータ/禁止ワード/作品ID/スクリプト/チャットテンプレートは空
+ * - 読めない場面があれば {@link SceneBodyRenderError} を投げる
  */
 export function generateNovelExport(input: GenerateNovelExportInput): string {
   const ctx: NovelRenderCtx = { resolveMentionName: input.resolveMentionName };
 
   const bodyLines: string[] = [];
-  for (const doc of input.sceneDocs) {
-    const sceneLines = trimTrailingEmptyLines(pmDocToNovelLines(doc, ctx));
+  for (const [i, doc] of input.sceneDocs.entries()) {
+    let sceneLines: string[];
+    try {
+      sceneLines = trimTrailingEmptyLines(pmDocToNovelLines(doc, ctx));
+    } catch {
+      throw new SceneBodyRenderError(input.sceneIds?.[i] ?? "");
+    }
     if (sceneLines.length === 0) continue;
     if (bodyLines.length > 0) bodyLines.push("");
     appendLines(bodyLines, sceneLines);
@@ -260,11 +291,8 @@ export function generateNovelExport(input: GenerateNovelExportInput): string {
       const tags = [entry.name, ...entry.aliases]
         .map(sanitizeCharBookTag)
         .filter((t) => t.length > 0);
-      const descLines = pmDocToNovelLines(entry.contentJson, ctx);
-      const desc =
-        descLines.length > 0
-          ? descLines.join("\n")
-          : summaryPlain(entry.summary);
+      const content = codexDescriptionLines(entry.contentJson, ctx).join("\n");
+      const desc = content.trim() ? content : summaryPlain(entry.summary);
       return { tags, content: wrapCharBookBrackets(sanitizeNovelText(desc)) };
     })
     .filter((e) => e.tags.length > 0);

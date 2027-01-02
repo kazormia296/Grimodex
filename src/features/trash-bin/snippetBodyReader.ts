@@ -4,15 +4,15 @@
  * 起動時（main.tsx の `installSnippetBodyReader`）に登録する。
  */
 import { isStoredBodyHtml } from "@/../electron/shared/readDomain/lib/storedBodyHtml";
-import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { extractTextNodesOnly } from "@/features/codex/prosemirrorTextExtractor";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
 
 export type SnippetBodyReader = (raw: string | null | undefined) => string;
 
 // 未登録の時も、JSON は本文の文字を返す。ほかの本文は失わないようそのまま返す。
 let reader: SnippetBodyReader = (raw) => {
   const content = tiptapContentFromDb(raw);
-  return typeof content === "string" ? content : extractPlainText(raw!);
+  return typeof content === "string" ? content : extractTextNodesOnly(raw!);
 };
 
 type RawBody = string | null | undefined;

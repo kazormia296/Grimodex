@@ -36,6 +36,37 @@ describe("mapCodexNotification", () => {
     });
   });
 
+  it.each([
+    { turn: { status: "failed" } },
+    { status: "failed" },
+    { status: { status: "failed" }, turn: { status: "completed" } },
+  ])("同じ完了通知の failed を正常理由より優先する: %j", (failure) => {
+    expect(
+      mapCodexNotification(
+        "turn/completed",
+        { ...failure, stopReason: "end_turn" },
+        context,
+      ),
+    ).toMatchObject({ event: { type: "turn-error", retryable: false } });
+  });
+
+  it.each([
+    [{ status: "eos" }, "eos"],
+    [{ status: "interrupted" }, "interrupted"],
+    [
+      { turn: { status: "interrupted" }, stopReason: "end_turn" },
+      "interrupted",
+    ],
+    [{ turn: { status: "completed" }, stopReason: "eos" }, "eos"],
+    [{ turn: { status: "completed" }, stopReason: "" }, "completed"],
+  ] as const)("完了通知 %j の終了理由は %s", (params, stopReason) => {
+    expect(
+      mapCodexNotification("turn/completed", params, context),
+    ).toMatchObject({
+      event: { type: "turn-completed", stopReason },
+    });
+  });
+
   it("keeps a successful completion as a completion event", () => {
     expect(
       mapCodexNotification(

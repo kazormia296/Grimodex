@@ -15,6 +15,8 @@ import {
 
 export interface MarkdownParseResult {
   projectTitle: string;
+  /** 確認画面用の前書き（最大2行）。空配列なら知らせだけを表示する。 */
+  prefaceLines?: readonly string[];
   /** Flat chapters for single-file import (2-level). */
   chapters: ParsedChapter[];
   /** Recursive tree for multi-file import. */
@@ -26,21 +28,153 @@ export interface MarkdownFileEntry {
   content: string;
 }
 
+const lineBreak = /\r{0,2}\n/;
+
+type MarkdownMode = "single" | "multi";
+
+function matchHeading(line: string, mode: MarkdownMode) {
+  const match = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+  if (match) return { level: match[1]!.length, title: match[2]!.trim() };
+  // Only folder/ZIP imports strip an H1 with just a separator space.
+  if (mode === "multi" && /^#\s+$/.test(line)) return { level: 1, title: "" };
+}
+
+const fenceLanguage = /^[A-Za-z0-9+#._-]+$/;
+
+/** 一つでも対が曖昧なら、それまでに閉じた範囲も含めて全て破棄する。 */
+function fenceEnds(lines: string[]) {
+  const ends = new Map<number, number>();
+  let open: { index: number; length: number } | undefined;
+  for (const [index, source] of lines.entries()) {
+    // 言語名が直結した場合だけ曖昧。裸の ~~~ や飾りは本文。
+    const tilde = source.lastIndexOf("~~~");
+    if (tilde >= 0 && fenceLanguage.test(source.slice(tilde + 3).trimEnd()))
+      return;
+    if (!source.includes("```")) continue;
+    const run = /^`{3,}/.exec(source)?.[0];
+    if (!run) return;
+    const rest = source.slice(run.length).trim();
+    if (rest && (open || !fenceLanguage.test(rest))) return;
+
+    if (!open) {
+      open = { index, length: run.length };
+    } else if (run.length >= open.length) {
+      ends.set(open.index, index);
+      open = undefined;
+    }
+  }
+  return open ? undefined : ends;
+}
+
+/** キーのない区切りや、# 行・普通の文を含む前書きは丸ごと残す。 */
+function frontmatterLength(lines: string[]): number {
+  if (lines[0] !== "---") return 0;
+  let hasKey = false;
+  let afterKey = false;
+  for (let index = 1; index < lines.length; index++) {
+    const line = lines[index]!;
+    if (line === "---") return hasKey ? index + 1 : 0;
+    if (!line.trim()) {
+      afterKey = false;
+      continue;
+    }
+    if (afterKey && /^[ \t]/.test(line)) continue;
+    afterKey = /^[A-Za-z0-9_.-]+:(?:[ \t]|$)/.test(line);
+    if (afterKey) hasKey = true;
+    else if (!/^-[ \t]+\S/.test(line)) return 0;
+  }
+  return 0;
+}
+
+/** 囲みは YAML を含むファイル全体で調べ、単一ファイルだけ先頭の YAML を除く。 */
+function markdownContent(text: string, mode: MarkdownMode) {
+  const lines = text.split(lineBreak);
+  const ends = fenceEnds(lines);
+  const start = mode === "single" ? frontmatterLength(lines) : 0;
+  const headings = new Map<number, { level: number; title: string }>();
+  for (let index = start; index < lines.length; index++) {
+    const end = ends?.get(index);
+    if (end !== undefined) {
+      index = end;
+      continue;
+    }
+    const heading = matchHeading(lines[index]!, mode);
+    if (heading) headings.set(index - start, heading);
+  }
+  return { lines: start ? lines.slice(start) : lines, headings };
+}
+
+/** 字下げや行末の空白を残すため、本文の前後の空行だけを除く。 */
+function joinBodyLines(lines: string[]): string {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start] === "") start++;
+  while (end > start && lines[end - 1] === "") end--;
+  return lines.slice(start, end).join("\n");
+}
+
+const visibleText = /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u;
+
+function prefacePreview(lines: readonly string[]): string[] | undefined {
+  if (!lines.some((line) => visibleText.test(line))) return;
+
+  const excerpt: string[] = [];
+  let inComment = false;
+  let inTag = false;
+  let lastCloseIndex = -1;
+  lines.forEach((l, i) => {
+    if (l.includes(">")) lastCloseIndex = i;
+  });
+  for (const [index, source] of lines.entries()) {
+    let line = source;
+    // 行をまたぐ開始タグは、コメントと同じく次の「>」まで除く。
+    if (inTag) {
+      // コメントが先に始まるなら、タグはそこで終わったものとして、コメントの処理に任せる。
+      const end = line.indexOf(">");
+      const comment = line.indexOf("<!--");
+      inTag = false;
+      if (comment === -1 || (end !== -1 && end < comment)) {
+        if (end === -1) continue;
+        line = line.slice(end + 1);
+      }
+    }
+    if (inComment) {
+      const end = line.indexOf("-->");
+      if (end === -1) continue;
+      line = line.slice(end + 3);
+      inComment = false;
+    }
+    const laterHasClose = index < lastCloseIndex;
+    const noComment = line.replace(/<!--.*?(-->|$)/gs, (_, end: string) => {
+      inComment = !end;
+      return "";
+    });
+    // 行をまたぐタグは、行頭（空白だけが前にある）の「<」＋英字か「/」だけ。
+    // 閉じ忘れは次の「>」まで（前書きに無ければ行末まで）除く。
+    const lead =
+      /^\s*<\/?[a-z](?:[^>"']|"[^"]*(?:"|$)|'[^']*(?:'|$))*(?:>|$)/i.exec(
+        noComment,
+      )?.[0];
+    let rest = noComment;
+    if (lead !== undefined) {
+      if (!lead.endsWith(">") && laterHasClose && !inComment) inTag = true;
+      rest = noComment.slice(lead.length);
+    }
+    // 行の途中の「<」は、同じ行で閉じるタグだけ除く（「a<b」「1 < 2」は残す）。
+    const text = rest.replace(/<\/?[a-z](?:[^>"']|"[^"]*"|'[^']*')*>/gi, "");
+    if (visibleText.test(text)) excerpt.push(text.trim());
+    if (excerpt.length === 2) break;
+  }
+  return excerpt;
+}
+
 /** Parse a single structured markdown file into chapters/scenes. */
 export function parseMarkdownSingle(text: string): MarkdownParseResult {
-  const normalized = text.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
-
-  const headingLevels: number[] = [];
-  for (const line of lines) {
-    const m = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
-    if (m) headingLevels.push(m[1]!.length);
-  }
-
-  const uniqueLevels = [...new Set(headingLevels)].sort((a, b) => a - b);
-  void uniqueLevels;
-  const minLevel = headingLevels.length > 0 ? Math.min(...headingLevels) : 1;
-  const maxLevel = headingLevels.length > 0 ? Math.max(...headingLevels) : 1;
+  const { lines, headings } = markdownContent(text, "single");
+  const levels = new Set<number>();
+  for (const { level } of headings.values()) levels.add(level);
+  const minLevel = levels.size ? Math.min(...levels) : 1;
+  const maxLevel = levels.size ? Math.max(...levels) : 1;
 
   const twoLevelOnly = maxLevel - minLevel <= 1;
   const chapterLevel = twoLevelOnly ? minLevel : minLevel + 1;
@@ -54,11 +188,23 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
   let currentChapter: ParsedChapter | null = null;
   let currentScene: ParsedScene | null = null;
   let bodyLines: string[] = [];
+  let sawChapterHeading = false;
+  let prefaceLines: string[] | undefined;
+
+  function startChapter(title = "Untitled"): ParsedChapter {
+    // 場面が章見出しに先行しても、最初の場面に持ち越す行だけを控える。
+    if (!chapters.length && headings.size)
+      prefaceLines = prefacePreview(bodyLines);
+    const chapter = { id: crypto.randomUUID(), title, scenes: [] };
+    chapters.push(chapter);
+    return chapter;
+  }
 
   function flushScene(): void {
+    if (!currentScene && bodyLines.length) ensureScene();
     if (!currentScene) return;
     currentScene.body = "";
-    currentScene.bodyMarkdown = bodyLines.join("\n").replace(/^\n+|\n+$/g, "");
+    currentScene.bodyMarkdown = joinBodyLines(bodyLines);
     bodyLines = [];
   }
 
@@ -68,56 +214,44 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
    * content. Synthesise a scene named after the chapter to hold it — this also
    * captures the entire chapter body when no H3 ever appears.
    *
-   * Returns false when there is no current chapter, signalling that the caller
-   * should drop the line (preamble text between the title and the first chapter
-   * heading has no natural home and is not preserved, matching prior behaviour).
+   * Carry preamble and project title text into the first scene.
    */
-  function ensureScene(): boolean {
-    if (currentScene) return true;
-    if (!currentChapter) return false;
+  function ensureScene(): void {
+    if (currentScene || !currentChapter) return;
     currentScene = {
       id: crypto.randomUUID(),
       title: currentChapter.title,
       body: "",
     };
     currentChapter.scenes.push(currentScene);
-    return true;
   }
 
-  for (const line of lines) {
-    const headingMatch = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
-    if (headingMatch) {
-      const level = headingMatch[1]!.length;
-      const title = headingMatch[2]!.trim();
-
+  for (const [index, line] of lines.entries()) {
+    const heading = headings.get(index);
+    if (heading) {
+      const { level, title } = heading;
       if (level === minLevel && skipTitle && !titleSkipped) {
-        projectTitle = title;
+        if (title) projectTitle = title;
         titleSkipped = true;
         continue;
       }
 
-      if (level === chapterLevel) {
+      if (
+        level === chapterLevel ||
+        (!title && !currentChapter && !titleSkipped)
+      ) {
+        sawChapterHeading = true;
         flushScene();
         currentScene = null;
-        currentChapter = {
-          id: crypto.randomUUID(),
-          title,
-          scenes: [],
-        };
-        chapters.push(currentChapter);
+        const useDefaultTitle =
+          !title && (level === 2 || (level === 1 && headings.size === 1));
+        currentChapter = startChapter(useDefaultTitle ? undefined : title);
         continue;
       }
 
       if (level === sceneLevel) {
-        flushScene();
-        if (!currentChapter) {
-          currentChapter = {
-            id: crypto.randomUUID(),
-            title: "Untitled",
-            scenes: [],
-          };
-          chapters.push(currentChapter);
-        }
+        if (currentScene) flushScene();
+        currentChapter ??= startChapter();
         currentScene = {
           id: crypto.randomUUID(),
           title,
@@ -126,24 +260,21 @@ export function parseMarkdownSingle(text: string): MarkdownParseResult {
         currentChapter.scenes.push(currentScene);
         continue;
       }
-
-      // Heading at a non-chapter/scene level (e.g. H4 under chapter=H2/scene=H3
-      // or H1 inside a 2-level body) — preserve verbatim in body markdown so
-      // the source structure round-trips intact.
-      if (ensureScene()) bodyLines.push(line);
-      continue;
     }
 
-    // Skip leading blank lines until the first body line of the scene to keep
-    // bodyMarkdown clean; once any body line exists, preserve blanks.
-    if (!currentScene && line.trim() === "") continue;
-    if (ensureScene()) bodyLines.push(line);
+    // A blank after the chapter heading must not turn preamble text into a scene.
+    if (!currentScene && (!bodyLines.length || currentChapter) && !line.trim())
+      continue;
+    ensureScene();
+    bodyLines.push(line);
   }
 
+  if (!currentChapter && bodyLines.length) currentChapter = startChapter();
   flushScene();
 
   return {
     projectTitle,
+    prefaceLines: sawChapterHeading ? prefaceLines : undefined,
     chapters,
     tree: [],
   };
@@ -216,30 +347,8 @@ export function parseMarkdownMulti(
     a.relPath.localeCompare(b.relPath, undefined, { numeric: true }),
   );
 
-  const projectTitle =
-    extractProjectTitle(sorted) ??
-    (sorted[0]
-      ? titleFromFilename(basename(sorted[0].relPath))
-      : "Imported Project");
+  let projectTitle: string | undefined;
 
-  const tree = buildTreeFromFiles(sorted);
-
-  return {
-    projectTitle,
-    chapters: [],
-    tree,
-  };
-}
-
-function extractProjectTitle(files: MarkdownFileEntry[]): string | null {
-  for (const file of files) {
-    const m = /^#\s+(.+?)\s*$/m.exec(file.content.replace(/\r\n/g, "\n"));
-    if (m) return m[1]!.trim();
-  }
-  return null;
-}
-
-function buildTreeFromFiles(files: MarkdownFileEntry[]): ImportedNode[] {
   interface FolderBuilder {
     kind: "folder";
     id: string;
@@ -256,7 +365,7 @@ function buildTreeFromFiles(files: MarkdownFileEntry[]): ImportedNode[] {
     pathKey: "",
   };
 
-  for (const file of files) {
+  for (const file of sorted) {
     const normalized = file.relPath.replace(/\\/g, "/");
     const parts = normalized.split("/");
     const filename = parts.pop()!;
@@ -282,22 +391,39 @@ function buildTreeFromFiles(files: MarkdownFileEntry[]): ImportedNode[] {
       current = child as FolderBuilder;
     }
 
-    const sceneTitle = extractSceneTitle(file.content, filename);
-    const bodyMarkdown = extractSceneBody(file.content);
+    const { lines, headings } = markdownContent(file.content, "multi");
+    let sceneTitle = titleFromFilename(filename);
+    for (const [index, { level, title }] of headings) {
+      if (level !== 1) continue;
+      lines.splice(index, 1);
+      if (title) {
+        projectTitle ??= title;
+        sceneTitle = title;
+      }
+      break;
+    }
 
     const scene: ImportedNode = {
       kind: "scene",
       id: crypto.randomUUID(),
       title: sceneTitle,
       body: "",
-      bodyMarkdown,
+      bodyMarkdown: joinBodyLines(lines),
     };
 
     const sceneKey = `__scene__:${filename}`;
     current.children.set(sceneKey, scene);
   }
 
-  return flattenFolderBuilder(root);
+  return {
+    projectTitle:
+      projectTitle ??
+      (sorted[0]
+        ? titleFromFilename(basename(sorted[0].relPath))
+        : "Imported Project"),
+    chapters: [],
+    tree: flattenFolderBuilder(root),
+  };
 }
 
 function flattenFolderBuilder(builder: {
@@ -347,30 +473,6 @@ function flattenFolderBuilder(builder: {
   }
 
   return nodes;
-}
-
-function extractSceneTitle(content: string, filename: string): string {
-  const normalized = content.replace(/\r\n/g, "\n");
-  const m = /^#\s+(.+?)\s*$/m.exec(normalized);
-  if (m) return m[1]!.trim();
-  return titleFromFilename(filename);
-}
-
-function extractSceneBody(content: string): string {
-  const normalized = content.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
-  const bodyLines: string[] = [];
-  let skippedFirstHeading = false;
-
-  for (const line of lines) {
-    if (!skippedFirstHeading && /^#\s+/.test(line)) {
-      skippedFirstHeading = true;
-      continue;
-    }
-    bodyLines.push(line);
-  }
-
-  return bodyLines.join("\n").trim();
 }
 
 /** Count scenes in an ImportedNode tree. */

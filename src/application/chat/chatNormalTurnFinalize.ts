@@ -7,9 +7,11 @@ import {
   computeChatHistoryRevision,
 } from "@/features/chat/historyRevision";
 import type { codexAppApi } from "@/features/chat/lazyRuntimeApi";
+import type { SessionTitleRoute } from "@/features/chat/chatContentGeneration";
 import type { TurnTransport } from "@/features/chat/turn/turnCoordinator";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { debugLog, errorDetail } from "@/lib/debugLog";
+import { sendableHistory } from "./chatAssistantRowReservation";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { fetchRequiredProjectContext } from "./chatStoreSupport";
 import type { createTurnRecovery } from "./chatTurnRecovery";
@@ -94,12 +96,11 @@ interface NormalTurnFinalizeInput {
   turnProjectId: string;
   sendTurnId: string;
   titleEligibleAtTurnStart: boolean;
-  mastraTurn: boolean;
-  viewSwitchedSinceStart: () => boolean;
+  mastraInBackground: () => boolean;
   isFirstResponse: boolean;
   lastMsg: ChatMessage;
   content: string;
-  chatModel: string;
+  titleRoute: SessionTitleRoute | null;
   projectCtx: Awaited<ReturnType<typeof fetchRequiredProjectContext>>;
   isCodexAppServer: boolean;
   turnWorkspaceIdentity: ImeWorkspaceIdentity | null;
@@ -109,14 +110,15 @@ interface NormalTurnFinalizeInput {
   errorDetail: typeof errorDetail;
 }
 
-/** 保存の再試行でも同じ値で動くように、この回の値をここで固定する。 */
-/** 回を始めた時の表示の一覧と、今の表示の一覧を比べ、別の会話の発言に替わったかを返す。 */
-export function createViewSwitchCheck(
+/** 表示は開始時と比べるが、Mastra の採否は従来経路への切替が済んだ保存後に読む。 */
+export function createMastraBackgroundCheck(
+  admitted: () => boolean,
   readMessages: () => ChatMessage[],
   sessionId: string | null,
 ): () => boolean {
   const atStart = readMessages();
   return () => {
+    if (!admitted()) return false;
     const now = readMessages();
     return (
       now !== atStart &&
@@ -141,12 +143,11 @@ export function createNormalTurnFinalize(
     turnProjectId,
     sendTurnId,
     titleEligibleAtTurnStart,
-    mastraTurn,
-    viewSwitchedSinceStart,
+    mastraInBackground,
     isFirstResponse,
     lastMsg,
     content,
-    chatModel,
+    titleRoute,
     projectCtx,
     isCodexAppServer,
     turnWorkspaceIdentity,
@@ -162,7 +163,8 @@ export function createNormalTurnFinalize(
         const nextHistoryRevision =
           await completedCodexBinding.nextHistoryRevision;
         const liveHistoryRevision = await computeChatHistoryRevision(
-          get().messages.map((message) => ({ ...message })),
+          // 次の送信の版と同じ絞りを掛ける。
+          sendableHistory(get().messages).map((message) => ({ ...message })),
         );
         if (liveHistoryRevision !== nextHistoryRevision) {
           debugLog.warn(
@@ -200,11 +202,10 @@ export function createNormalTurnFinalize(
       ? currentSession.titleManual === 0
       : titleEligibleAtTurnStart;
     // Mastra の回が裏で完了した時は、題名を付けない（master と同じ。AI への送信を増やさない）。
-    const mastraInBackground = mastraTurn && viewSwitchedSinceStart();
     if (
       isFirstResponse &&
       titleEligible &&
-      !mastraInBackground &&
+      !mastraInBackground() &&
       lastMsg?.role === "assistant" &&
       lastMsg.content
     ) {
@@ -212,7 +213,7 @@ export function createNormalTurnFinalize(
         .generateSessionTitle(
           content,
           lastMsg.content,
-          chatModel,
+          titleRoute,
           projectCtx?.language ?? "ja",
           turnProjectId,
         )

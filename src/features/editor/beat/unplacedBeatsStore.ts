@@ -3,8 +3,11 @@ import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import type { BeatType } from "./beatTypes";
 import { toInlineBeats } from "./inlineBeatContent";
 import {
+  beatDocOfList,
   clearAllUnplacedBeatBases,
   clearUnplacedBeatBasis,
+  getUnplacedBeatBasis,
+  runningBodySave,
 } from "./unplacedBeatBasis";
 
 export interface UnplacedBeat {
@@ -66,8 +69,8 @@ interface UnplacedBeatsState {
   subscribe(sceneId: string, cb: () => void): () => void;
 }
 
-// 編集（updateBeat）で書かれた内容の順番。読込みで入った内容には付かず、巻き戻しで戻った内容は
-// 古い順番のまま。欄は、自分が見た後の編集にだけ追いつく。
+// 編集（updateBeat）で書かれた内容の順番。DB から読んだ内容には、置き換える前の列に未保存の編集が
+// 無い時だけ付く（followLoadedBeats）。巻き戻しで戻った内容は古い順番のまま。欄は、自分が見た後の順番にだけ追いつく。
 const editRevisions = new WeakMap<UnplacedBeat["content"], number>();
 let latestEditRevision = 0;
 
@@ -99,6 +102,63 @@ export function isUnplacedBeatListReplacedSince(
     mark.project !== projectGeneration ||
     mark.scene !== (wholeListReplacementsByScene.get(sceneId) ?? 0)
   );
+}
+
+// 作者が捨てると選んだ時（帯の「再読み込み」、保存せずに閉じる）の、基点と列。次の読込みが、どちらも
+// このままの時だけ未保存の編集を置き換えてよい。
+const discards = new Map<string, string>();
+
+function beatDiscardMark(sceneId: string): string {
+  return JSON.stringify([
+    getUnplacedBeatBasis(sceneId)?.doc,
+    beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId)),
+  ]);
+}
+
+export function allowBeatDiscard(sceneId: string): void {
+  const rows = () => useUnplacedBeatsStore.getState().sceneBeats[sceneId];
+  const allowed = { rows: rows(), mark: beatDiscardMark(sceneId) };
+  discards.set(sceneId, allowed.mark);
+  // 走っている保存が書けると基点が進む。許しを取り消さず、列も変わっていなければ、進んだ基点で付け直す。
+  void runningBodySave(sceneId)?.then(() => {
+    if (discards.get(sceneId) === allowed.mark && rows() === allowed.rows) {
+      discards.set(sceneId, beatDiscardMark(sceneId));
+    }
+  });
+}
+
+/** すべての画面を保存せずに閉じる時の扱い。開いたままの画面があり得るため、列は次の読込みで差し替える。 */
+export function allowAllBeatDiscards(): void {
+  const { sceneBeats } = useUnplacedBeatsStore.getState();
+  for (const sceneId of Object.keys(sceneBeats)) allowBeatDiscard(sceneId);
+}
+
+/** 「編集中の内容を保持」を選んだ時と、読込みが終わった時（失敗を含む）に取り消す。 */
+export function revokeBeatDiscard(sceneId: string): void {
+  discards.delete(sceneId);
+}
+
+/** 押した後に打っていれば、列が変わっているので false。 */
+export function isBeatDiscardAllowed(sceneId: string): boolean {
+  return discards.get(sceneId) === beatDiscardMark(sceneId);
+}
+
+/**
+ * DB から読んだ行（か、作者が戻すと選んだ下書きの行）に順番を付けて、欄を追いつかせる。置き場へ
+ * 入れる直前に呼ぶ。
+ * 未保存の編集がある列（unsaved）では、作者が「再読み込み」を選んだ時だけ付ける。
+ */
+export function followLoadedBeats(
+  sceneId: string,
+  rows: UnplacedBeat[],
+  unsaved: boolean,
+): void {
+  const replaceable = !unsaved || isBeatDiscardAllowed(sceneId);
+  discards.delete(sceneId);
+  if (!replaceable) return;
+  for (const { content } of rows)
+    if (Array.isArray(content))
+      editRevisions.set(content, ++latestEditRevision);
 }
 
 function countWholeListReplacement(sceneId: string): void {
@@ -139,6 +199,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     resetForProject() {
       projectGeneration += 1;
       subscribers.clear();
+      discards.clear();
       clearAllUnplacedBeatBases();
       set({ sceneBeats: {} });
     },

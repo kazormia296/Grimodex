@@ -45,10 +45,52 @@ import { createChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import {
   createAskUserToolHandler,
   createChatResearchSubagentHandler,
+  createResearchUsageRecorder,
   createChatTurnToolContext,
   createGuardedExecuteTool,
   withUiOperationLimit,
 } from "./chatAgentToolHandlers";
+
+it("records research usage once and ignores zero-request usage", () => {
+  const record = vi.fn();
+  const report = createResearchUsageRecorder(record, {
+    model: "model-at-turn-start",
+    provider: "provider-at-turn-start",
+    projectId: "project",
+    messageId: "assistant-message",
+    route: null,
+    estimatorFamily: "cjk_heuristic_v1",
+    language: "ja",
+  });
+  const usage = {
+    totalTokens: 7,
+    tokensIn: 4,
+    tokensOut: 3,
+    cost: 0.01,
+    cacheReadTokens: null,
+    cacheWriteTokens: null,
+    estimatedInputTokens: 4,
+    normalizedActualInputTokens: 4,
+    deltaInputTokens: 0,
+    requestCount: 1,
+  };
+  report({ ...usage, requestCount: 0 });
+  expect(record).not.toHaveBeenCalled();
+  report(usage);
+  expect(record).toHaveBeenCalledOnce();
+  expect(record).toHaveBeenCalledWith(
+    expect.objectContaining({
+      model: "model-at-turn-start",
+      provider: "provider-at-turn-start",
+      surface: "agent",
+      projectId: "project",
+      traceId: "assistant-message",
+      refId: "assistant-message",
+      tokensIn: 4,
+      tokensOut: 3,
+    }),
+  );
+});
 
 it("正規化した質問を保留を開く前に積み、不正な質問は積まない", () => {
   const checkpoint = vi.fn();

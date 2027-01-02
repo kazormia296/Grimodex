@@ -181,6 +181,7 @@ function fixture() {
     countTokens: (text: string) => text.length,
     tokenBudget: 4000,
     maxToolCalls: 6,
+    inputWindowTokens: 1_000_000,
     toolDefinitions,
     bindings,
     send,
@@ -350,6 +351,21 @@ it("最後の文だけを返し、使用量と道具の直前の進捗を数え�
   );
 });
 
+it("親が native を明示した経路で調べ役も送信と使用量の計算をする", async () => {
+  const f = fixture();
+  const result = await f.run({
+    route: { ...route, provider: "ollama", resolvedToolProtocol: "native" },
+  });
+  expect(result).toMatchObject({
+    status: "completed",
+    usage: { requestCount: 1, normalizedActualInputTokens: 10 },
+  });
+  expect(f.send.mock.calls[0]![0]).toMatchObject({
+    provider: "ollama",
+    resolvedToolProtocol: "native",
+  });
+});
+
 it("親ではなく調べ役の予算で道具の結果を切る", async () => {
   const f = fixture();
   f.execute.mockResolvedValue({
@@ -360,13 +376,62 @@ it("親ではなく調べ役の予算で道具の結果を切る", async () => {
   f.send
     .mockResolvedValueOnce(response("", "search_events"))
     .mockResolvedValueOnce(response(" "));
+  const cut = `${"a".repeat(500)}...[truncated: 元 800 tokens]`;
   expect(await f.run()).toMatchObject({
     status: "completed",
     findings: "(no findings)",
+    usage: { totalTokens: cut.length },
   });
-  expect(f.send.mock.calls[1][0].messages.at(-1)?.content).toBe(
-    `${"a".repeat(500)}...[truncated: 元 800 tokens]`,
+  expect(f.send.mock.calls[1][0].messages.at(-1)?.content).toBe(cut);
+});
+
+it("窓を超える時は道具を外し、それでも超える時は結果を短くしてまとめさせる", async () => {
+  const text = "a".repeat(400);
+  const run = async (inputWindowTokens = 1_000_000) => {
+    const f = fixture();
+    f.execute.mockResolvedValue({ text, tokensUsed: 1, summary: "found" });
+    f.send
+      .mockResolvedValueOnce(response("", "search_events"))
+      .mockResolvedValue(response("まとめ"));
+    const countTokens = vi.fn((value: string) => value.length);
+    const result = await f.run({ inputWindowTokens, countTokens });
+    const counts = countTokens.mock.calls.filter(
+      ([value]) => value === f.instructions,
+    ).length;
+    return { f, result, counts, estimated: result.usage.estimatedInputTokens! };
+  };
+  const first = fixture();
+  const firstSend = (await first.run()).usage.estimatedInputTokens!;
+  const whole = await run();
+  const needed = whole.estimated - firstSend;
+  const sentTools = JSON.stringify(whole.f.send.mock.calls[1]![0].tools).length;
+
+  const fits = await run(needed);
+  expect(fits.f.send.mock.calls[1]![0].messages).toEqual(
+    whole.f.send.mock.calls[1]![0].messages,
   );
+  expect(fits.f.send.mock.calls[1]![0].tools).not.toEqual([]);
+
+  const closed = await run(needed - 1);
+  const last = closed.f.send.mock.calls[1]![0];
+  expect(last.tools).toEqual([]);
+  expect(last.messages.at(-2)?.content).toBe(text);
+  expect(last.messages.at(-1)).toMatchObject({
+    role: "user",
+    content: "summarize",
+  });
+  expect(closed.result).toMatchObject({ status: "completed", toolCalls: 1 });
+
+  const window = needed - sentTools - 100;
+  const cut = await run(window);
+  const shortened = cut.f.send.mock.calls[1]![0].messages.at(-2)!.content;
+  expect(shortened).toMatch(/^a+\.\.\.\[truncated: /);
+  expect(shortened.length).toBeLessThan(text.length);
+  expect(cut.estimated - firstSend).toBeLessThanOrEqual(window);
+  // 数え直しでも、変わらない指示は 1 回の送信につき 1 回だけ数える。
+  expect(whole.counts).toBe(2);
+  expect(cut.counts).toBe(2);
+  expect(cut.result).toMatchObject({ status: "completed", toolCalls: 1 });
 });
 
 it("宣言外の登録済み道具は実行せず、次の送信に断りを載せる", async () => {
@@ -410,6 +475,40 @@ it("宣言外の登録済み道具は実行せず、次の送信に断りを載�
     content: `Error: Tool not available this turn: ${name}`,
   });
   expect(result.status).toBe("completed");
+});
+
+it("引数を読めない呼び出しの道具は実行せず、断りを載せて続ける", async () => {
+  const f = fixture();
+  const unreadable = response("", "get_scene", "get_scene");
+  Object.assign(unreadable.blocks[0]!, { inputUnreadable: true });
+  f.send.mockResolvedValueOnce(unreadable);
+
+  const result = await f.run();
+
+  expect(f.execute).toHaveBeenCalledTimes(1);
+  expect(
+    f.send.mock.calls[1]![0].messages.filter(
+      ({ role }) => role === "tool_result",
+    ),
+  ).toMatchObject([{ isError: true }, { isError: false }]);
+  expect(result).toMatchObject({ status: "completed", findings: "done" });
+});
+
+it("途中で切れた応答の道具は実行せず、届いた文を返す", async () => {
+  const f = fixture();
+  f.send.mockResolvedValueOnce({
+    ...response("途中までの文", "get_scene"),
+    stopReason: "length",
+  });
+
+  const result = await f.run();
+
+  expect(f.execute).not.toHaveBeenCalled();
+  expect(f.send).toHaveBeenCalledTimes(1);
+  expect(result).toMatchObject({
+    status: "completed",
+    findings: "途中までの文",
+  });
 });
 
 it("外部検索の指定は監査も送信も始めずに断る", async () => {
@@ -856,7 +955,7 @@ it("4 回目は走り、次は回数を増やさずに断る", async () => {
   expect(f.sink.begin).toHaveBeenCalledTimes(1);
 });
 
-// 親だけの試験用 Agent。製品の allowlist を通す runtime には調べ役を登録しない。
+// 調べ役の結果を親へ返す adapter を単独で確かめる。
 async function parentTurn(
   execute: MastraAgentToolBinding["execute"],
   realAdapter = false,

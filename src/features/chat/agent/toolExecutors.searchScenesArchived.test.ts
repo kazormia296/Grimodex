@@ -47,14 +47,19 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 const T0 = "2026-01-01T00:00:00.000Z";
 const QUERY = "重複本文";
 
-async function insertScene(id: string, archived: boolean, order: number) {
+async function insertScene(
+  id: string,
+  archived: boolean,
+  order: number,
+  content = pmDoc(`${QUERY}（${id}）`),
+) {
   await invoke("db_execute", {
     sql: "INSERT INTO tree_nodes (id, project_id, parent_id, node_type, title, sort_order, content, archived_at, created_at, updated_at) VALUES (?, 'p-main', NULL, 'scene', ?, ?, ?, ?, ?, ?)",
     params: [
       id,
       `重複 ${id}`,
       `z${String(order).padStart(3, "0")}`,
-      pmDoc(`${QUERY}（${id}）`),
+      content,
       archived ? "2026-02-01T00:00:00.000Z" : null,
       T0,
       T0,
@@ -79,7 +84,7 @@ async function search() {
 
 let ftsHits: Array<{ sourceType: string; id: string }> = [];
 
-describe("search_scenes：FTS の arm は自分の archived の条件を残し、落とした後に 10 件へ切る", () => {
+describe("場面の取得と検索から archived の行を除く", () => {
   beforeAll(async () => {
     await seedLegacyReadFixture();
     // 12 件の archived（FTS の上位）と、その後ろの 3 件の live。
@@ -94,6 +99,42 @@ describe("search_scenes：FTS の arm は自分の archived の条件を残し�
   beforeEach(() => {
     setLegacyReadWorkspaceIdentity();
     legacyReadInvokeBridge.reset();
+  });
+
+  it("get_scene と短い語の検索は、公開中の場面のルビの親文字だけを返す", async () => {
+    const body = (base: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "新" },
+              { type: "ruby", attrs: { base, annotation: "とうきょう" } },
+              { type: "text", text: "駅" },
+            ],
+          },
+        ],
+      });
+    await insertScene("live", false, 400, body("東京"));
+    await insertScene("archived", true, 401, body("東京旧市街"));
+    await setLegacyReadWorld({ projectId: "p-main", activeSceneId: "n-s1" });
+
+    const scene = await executeTool("get_scene", "read", { id: "live" });
+    const excluded = await executeTool("get_scene", "skip", { id: "archived" });
+    const hits = await executeTool("search_scenes", "search", {
+      query: "東京",
+    });
+    expect(excluded.content).toBeNull();
+    expect(excluded.summary).toBe("Scene not found");
+    expect({ scene: scene.content, hits: hits.content }).toEqual({
+      scene: { id: "live", title: "重複 live", content: "新東京駅\n" },
+      hits: [{ id: "live", title: "重複 live", excerpt: "新東京駅" }],
+    });
+    expect(scene.summary).toBe("Scene '重複 live' (5 chars)");
+    expect(JSON.stringify([scene, excluded, hits])).not.toMatch(
+      /旧市街|とうきょう/u,
+    );
   });
 
   it("scope を見ない fts が archived を上位に返しても、live の 3 件が FTS の順で出る（Native に渡すのは scenes_live・limit 10）", async () => {

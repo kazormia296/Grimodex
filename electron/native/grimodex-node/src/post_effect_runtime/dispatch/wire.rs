@@ -1,5 +1,5 @@
 use super::*;
-use grimodex_ai::{PostEffectOutputTokenLimit, PostEffectRequestRoute};
+use grimodex_ai::PostEffectRequestRoute;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub(super) fn read<T: DeserializeOwned>(value: Value) -> Result<T, Reject> {
@@ -10,7 +10,10 @@ pub(super) fn identity(value: Value) -> Result<CallerIdentity, Reject> {
     if value.get("workspaceId").is_none() {
         return Err(Reject::OwnerInvalid);
     }
-    let c: CallerIdentity = read(value).map_err(|_| Reject::OwnerInvalid)?;
+    let c: CallerIdentity = read(value.clone()).map_err(|_| Reject::OwnerInvalid)?;
+    if value != json!(caller(&c)) {
+        return Err(Reject::OwnerInvalid);
+    }
     if c.sender_id >= 1 << 53
         || c.caller_epoch >= 1 << 53
         || [&c.profile_id, &c.caller_id, &c.session_id]
@@ -131,94 +134,6 @@ pub(super) fn route(r: Route) -> PostEffectDispatchRoute {
         .into(),
         output_token_limit: json!(r.output_token_limit),
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WireEnvelope {
-    route: PostEffectDispatchRoute,
-    material_ref: String,
-    body_utf8: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Limit {
-    field: Option<String>,
-    value: Option<u32>,
-    source: String,
-    omitted: bool,
-}
-
-pub(super) fn envelope(value: Value) -> Result<Envelope, Reject> {
-    let WireEnvelope {
-        route: r,
-        material_ref,
-        body_utf8,
-    } = read(value)?;
-    let limit: Limit = read(r.output_token_limit)?;
-    let wire_route = match r.wire_route.as_str() {
-        "anthropic_messages" => PostEffectRequestRoute::AnthropicMessages,
-        "responses" => PostEffectRequestRoute::Responses,
-        "chat_completions" => PostEffectRequestRoute::ChatCompletions,
-        _ => return Err(Reject::DestinationMismatch),
-    };
-    Ok(Envelope {
-        route: Route {
-            provider: r.provider,
-            model: r.model,
-            api_variant: r.api_variant,
-            endpoint_id: r.endpoint_id,
-            destination: r.destination,
-            method: r.method,
-            wire_route,
-            output_token_limit: PostEffectOutputTokenLimit {
-                field: limit.field,
-                value: limit.value,
-                source: limit.source,
-                omitted: limit.omitted,
-            },
-        },
-        material_ref,
-        body_utf8: body_utf8.into_bytes(),
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Action {
-    Issue,
-    Consume { authorization: String },
-}
-
-#[derive(Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-enum Response {
-    Success {
-        raw_response: String,
-        detected_model: String,
-    },
-    Failure {
-        message: String,
-    },
-}
-
-pub(super) fn outcome(value: Value) -> Result<Outcome, Reject> {
-    Ok(match read(value)? {
-        Response::Success {
-            raw_response,
-            detected_model,
-        } => Outcome::Success(PostEffectAiOutput {
-            raw_response,
-            detected_model,
-        }),
-        Response::Failure { message } => Outcome::Failure { message },
-    })
 }
 
 #[derive(Deserialize)]

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { Editor } from "@tiptap/react";
+import { markRangeIn } from "@/features/editor/anchorLoads";
 import { useCursorSettingsStore } from "@/features/editor/cursorSettingsStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { ensureEditorOverlayVisible } from "@/features/editor/ensureOverlayVisible";
@@ -47,15 +48,16 @@ export function ForeshadowMarkPopover({ editor }: Props) {
       return;
     }
 
-    const { from, to } = editor.state.selection;
-    if (from === to) {
+    const { doc, selection } = editor.state;
+    const range = markRangeIn(doc, selection.from, selection.to);
+    if (!range) {
       setOpen(false);
       return;
     }
 
-    const coords = editor.view.coordsAtPos(to);
+    const coords = editor.view.coordsAtPos(range.to);
     setPos({ x: coords.left, y: coords.bottom + 6 });
-    setSavedRange({ from, to });
+    setSavedRange(range);
 
     const initialMode =
       useCursorSettingsStore.getState().foreshadowPickerInitialMode;

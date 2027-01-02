@@ -2,14 +2,19 @@
 /**
  * 未配置ビートの欄は、欄の外の編集（Grid、分割表示の相手の欄）に追いつく。追いつかないと、
  * 欄は古い文のままになり、次の打鍵が古い文で置き場を上書きして、その編集が通知なく消える。
- * 読込みや巻き戻しで置き場が古い内容に戻った時は追いつかない。追いつくと欄に打った文が消える。
+ * 巻き戻しで置き場が古い内容に戻った時と、未保存の編集がある時の読込みには追いつかない。追いつくと
+ * 欄に打った文が消える。
  * 欄は本物の TipTap を使う。
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, act } from "@testing-library/react";
 import { DndContext } from "@dnd-kit/core";
 import type { Editor } from "@tiptap/core";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import { loadUnplacedBeatDoc } from "@/features/editor/beat/unplacedBeatLoad";
+import {
+  allowBeatDiscard,
+  useUnplacedBeatsStore,
+} from "@/features/editor/beat/unplacedBeatsStore";
 import type { UnplacedBeat } from "@/features/editor/beat/unplacedBeatsStore";
 import { blockUnplacedBeatEditing } from "./inlineAi/inlineAiPeerGuard";
 import { UnplacedBeatItem } from "./UnplacedBeatItem";
@@ -49,6 +54,11 @@ const editOutside = (content: UnplacedBeat["content"] | string) =>
 const reload = (value: string) =>
   act(async () => {
     store().setBeats(SCENE, [beat(value)], "load");
+  });
+/** DB の列を読み、この窓の基点も進める（画面の読込みと同じ経路）。 */
+const read = (value: string, version: number) =>
+  act(async () => {
+    loadUnplacedBeatDoc(SCENE, version, JSON.stringify([beat(value)]));
   });
 const wait = (ms: number) =>
   act(async () => {
@@ -231,6 +241,99 @@ describe("UnplacedBeatItem — 欄の外の編集に追いつく", () => {
   });
 });
 
+describe("UnplacedBeatItem — 読み直した列に追いつく", () => {
+  beforeEach(() => read("古い文", 1));
+
+  it("未保存の編集が無い欄は追いつき、打つと読み直した文の続きになる", async () => {
+    const [editor] = await renderFields();
+
+    await read("外で書き換えた文", 2);
+
+    expect(editor.getText()).toBe("外で書き換えた文");
+    await type(editor, "と打鍵");
+    expect(storedText()).toBe("外で書き換えた文と打鍵");
+  });
+
+  it("追いついた後の undo で、読み直す前の文は戻らない", async () => {
+    const [editor] = await renderFields();
+    await type(editor, "と打鍵");
+    await read("古い文と打鍵", 2);
+    await read("外で書き換えた文", 3);
+
+    await run(editor, (e) => e.commands.undo());
+
+    expect(editor.getText()).toBe("外で書き換えた文");
+    expect(storedText()).toBe("外で書き換えた文");
+  });
+
+  it("未保存の編集がある欄は追いつかない", async () => {
+    const [editor] = await renderFields();
+    await type(editor, "と打鍵");
+
+    await read("外で書き換えた文", 2);
+
+    expect(editor.getText()).toBe("古い文と打鍵");
+  });
+
+  it.each([
+    ["そのまま", "", "外で書き換えた文"],
+    ["また打った", "続き", "古い文と打鍵続き"],
+  ])(
+    "再読み込みを選んだ後に%s欄は、選んだ時の文だけを置き換える",
+    async (_, later, expected) => {
+      const [editor] = await renderFields();
+      await type(editor, "と打鍵");
+      allowBeatDiscard(SCENE);
+      if (later) await type(editor, later);
+
+      await read("外で書き換えた文", 2);
+
+      expect(editor.getText()).toBe(expected);
+    },
+  );
+
+  it("再読み込みを選んだ効き目は、次の読込みの 1 回だけ", async () => {
+    const [editor] = await renderFields();
+    await type(editor, "と打鍵");
+    allowBeatDiscard(SCENE);
+    await read("外で書き換えた文", 2);
+    await type(editor, "と打鍵");
+
+    await read("もう一度の文", 3);
+
+    expect(editor.getText()).toBe("外で書き換えた文と打鍵");
+  });
+
+  it.each([
+    ["前に足された", "前の古い文", 3, 5],
+    ["後ろに足された", "古い文の後", 2, 2],
+    ["前が削られた", "い文", 3, 2],
+    ["居る所が変わった", "古新しい文", 3, 5],
+    ["全部変わった", "別", 2, 2],
+  ])("居る欄の caret を保つ：%s", async (_, next, caret, expected) => {
+    const [editor] = await renderFields();
+    await run(editor, (e) => e.commands.focus(caret));
+
+    await read(next, 2);
+
+    expect(editor.getText()).toBe(next);
+    expect(editor.state.selection.head).toBe(expected);
+    expect(editor.state.selection.empty).toBe(true);
+  });
+
+  it("変換中は差し替えず、打たずに終わったら追いつく", async () => {
+    const [editor] = await renderFields();
+    await compose(editor, "start");
+    await read("外で書き換えた文", 2);
+    expect(editor.getText()).toBe("古い文");
+
+    await compose(editor, "end");
+    await wait(50);
+
+    expect(editor.getText()).toBe("外で書き換えた文");
+  });
+});
+
 describe("UnplacedBeatItem — 読込みと巻き戻しには追いつかない", () => {
   it("打った欄は、読込みが置き場を古い内容に戻しても打った文を失わない", async () => {
     const [editor] = await renderFields();
@@ -285,7 +388,7 @@ describe("UnplacedBeatItem — 読込みと巻き戻しには追いつかない"
     expect(editor.getText()).toBe("古い文と打鍵");
   });
 
-  it("残る制限：読み直しの後も欄は前の文のままで、打つと読み直した内容を上書きする", async () => {
+  it("基点が無い場面の読込みには追いつかない", async () => {
     const [editor] = await renderFields();
 
     await reload("外で書き換えた文");

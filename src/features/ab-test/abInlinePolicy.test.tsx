@@ -74,6 +74,10 @@ import {
 
 const hidden = { nodeType: "note", contextMode: "hidden" };
 
+// 実行の結果が画面に出るまでは、混んだ機械だと Testing Library の既定では足りない。
+const UI_WAIT = { timeout: 10_000 };
+vi.setConfig({ testTimeout: 60_000 });
+
 const PROJECT_ID = "project-ab";
 
 function policy(bodyWrite: boolean): string {
@@ -298,12 +302,14 @@ describe("本文 A/B の比較画面と利用方針", () => {
         h.getNode.mockResolvedValue(hidden);
       });
       await pressRun(true);
-      await waitFor(() =>
-        expect(
-          screen.getAllByText(i18next.t("inlineAi.noteHidden"), {
-            exact: false,
-          }),
-        ).toHaveLength(2),
+      await waitFor(
+        () =>
+          expect(
+            screen.getAllByText(i18next.t("inlineAi.noteHidden"), {
+              exact: false,
+            }),
+          ).toHaveLength(2),
+        UI_WAIT,
       );
       expect(h.invoke).not.toHaveBeenCalled();
       expect(createAbRun).not.toHaveBeenCalled();
@@ -334,6 +340,7 @@ describe("本文 A/B の比較画面と利用方針", () => {
         await screen.findByText(
           i18next.t(`aiPolicy.disabledReason.${reason}`),
           { exact: false },
+          UI_WAIT,
         ),
       ).toBeTruthy();
       expect(h.streamInlineAiText).toHaveBeenCalledTimes(1);

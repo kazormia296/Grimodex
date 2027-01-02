@@ -3,6 +3,7 @@
 //!
 //! The catalog proof and each document's UTF-16 text are built once per
 //! snapshot (`SnapshotSegments`), never once per window and receipt.
+use super::super::sent_mentions::{blank, SentMentions};
 use super::{array_at, string_at};
 use anyhow::{ensure, Result};
 use grimodex_core::canonical_json_digest;
@@ -127,13 +128,20 @@ pub(super) struct SnapshotSegments {
     documents: HashMap<String, DocumentText>,
 }
 
+pub(super) struct WindowRequest {
+    pub digests: super::prompt::Digests,
+    pub materials: Vec<Material>,
+    pub omitted: BTreeSet<String>,
+}
+
 impl SnapshotSegments {
     pub(super) fn observation(
         &mut self,
         snapshot: &Value,
         window: &Value,
         receipt: &Value,
-    ) -> Result<(super::prompt::Digests, Vec<Material>)> {
+        sent: &SentMentions,
+    ) -> Result<WindowRequest> {
         let view = array_at(snapshot, "/sourceViews")?
             .iter()
             .filter(|v| v["ref"] == window["sourceRef"])
@@ -202,6 +210,11 @@ impl SnapshotSegments {
         for (index, entry) in visible.iter().enumerate() {
             exact.entry((entry.start, entry.end)).or_insert(index);
         }
+        let execution_id = string_at(execution, "/stageExecutionId")?;
+        let document_ref = string_at(document, "/ref")?;
+        let mut request = sent.request(false, &execution_id);
+        let mut omitted = BTreeSet::new();
+        let mut empty = true;
         let mut rows = vec![];
         let mut materials = vec![];
         let mut joined = String::new();
@@ -213,6 +226,8 @@ impl SnapshotSegments {
                 continue;
             }
             let content = slice_units(&doc.units, a, b)?;
+            let shown = request.render(&document_ref, a, &content)?;
+            empty &= blank(&shown);
             let (kind, source_ref) = if let Some(&index) = exact.get(&(a, b)) {
                 // Struct field order is deliberately kind,text,evidenceRef, matching
                 // JSON.stringify. Value object sorting would alter the request bytes.
@@ -220,13 +235,19 @@ impl SnapshotSegments {
                 struct Span<'a> {
                     kind: &'a str,
                     text: &'a str,
-                    #[serde(rename = "evidenceRef")]
-                    evidence_ref: String,
+                    #[serde(rename = "evidenceRef", skip_serializing_if = "Option::is_none")]
+                    evidence_ref: Option<String>,
                 }
+                let evidence_ref = if !blank(&content) && blank(&shown) {
+                    omitted.insert(visible[index].source_ref.clone());
+                    None
+                } else {
+                    Some(format!("E{token}-{:03}", index + 1))
+                };
                 rows.push(serde_json::to_string(&Span {
                     kind: "span",
-                    text: &content,
-                    evidence_ref: format!("E{token}-{:03}", index + 1),
+                    text: &shown,
+                    evidence_ref,
                 })?);
                 ("span", Some(visible[index].source_ref.clone()))
             } else {
@@ -237,7 +258,7 @@ impl SnapshotSegments {
                 }
                 rows.push(serde_json::to_string(&Context {
                     kind: "context",
-                    text: &content,
+                    text: &shown,
                 })?);
                 ("context", None)
             };
@@ -257,7 +278,7 @@ impl SnapshotSegments {
                 kind,
                 context_id: format!("observation-citation-window:{window_id}"),
                 input_ref: format!("citation-window:{window_id}"),
-                request_execution_id: string_at(execution, "/stageExecutionId")?,
+                request_execution_id: execution_id.clone(),
                 source_key: source_key.clone(),
                 document_ref: document_ref.clone(),
                 document_artifact_digest: artifact_digest.clone(),
@@ -267,6 +288,13 @@ impl SnapshotSegments {
             });
         }
         ensure!(joined == text, "segment-roster-incomplete");
+        request.finish()?;
+        if receipt["terminalStatus"] == "skipped" {
+            ensure!(
+                sent.allows_skip(&execution_id) && !blank(&text) && empty,
+                "invalid-empty-window"
+            );
+        }
         let digests = super::prompt::replay(
             super::prompt::OBSERVATION,
             &string_at(receipt, "/componentContractDigest")?,
@@ -276,7 +304,11 @@ impl SnapshotSegments {
                 rows.join("\n"),
             )],
         )?;
-        Ok((digests, materials))
+        Ok(WindowRequest {
+            digests,
+            materials,
+            omitted,
+        })
     }
 }
 
@@ -287,5 +319,11 @@ pub(super) fn observation(
     window: &Value,
     receipt: &Value,
 ) -> Result<(super::prompt::Digests, Vec<Material>)> {
-    SnapshotSegments::default().observation(snapshot, window, receipt)
+    let request = SnapshotSegments::default().observation(
+        snapshot,
+        window,
+        receipt,
+        &SentMentions::default(),
+    )?;
+    Ok((request.digests, request.materials))
 }

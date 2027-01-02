@@ -233,6 +233,13 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  "plot_thread_plan_create",
+  "plot_thread_plan_update",
+  "plot_thread_plan_delete",
+  "plot_thread_plan_attach",
+  "plot_thread_plan_detach",
+  "plot_thread_plan_delete_snapshot",
+  "plot_thread_plan_restore_snapshot",
   "agent_scene_event_set_kind",
   "narrative_author_order_create",
   "narrative_author_order_cancel",
@@ -1529,7 +1536,12 @@ export async function recordLegacyAgentResponse(
         !Object.hasOwn(block, "input")
       )
         return false;
-      toolUses.push({ id: block.id, name: block.name, input: block.input });
+      toolUses.push({
+        id: block.id,
+        name: block.name,
+        input: block.input,
+        ...(block.inputUnreadable === true && { inputUnreadable: true }),
+      });
     }
     return (
       (await recorder.recordResponse({
@@ -1553,7 +1565,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
   response: unknown,
   backend: NapiBackendLike | null,
   callerIdentity?: MainIssuedCallerIdentity,
-  deferActivation?: (activate: () => void) => void,
+  deferActivation?: (activate: () => void, toolCallId: string) => void,
   {
     ledger,
     issuer,
@@ -1586,7 +1598,8 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       ? mastraOwners.get(backend)?.readHooks(turnId)
       : undefined;
   for (const block of responseBlocks(response)) {
-    if (block.type !== "tool_use") continue;
+    // 引数を読めなかった呼び出しは実行しないので、許可も出さない。
+    if (block.type !== "tool_use" || block.inputUnreadable === true) continue;
     const toolCallId = block.id;
     const toolName = block.name;
     const definition =
@@ -1657,7 +1670,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
         if (record) record.turnHooks = turnHooks;
       }
     };
-    if (deferActivation) deferActivation(activate);
+    if (deferActivation) deferActivation(activate, toolCallId);
     else activate();
     issued.set(toolCallId, prepared.grant);
   }
@@ -2059,7 +2072,12 @@ export function bindRendererAuthorityForIpc(
   onCapability?: (capability: AgentAuthorityCapabilityRecord) => void,
   legacyApprovalEnabled = false,
 ): CommandArgs {
-  if (cmd.startsWith("plot_thread_")) return bindPlotHistoryLineage(cmd, args);
+  if (
+    cmd.startsWith("plot_thread_") &&
+    !HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd)
+  ) {
+    return bindPlotHistoryLineage(cmd, args);
+  }
   const directPayloadCommand =
     cmd === "foreshadow_setup_create_ai" ||
     cmd === "narrative_extraction_discard_unreadable_d4_proposal";
@@ -2159,6 +2177,17 @@ export function bindRendererAuthorityForIpc(
       delete payloadForBinding[key];
   }
   const boundPayload = bindCanonicalAuthorityContext(payloadForBinding, route);
+  if (
+    cmd === "plot_thread_plan_delete_snapshot" ||
+    cmd === "plot_thread_plan_restore_snapshot"
+  ) {
+    boundPayload.deletion = bindPlotHistoryLineage(
+      "plot_thread_delete_snapshot",
+      {
+        payload: payload.deletion,
+      },
+    ).payload;
+  }
   // The approval exchange owns Native's optional expected snapshot.
   if (RENDERER_CHRONICLE_COMMANDS.has(cmd)) delete boundPayload.expected;
   if (cmd === "agent_scene_event_set_kind") {
@@ -2368,9 +2397,9 @@ export function registerIpcRouter(
     secrets,
     profileEgress,
   });
-  // Mastra agent turn (MP-3b, gate L, DR-MP3-17): Main's gate is open only for
-  // the journey seam; it reads the same launch facts, once, as the seam above
-  // and has no Native entry to open.
+  // Mastra agent turn (MP-3b, gate L, DR-MP3-17): Main's gate follows the product
+  // setting or the journey seam; the seam reads the same launch facts, once, as
+  // the seam above. There is no Native entry to open.
   const mastraAgentTurn = createMastraAgentTurnRoute({
     // The owner's own flag when there is one (index.ts reads the seam once and
     // the owner, the loader and this route share that answer).

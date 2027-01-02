@@ -15,7 +15,11 @@ import { getCurrentProjectId } from "@/features/project/projectStore";
 import { awaitPendingSceneContentWrite } from "@/features/tree/pendingSceneWrites";
 import { useTreeStore } from "@/features/tree/treeStore";
 import i18next from "@/lib/i18n";
-import { beatDocOf, recordUnplacedBeatBasis } from "../beat/unplacedBeatBasis";
+import {
+  beatDocOf,
+  getUnreadableBeatBasis,
+  recordUnplacedBeatBasis,
+} from "../beat/unplacedBeatBasis";
 import { buildSceneBeatIndex } from "../beat/sceneBeatIndex";
 import {
   useUnplacedBeatsStore,
@@ -52,6 +56,8 @@ export interface StagedProseApply {
 }
 
 export interface PreparedStagedProseReload {
+  /** 差分を閉じた画面の基点。投影した場合はその直後の本文。 */
+  expectedDoc: ProseMirrorNode;
   loaded: LoadedEditorDocument;
   sidecars: Awaited<ReturnType<typeof loadSceneSidecars>>;
   nonce?: number;
@@ -218,7 +224,7 @@ export async function applyStagedProse(
       currentDocument() &&
       useInlineAiStore.getState().status === "idle" &&
       // 当て込みの後に打たれた文は、読み直しで上書きしない。
-      editor.state.doc === docAfterProjection);
+      editor.state.doc.eq(docAfterProjection));
   const samePreview = () => sameDiff() && preview?.doc.eq(editor.state.doc);
   const model = ai.model;
   if (!sameDiff() || !preview || !ai.generatedRange || !model) return "unknown";
@@ -305,8 +311,11 @@ export async function applyStagedProse(
             const unplaced = useUnplacedBeatsStore.getState();
             if (beats !== unplaced.getBeats(sceneId))
               unplaced.setBeats(sceneId, beats, "load");
-            // 書いた列（置き場へ合わせた後）と、保存の結果の版を基点にする（W10a-1 の R6）。版が無い時は記録しない。
-            if (contentVersion !== undefined) {
+            // 読めない列は beatsForBodySave が原文のまま通した。表示分で控えを置き換えず、本文の版だけ進める。
+            if (
+              contentVersion !== undefined &&
+              !getUnreadableBeatBasis(sceneId)
+            ) {
               recordUnplacedBeatBasis(
                 sceneId,
                 contentVersion,
@@ -398,6 +407,9 @@ export async function applyStagedProse(
       if (sameDiff()) close();
       screenBehindStore = false;
       ports.reload({
+        expectedDoc: closedDuringProjection
+          ? docAfterProjection
+          : preview.baseDoc,
         loaded,
         sidecars,
         isCurrent: scopeIsCurrent,

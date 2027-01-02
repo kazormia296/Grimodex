@@ -1,10 +1,16 @@
 import {
+  buildAgentPayloadMessages,
+  buildChatPayloadMessages,
+} from "./chatAgentPayloadMessages";
+import { historyToSend, sendableHistory } from "./chatAssistantRowReservation";
+import {
   isChatContextPreparationAuthorityCurrent,
   prepareChatContext,
   type ChatContextPreparationInput,
 } from "./chatContextPreparation";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import { unavailablePromptPreview, type ChatState } from "./chatStoreTypes";
+import { hasSummarizedRows, readSentSummaries } from "./chatSummaryRestore";
 import {
   resolveCurrentChatTurnPolicy,
   resolveCurrentTurnWebSearchConfig,
@@ -15,12 +21,15 @@ import {
   resolveContextPreparationBudget,
 } from "./chatTurnPayload";
 import { loadAgentToolsSnapshot } from "@/features/chat/agent/toolCatalog";
+import * as chatApi from "@/features/chat/chatApi";
+import type { ChatMessage, ChatSummary } from "@/features/chat/chatTypes";
 import {
   trackRecallForPromote,
   type RecallPromoteState,
 } from "@/features/chat/chatRecallPromote";
 import { countTokens } from "@/features/chat/contextBuilder";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { resolvedChatTurnRouteAuthorityKey } from "@/features/chat/turn/resolveTurnRoute";
 
 let contextRefreshGeneration = 0;
@@ -148,27 +157,60 @@ export function createChatContextStoreActions(
         commandInstruction?: string;
       },
     ): Promise<string> => {
-      const { messages: previousMessages, agentMode, ragEnabled } = get();
+      const before = get();
+      const { activeSessionId, agentMode, ragEnabled } = before;
+      let { messages } = before;
+      if (before.isLoadingMessages)
+        throw new Error("chat conversation is loading");
       const routePolicy = resolveCurrentChatTurnPolicy({
         agentMode,
         ragEnabled,
       });
-      const copyMessages = [
-        ...previousMessages.filter((message) => !message.isSummarized),
-        {
-          id: "copy-outgoing",
-          sessionId: get().activeSessionId ?? "",
-          role: "user" as const,
-          content: userInput,
-          createdAt: new Date().toISOString(),
-        },
-      ];
+      let conversationSummaries: readonly ChatSummary[] | undefined;
+      // 送信と同じく、送る要約に入っていない行を原文に戻す。
+      if (
+        activeSessionId &&
+        !routePolicy.publicWebSearchPath &&
+        hasSummarizedRows(messages)
+      ) {
+        const sent = await readSentSummaries(
+          chatApi,
+          activeSessionId,
+          messages,
+        );
+        const current = get();
+        const shown = new Map(current.messages.map((row) => [row.id, row]));
+        if (
+          current.isLoadingMessages ||
+          contextPromptKey(current) !== contextPromptKey(before) ||
+          // 待つ間に畳んだ返答の要約は、待つ前の一覧には無い。
+          messages.some(
+            ({ id, isSummarized }) =>
+              !isSummarized && shown.get(id)?.isSummarized,
+          )
+        )
+          throw new Error("chat conversation changed while copying");
+        // 待つ間に削除した行は外し、待つ間に送った行は足さない。
+        messages = messages.flatMap(({ id }) => shown.get(id) ?? []);
+        messages = sent.restore(messages);
+        conversationSummaries = sent.summaries;
+      }
+      const history = historyToSend(messages);
+      const outgoing: ChatMessage = {
+        id: "copy-outgoing",
+        sessionId: activeSessionId ?? "",
+        role: "user",
+        content: userInput,
+        createdAt: new Date().toISOString(),
+      };
+      const copyMessages = [...history, outgoing];
       const parts: string[] = [];
 
       try {
         const prepared = await get().refreshContextLayers({
           purpose: "copy",
           conversationMessages: copyMessages,
+          conversationSummaries,
           outgoingUserMessage: userInput,
           commandInstruction: options?.commandInstruction,
           mentionedSceneIds: options?.mentionedSceneIds,
@@ -185,21 +227,37 @@ export function createChatContextStoreActions(
         }
       } catch (error) {
         console.error("[buildPromptForCopy] context fetch failed:", error);
+        // 畳んだ返答の要約は文脈に入る。文脈を組めない時に、返答も要約も無い文を作らない。
+        if (
+          !routePolicy.publicWebSearchPath &&
+          messages.some((row) => row.isSummarized)
+        )
+          throw error;
       }
 
-      if (!routePolicy.publicWebSearchPath) {
-        for (const message of previousMessages) {
-          if (message.role === "system") continue;
-          parts.push("[" + message.role + "]\n" + message.content);
-        }
-      }
-      parts.push("[user]\n" + userInput);
+      const body = routePolicy.useAgentPath
+        ? buildAgentPayloadMessages({
+            systemPrompt: "",
+            history: routePolicy.publicWebSearchPath ? [] : history,
+            content: userInput,
+          })
+        : buildChatPayloadMessages(copyMessages);
+      for (const { role, content } of body)
+        parts.push("[" + role + "]\n" + content);
       return parts.join("\n\n---\n\n");
     },
     refreshContextLayers: async (opts) => {
       const refreshGeneration = ++contextRefreshGeneration;
       const state = get();
       const seed = opts?.preparationSeed;
+      // 送信は開始時の値を維持し、他の経路も道具の読込で待つ前に固定する。
+      const workspace = seed ? null : getCurrentWorkspaceIdentity();
+      const workspaceIdentity = workspace
+        ? {
+            workspaceKey: workspace.path,
+            workspaceOpenRevision: workspace.openRevision,
+          }
+        : seed?.workspaceIdentity;
       const activeSceneId = seed?.activeSceneId ?? state.activeSceneId;
       const activeProjectId = seed
         ? seed.activeProjectId
@@ -228,7 +286,7 @@ export function createChatContextStoreActions(
       const includeMapBoard = seed?.includeMapBoard ?? state.includeMapBoard;
       const mapBoardId = seed ? seed.mapBoardId : state.mapBoardId;
       const conversationMessages = (
-        opts?.conversationMessages ?? state.messages
+        opts?.conversationMessages ?? sendableHistory(state.messages)
       ).map((message) => ({ ...message }));
       const requestedAgentMode = opts?.agentModeOverride ?? state.agentMode;
       const inferredRoutePolicy = opts?.turnRoute
@@ -338,9 +396,7 @@ export function createChatContextStoreActions(
           purpose,
           privacy: publicWebSearchPath ? "public-web" : "private",
           projectId,
-          ...(seed?.workspaceIdentity
-            ? { workspaceIdentity: { ...seed.workspaceIdentity } }
-            : {}),
+          ...(workspaceIdentity && { workspaceIdentity }),
           sessionId: activeSessionId,
           effectiveSceneId: publicWebSearchPath ? null : effectiveSceneId,
           activeSceneId,
@@ -357,6 +413,7 @@ export function createChatContextStoreActions(
             inputOverheadTokens,
           }),
           messages: publicWebSearchPath ? [] : privateMessages,
+          conversationSummaries: opts?.conversationSummaries,
           outgoingUserMessage: opts?.outgoingUserMessage ?? "",
           commandInstruction: opts?.commandInstruction,
           mentionedSceneIds: opts?.mentionedSceneIds ?? [],
@@ -497,7 +554,7 @@ export function createChatContextStoreActions(
         ragEnabled,
       });
       const previewMessages = [
-        ...get().messages.filter((message) => !message.isSummarized),
+        ...historyToSend(get().messages),
         ...(draft.markdown
           ? [
               {

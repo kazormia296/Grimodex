@@ -1,5 +1,6 @@
 //! Main-only AgentRun operations and the Native workspace owner lock.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,10 @@ use crate::{
     Backend,
 };
 
+/// この process で作った owner の id。Backend が 1 つであることは Native では保証しないため、
+/// process 全体で 1 つだけ持つ。DB と log には書かない。
+static PROCESS_OWNER_IDS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 pub(crate) struct WorkspaceOwner {
     path: PathBuf,
     id: String,
@@ -51,6 +56,10 @@ impl WorkspaceOwner {
             return Ok(Arc::clone(owner));
         }
         let id = uuid::Uuid::new_v4().to_string();
+        PROCESS_OWNER_IDS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("AgentRun owner state lock poisoned"))?
+            .insert(id.clone());
         let lock = db_runs::try_lock_owner(path, &id)?;
         let owner = Arc::new(Self {
             path: path.to_path_buf(),
@@ -59,6 +68,16 @@ impl WorkspaceOwner {
         });
         *current = Some(Arc::clone(&owner));
         Ok(owner)
+    }
+
+    fn takeover_owner(&self, db: &Database, run_id: &str) -> anyhow::Result<String> {
+        let previous = row_owner(db, run_id)?;
+        // 閉鎖できなかった承認を、再開や置き換えで引き継がない。
+        anyhow::ensure!(
+            previous == self.id || db_runs::get_pending_approval(db, run_id)?.is_none(),
+            "AGENT_RUN_UNFINISHED_SESSION_EXISTS"
+        );
+        Ok(previous)
     }
 
     fn lock_foreign_owner(&self, id: &str) -> anyhow::Result<Option<File>> {
@@ -920,7 +939,7 @@ impl Backend {
     #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_start_superseding(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, owner, input: SupersedingPayload| {
-            let old_owner = row_owner(db, &input.old_run_id)?;
+            let old_owner = owner.takeover_owner(db, &input.old_run_id)?;
             let result = db_runs::start_superseding_run(
                 db,
                 &input.old_run_id,
@@ -1029,9 +1048,42 @@ impl Backend {
     }
 
     #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_discard_unfinished(&self, env: Env, payload: Value) -> Result<JsObject> {
+        let state = Arc::clone(&self.state);
+        env.spawn_future(pending_memory_work(
+            &self.state,
+            move || {
+                if payload.get("replyOnly").is_some() {
+                    return Err(anyhow::anyhow!("unknown field `replyOnly`").into());
+                }
+                from_wire::<RunVersionPayload>("payload", payload)
+            },
+            move |workspace, input| {
+                let _owner = WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?;
+                let db = workspace.db();
+                let run = db_runs::get_run_status(db, &input.run_id)?
+                    .filter(|run| run.version == input.version)
+                    .context("AGENT_RUN_VERSION_OR_STATUS_MISMATCH")?;
+                let owner_is_this_process = PROCESS_OWNER_IDS
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("AgentRun owner state lock poisoned"))?
+                    .contains(&run.execution_owner);
+                db_runs::discard_unfinished_by_author(
+                    db,
+                    workspace.path(),
+                    &input.run_id,
+                    input.version,
+                    owner_is_this_process,
+                )
+                .map(RunStateWire::from)
+            },
+        ))
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_claim(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_operation(env, payload, |db, owner, input: ClaimPayload| {
-            let old_owner = row_owner(db, &input.run_id)?;
+            let old_owner = owner.takeover_owner(db, &input.run_id)?;
             let gate = match &input.gate {
                 ClaimGatePayload::Allowed {} => ResumeGate::Allowed,
                 ClaimGatePayload::Blocked { detail } => ResumeGate::Blocked(*detail),
@@ -1333,9 +1385,10 @@ impl Backend {
                 .map(EvidencePayload::as_evidence)
                 .collect();
             let mut recovered = Vec::new();
-            for old_owner in db_runs::list_owners_with_active_runs(db)? {
+            for old_owner in db_runs::list_owners_to_recover(db)? {
                 if old_owner != owner.id {
-                    let result = db_runs::recover_owner(
+                    // 同じ process の旧 owner も、別の窓が lock を保持していれば回収できない。
+                    let result = db_runs::recover_other_process_owner(
                         db,
                         &owner.path,
                         &old_owner,

@@ -25,7 +25,7 @@ type Texts = Partial<Record<SnippetField, string>>;
 
 /** 欄の HTML と保存された平文・HTML・doc は、照合の時だけ同じ形にする。 */
 function comparable(field: SnippetField, value: string): string {
-  return field === "content" ? canonicalStoredBody(value) : value;
+  return field === "content" ? canonicalStoredBody(value, "snippet") : value;
 }
 
 export interface SnippetDraftBase {

@@ -216,6 +216,10 @@ describe("AgentRun の開始から保存まで", () => {
           requestMaxOutputTokens: 32_000,
         }),
       );
+      // 窓 1,050,000 から、出力の 32,000 を引いた分の 30%。
+      expect(vi.mocked(runAgentLoop).mock.calls[0]![0].tokenBudget).toBe(
+        305_400,
+      );
     } finally {
       useWorkspaceStore.setState({ activeWorkspacePath: workspace });
     }
@@ -953,7 +957,7 @@ describe("AgentRun の開始から保存まで", () => {
 
   it.each([
     ["完了", ["finalizing", "finalized"], ["user", "assistant"]],
-    ["例外", ["closed"], []],
+    ["例外", ["closed"], ["user"]],
     ["手動停止の保存成功", ["finalizing", "finalized"], ["user"]],
     ["手動停止の保存失敗", ["finalizing"], ["user", "user"]],
     ["プロジェクト切替", ["closed"], ["user"]],

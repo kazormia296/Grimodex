@@ -2,31 +2,12 @@ import type { CodexDetailDefinition } from "./detailApi";
 import {
   listDefinitionsByType,
   listValuesByDefinitionIds,
+  listPhaseOverrideValuesByDefinitionIds,
   deleteDefinition,
 } from "./detailApi";
-import { extractPlainText } from "./prosemirrorTextExtractor";
+import { detailValueToPlainText } from "@/../electron/shared/readDomain/features/codex/detailValueText";
 
-/**
- * デティール値をプレーンテキスト化する。
- * text フィールドは PM JSON で保存されるため、parse できた object は
- * テキスト抽出する。parse できない生文字列（dropdown の選択値・
- * codex_reference の ID）はそのまま返す —
- * extractPlainText は invalid JSON に "" を返すので直接は使えない。
- * AI 文脈への注入（chat/校閲）と空判定の正本。
- */
-export function detailValueToPlainText(value: string | null): string {
-  if (value == null) return "";
-  const trimmed = value.trim();
-  if (trimmed === "") return "";
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return value;
-  }
-  if (typeof parsed !== "object" || parsed === null) return value;
-  return extractPlainText(trimmed);
-}
+export { detailValueToPlainText };
 
 /** デティール値が「未入力」かを判定する */
 export function isDetailValueEmpty(value: string | null): boolean {
@@ -39,9 +20,14 @@ async function partitionEmptyDefinitions(
 ): Promise<{ empty: CodexDetailDefinition[]; total: number }> {
   const definitions = await listDefinitionsByType(projectId, typeSlug);
   if (definitions.length === 0) return { empty: [], total: 0 };
-  const values = await listValuesByDefinitionIds(definitions.map((d) => d.id));
+  const ids = definitions.map((d) => d.id);
+  const [values, overrides] = await Promise.all([
+    listValuesByDefinitionIds(ids),
+    listPhaseOverrideValuesByDefinitionIds(ids),
+  ]);
+  // 段階の上書きに値がある欄も、未入力に数えない（基本の値が空でも消さない）。
   const usedIds = new Set(
-    values
+    [...values, ...overrides]
       .filter((v) => !isDetailValueEmpty(v.value))
       .map((v) => v.definitionId),
   );

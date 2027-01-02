@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { createChatMentionExtension } from "../extensions/ChatMentionExtension";
 import { getChatInputExtensions } from "../extensions/chatInputExtensions";
 import { restoreSceneMentionChips } from "./ChatInput";
 
@@ -38,6 +39,48 @@ function makeEditor() {
   });
 }
 
+it("@ 候補は場面50件の後に木の順でノート20件を並べ、題で絞ってから上限を適用する", async () => {
+  const scenes = Array.from({ length: 51 }, (_, i) =>
+    makeScene(`s${i}`, `場面${i}`, `s${i}`),
+  );
+  const notes = Array.from({ length: 21 }, (_, i) => ({
+    ...makeScene(`n${i}`, `資料${i}`, `b${String(i).padStart(2, "0")}`),
+    nodeType: "note" as const,
+  }));
+  const nested = {
+    ...makeScene("nested", "資料ABC", "z0"),
+    parentId: "folder",
+    nodeType: "note" as const,
+    contextMode: "suppress",
+  };
+  useTreeStore.setState({
+    scenes,
+    nodes: [
+      ...scenes,
+      ...notes.slice().reverse(),
+      { ...makeScene("folder", "資料ABC", "a0"), nodeType: "folder" },
+      { ...nested, id: "hidden", sortOrder: "a1", contextMode: "hidden" },
+      nested,
+    ],
+  });
+  const { suggestion } = createChatMentionExtension(() => {}).options;
+  const items = (query: string) =>
+    suggestion.items!({
+      query,
+      editor: null as never,
+      signal: undefined as never,
+    });
+  expect((await items("")).map(({ id }) => id)).toEqual([
+    ...scenes.slice(0, 50).map(({ id }) => id),
+    nested.id,
+    ...notes.slice(0, 19).map(({ id }) => id),
+  ]);
+  expect(await items("abc")).toEqual([
+    { kind: "scene", id: nested.id, name: nested.title, typeLabel: "note" },
+  ]);
+  expect(await items("資料20")).toMatchObject([{ id: "n20" }]);
+});
+
 describe("restoreSceneMentionChips", () => {
   beforeEach(() => {
     useTreeStore.setState({
@@ -71,6 +114,37 @@ describe("restoreSceneMentionChips", () => {
     });
     // plain text 側には `@出会いの場面` の文字列は残っていない (mention ノード化された)
     expect(plainTextSegments.join("")).not.toContain("@出会いの場面");
+    editor.destroy();
+  });
+
+  it("ノートの現在の題だけを場面と同じ chip に戻し、旧題・削除済み・フォルダは文字のまま残す", () => {
+    useTreeStore.setState({
+      nodes: [
+        { ...makeScene("note", "新しい題", "a0"), nodeType: "note" },
+        { ...makeScene("renamed", "変更後", "a1"), nodeType: "note" },
+        { ...makeScene("folder", "章", "a2"), nodeType: "folder" },
+      ],
+    });
+    const editor = makeEditor();
+    editor.commands.setContent("@新しい題 @旧題 @削除済み @章");
+    restoreSceneMentionChips(editor, ["note", "renamed", "deleted", "folder"]);
+    const mentions: unknown[] = [];
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === "mention") mentions.push(node.attrs);
+    });
+    expect(mentions).toMatchObject([
+      { id: "note", label: "新しい題", kind: "scene" },
+    ]);
+    expect(editor.state.doc.textContent).toContain("@旧題 @削除済み @章");
+    editor.destroy();
+  });
+
+  it("ID と数の違う [mention] は人物などとの区別がつかないので置換しない", () => {
+    const editor = makeEditor();
+    editor.commands.setContent("[mention] と [mention]");
+    const before = editor.getJSON();
+    restoreSceneMentionChips(editor, ["s1"]);
+    expect(editor.getJSON()).toEqual(before);
     editor.destroy();
   });
 

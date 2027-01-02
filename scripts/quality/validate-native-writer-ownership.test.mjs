@@ -174,6 +174,66 @@ test("UPDATE の追加の許可は、表ごとの完全一致の path だけ", (
   );
 });
 
+test("場面の本文の投影値はツリーの表と指定の path にだけ書ける", () => {
+  const src = "src-tauri/crates/grimodex-db/src/";
+  const scene = src + "authorship_feed/scene.rs";
+  const allowed = (path) => isAllowedForWriter(path, "tree.node", "tree_nodes");
+  assert.ok(allowed(scene));
+  assert.ok(!isAllowedForWriter(scene, "codex.entry", "codex_entries"));
+  assert.ok(!allowed(src + "scene.rs"));
+  assert.ok(allowed(src + "scene_body.rs"));
+  assert.ok(allowed(src + "domain_writes.rs"));
+});
+
+test("Codex の投影値の書込みは本体の表と指定の path だけ", () => {
+  const src = "src-tauri/crates/grimodex-db/src/";
+  const entry = src + "authorship_feed/codex_entry.rs";
+  assert.ok(isAllowedForWriter(entry, "codex.entry", "codex_entries"));
+  assert.ok(!isAllowedForWriter(entry, "codex.phase", "codex_entry_phases"));
+  assert.ok(
+    !isAllowedForWriter(src + "codex_entry.rs", "codex.entry", "codex_entries"),
+  );
+});
+
+test("詳細の投影値の書込みは値の表と指定の path だけ", () => {
+  const src = "src-tauri/crates/grimodex-db/src/";
+  const detail = src + "authorship_feed/base_detail.rs";
+  const allowed = (path) =>
+    isAllowedForWriter(path, "codex.detail", "codex_detail_values");
+  assert.ok(allowed(detail));
+  assert.ok(!allowed(src + "base_detail.rs"));
+  assert.ok(!isAllowedForWriter(detail, "codex.entry", "codex_entries"));
+  assert.ok(
+    !isAllowedForWriter(detail, "codex.phase", "codex_phase_detail_overrides"),
+  );
+  assert.ok(allowed(src + "codex_writes.rs"));
+  assert.ok(allowed(src + "agent_writes.rs"));
+  assert.ok(allowed(src + "domain_writes.rs"));
+});
+
+test("段階の投影値の書込みは段階の表と指定の path だけ", () => {
+  const src = "src-tauri/crates/grimodex-db/src/";
+  const phase = src + "authorship_feed/phase.rs";
+  assert.ok(isAllowedForWriter(phase, "codex.phase", "codex_entry_phases"));
+  assert.ok(!isAllowedForWriter(phase, "codex.entry", "codex_entries"));
+  assert.ok(
+    !isAllowedForWriter(phase, "codex.phase", "codex_phase_detail_overrides"),
+  );
+  assert.ok(
+    !isAllowedForWriter(src + "phase.rs", "codex.phase", "codex_entry_phases"),
+  );
+});
+
+test("断片の投影値の書込みは断片の表と指定の path だけ", () => {
+  const src = "src-tauri/crates/grimodex-db/src/";
+  const snippet = src + "authorship_feed/snippet.rs";
+  const allowed = (path) => isAllowedForWriter(path, "snippet.entry", "snippets");
+  assert.ok(allowed(snippet));
+  assert.ok(!allowed(src + "snippet.rs"));
+  assert.ok(!isAllowedForWriter(snippet, "codex.entry", "codex_entries"));
+  assert.ok(allowed(src + "snippet_writes.rs"));
+});
+
 test("サンプルの作成の許可は、Phase の表の 1 path だけ", () => {
   const seed = "src-tauri/crates/grimodex-db/src/sample_seed.rs";
   assert.ok(isAllowedForWriter(seed, "codex.phase", "codex_entry_phases"));

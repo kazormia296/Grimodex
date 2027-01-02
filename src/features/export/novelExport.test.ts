@@ -108,10 +108,50 @@ describe("pmDocToNovelLines", () => {
     expect(lines).toEqual(["・項目1", "・項目2"]);
   });
 
-  it("空 doc / 壊れた JSON は空配列", () => {
+  it("空の本文は空配列", () => {
     expect(pmDocToNovelLines("{}")).toEqual([]);
+    expect(pmDocToNovelLines("")).toEqual([]);
     expect(pmDocToNovelLines(undefined)).toEqual([]);
-    expect(pmDocToNovelLines("not json")).toEqual([]);
+  });
+
+  it.each(["not json", "null", '{"type":"paragraph"}', "[]"])(
+    "doc の JSON でない本文は、空配列にせず投げる: %s",
+    (body) => {
+      expect(() => pmDocToNovelLines(body)).toThrow();
+    },
+  );
+});
+
+describe("generateNovelExport — 読めない本文", () => {
+  const input = {
+    title: "作品名",
+    outline: "",
+    aiInstructions: "",
+    codexEntries: [],
+    sceneIds: ["s1", "s2"],
+  };
+
+  it.each(["not json", '{"name":"x"}', '{"type":"doc","content":[null]}'])(
+    "場面の本文が読めない時は、場面の id を持つ例外で止める: %s",
+    (body) => {
+      expect(() =>
+        generateNovelExport({
+          ...input,
+          sceneDocs: [doc(para(text("一"))), body],
+        }),
+      ).toThrow(expect.objectContaining({ sceneId: "s2" }));
+    },
+  );
+
+  it("Codex の本文が JSON でない時は、概要を説明にする", () => {
+    const out = generateNovelExport({
+      ...input,
+      sceneDocs: [],
+      codexEntries: [
+        { name: "城", aliases: [], contentJson: "平文の本文", summary: "概要" },
+      ],
+    });
+    expect(out.split(NOVEL_SECTION_SEP)[4]).toContain("城<|entry|>[概要]");
   });
 });
 
@@ -270,6 +310,31 @@ describe("generateNovelExport", () => {
     expect(out.split(NOVEL_SECTION_SEP)[4]).toBe(
       "a<|entry|>[概要]<|entry|>b<|entry|><|entry|>",
     );
+  });
+
+  it.each([
+    ["未入力", "{}", "SUMMARY-ONLY"],
+    ["本文を消した空段落", doc(para()), "SUMMARY-ONLY"],
+    ["空白と改行のみ", doc(para(text("　 ")), para()), "SUMMARY-ONLY"],
+    [
+      "空行を含む本文",
+      doc(para(text("前")), para(), para(text("後"))),
+      "前\n\n後",
+    ],
+  ])(".novel 往復で Codex の説明を保つ（%s）", (_, contentJson, expected) => {
+    const out = generateNovelExport({
+      ...baseInput,
+      codexEntries: [
+        {
+          name: "A",
+          aliases: [],
+          contentJson,
+          summary: summaryDocFromPlain("SUMMARY-ONLY"),
+        },
+      ],
+    });
+    const plan = buildNovelImportPlan(parseNovelFile(out).novel, "Test");
+    expect(plan.codexDrafts[0]?.description).toBe(expected);
   });
 
   it("概要の文書を charBook の平文の説明に使い、空文書は囲まない", () => {

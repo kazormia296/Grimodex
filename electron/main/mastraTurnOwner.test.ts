@@ -3,6 +3,8 @@ import { deferred, type Deferred } from "../test-fixtures/deferred.js";
 // runtime here is a stand-in that makes the adapter's calls in the adapter's
 // order (begin, dispatched, send, complete or fail) against Main's real audit
 // sink; the real Agent and the third bundle are in `mastra/agentRuntime.bundle.test.ts`.
+import { createAgentToolLoop } from "../shared/agentEventReads.js";
+import type { MastraAgentWriteToolName } from "../shared/mastraAgentTurnWire.js";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
@@ -18,6 +20,15 @@ import {
 } from "vitest";
 
 const writeCalls = vi.hoisted(() => ({ open: 0, start: 0 }));
+/** AI が詳細を読んだ事にする出来事とその版。 */
+const readEvents = vi.hoisted(() => new Map<string, number>());
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
+
 vi.mock("./agentWriteTicket.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./agentWriteTicket.js")>();
   return {
@@ -85,6 +96,8 @@ vi.mock("./events.js", async (importOriginal) => {
 });
 
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
+import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
+import { CHRONICLE_EVENT_DATE_REQUIRED } from "../shared/chronicleEventDate.js";
 import type { M4ReadToolName } from "../shared/agentReadToolDefinitions.js";
 import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
@@ -105,6 +118,7 @@ import {
   agentAuthorityRequestId,
   agentAuthorityStagingIdFor,
   consumeAndBindAgentAuthorityCapability,
+  isAgentAuthorityGrantCurrent,
   issueAgentAuthorityCapabilitiesForSender,
 } from "./ipc.js";
 import {
@@ -124,6 +138,7 @@ import type {
   MastraAgentTurnStartResult,
   MastraAgentTurnQuestionPayload,
   MastraAgentTurnQuestionToolName,
+  MastraAgentTurnScreenRequestName,
   MastraAgentTurnUiToolResult,
 } from "../shared/mastraAgentTurnWire.js";
 import {
@@ -132,6 +147,7 @@ import {
   MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
   parseMastraAgentTurnLoopResult,
   parseMastraAgentTurnStartResult,
+  RESERVE_REPLY_ROW,
 } from "../shared/mastraAgentTurnWire.js";
 import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
@@ -140,6 +156,10 @@ import {
 import * as turnEvents from "./mastraAgentTurnEvents.js";
 import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
+import {
+  createRecordingAudit,
+  summaryMemoryFixture,
+} from "./mastra/agentModel.testSupport.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { createMastraWriteToolDefinitions } from "../shared/mastraWriteToolDefinitions.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
@@ -156,6 +176,7 @@ import type {
   MastraSummaryRoleInput,
 } from "./mastra/agentRuntime.js";
 import type {
+  AgentRoute,
   AgentAuditRequest,
   AgentWireArgs,
   AgentWireResponse,
@@ -210,6 +231,38 @@ const PROJECT_ID = "project-1";
 const CHAT_POLICY_SQL = "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1";
 const FULL_AI_POLICY_JSON =
   '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}';
+
+// 真偽は semanticRecall の on・off。名前は、その設定だけを on にする。
+// "unset" は設定が読めない（空の応答）、"invalid" は壊れた JSON。
+function memorySettings(
+  enabled:
+    | boolean
+    | "off"
+    | "workingMemory"
+    | "observationalMemory"
+    | "semanticRecall"
+    | "unset"
+    | "invalid",
+) {
+  return {
+    authorMemorySettingsGet: async () => {
+      if (enabled === "unset") return "null";
+      if (enabled === "invalid") return "{not json";
+      const on =
+        enabled === true
+          ? "semanticRecall"
+          : enabled === false || enabled === "off"
+            ? undefined
+            : enabled;
+      return JSON.stringify({
+        semanticRecall: on === "semanticRecall",
+        workingMemory: on === "workingMemory",
+        observationalMemory: on === "observationalMemory",
+        memoryModel: "",
+      });
+    },
+  };
+}
 
 function memoryStepMocks(sdkMessageId: string) {
   const receipt = async ({ runId, stepNumber }: MemoryStepRead) =>
@@ -357,6 +410,7 @@ function harness(
         NapiBackendLike,
         | "sessionWorkMain"
         | "agentForeshadowCreate"
+        | "agentForeshadowUpdate"
         | "agentCodexUpdate"
         | "agentEventCreate"
         | "agentEventUpdate"
@@ -453,6 +507,7 @@ function harness(
       nativeSends.push(hold);
       return hold.promise;
     },
+    abortChatStream: async () => true,
     ...overrides.nativeReadMethods,
     ...overrides.nativeWriterMethods,
     ...overrides.nativeMemoryMethods,
@@ -639,6 +694,7 @@ async function startPendingUiQuestion(
   args: Readonly<Record<string, unknown>> = {},
   ownerOverrides: Partial<Omit<MastraTurnOwnerOptions, "loadReadBindings">> & {
     policyDbExecute?: NapiBackendLike["dbExecute"];
+    nativeWriterMethods?: Pick<NapiBackendLike, "sessionWorkMain">;
   } = {},
 ): Promise<{
   readonly h: Harness;
@@ -693,8 +749,33 @@ async function startPendingUiQuestion(
   };
 }
 
+/** 画面の代わりに、出典に使う返答の行の依頼へ「用意できた」と答える。 */
+async function acceptReplyRow(
+  h: Harness,
+  context: MastraTurnInvokeContext,
+): Promise<void> {
+  await flush();
+  const { requestId, toolCallId, toolName } = questionDeliveries.at(
+    -1,
+  )![2] as MastraAgentTurnQuestionPayload;
+  expect(toolName).toBe(RESERVE_REPLY_ROW);
+  await h.owner.answer(context, {
+    requestId,
+    result: {
+      toolCallId,
+      name: toolName,
+      content: null,
+      summary: "",
+      tokensUsed: 0,
+    },
+  });
+}
+
 async function startAdapterPendingUiTool(
-  toolName: MastraAgentTurnQuestionToolName,
+  toolName: Exclude<
+    MastraAgentTurnQuestionToolName,
+    MastraAgentTurnScreenRequestName
+  >,
   args: Readonly<Record<string, unknown>>,
   loop: Partial<MastraAgentTurnStartRequest["loop"]> = {},
   toolContext: Record<string, unknown> = {},
@@ -1029,6 +1110,7 @@ async function bindReads(
     tokenizer: createPerCodePointTokenizer(),
     toolDefinitions: tools.map((name) => ({ name, description: name })),
     resultTokenCap: 500,
+    eventReads: createAgentToolLoop(),
   });
 }
 
@@ -1196,11 +1278,11 @@ describe("Mastra の回の記録", () => {
         backend,
         identity as never,
         defer &&
-          ((publish) =>
+          ((publish, id) =>
             defer(() => {
               activate();
               publish();
-            })),
+            }, id)),
         { issuer: "mastra" },
       ),
     );
@@ -1509,6 +1591,42 @@ describe("Mastra の回の記録", () => {
     },
   );
 
+  it.each(["成功", "失敗", "結果不明"] as const)(
+    "同じ応答の後の読みの前に、書込みの%sの後でも年表の控えを捨てる",
+    async (outcome) => {
+      const clear = vi.fn();
+      const cleared: number[] = [];
+      const read = vi.fn(async () => {
+        cleared.push(clear.mock.calls.length);
+        return { text: "read", summary: "read", tokensUsed: 1 };
+      });
+      const response = tools(readName, writeName);
+      const again = { ...response.blocks[0]!, id: "read-again" };
+      const h = writes(recording().runRecording, {
+        responses: [{ ...response, blocks: [...response.blocks, again] }],
+        nativeWriterMethods: {
+          agentForeshadowCreate: async () => {
+            if (outcome === "失敗") throw new Error("write failed");
+            if (outcome === "結果不明") return "broken";
+            return JSON.stringify({ entityId: "clue", undoJournalId: "undo" });
+          },
+        },
+        loadReadBindings: async () =>
+          ({
+            createTurnReadBindings: async () => ({
+              clear,
+              bindings: [
+                { name: readName, description: "read", execute: read },
+              ],
+            }),
+          }) as never,
+      });
+      completed(await h.owner.start(h.newContext().context, h.request));
+      expect(cleared).toHaveLength(2);
+      expect(cleared[1]!).toBeGreaterThan(cleared[0]!);
+    },
+  );
+
   it("残りの回で宣言外の書換えが返っても実行せず、次の送信も読み取りだけにする", async () => {
     const { runRecording } = busyRecording(prior);
     const h = writes(runRecording);
@@ -1786,7 +1904,7 @@ describe("Mastra の回の記録", () => {
     },
   );
 
-  it("計画の有効な回は記録開始後に一度だけ古い承認待ちを閉じ、初回送信はその完了を待つ", async () => {
+  it("計画の有効な回は記録開始後に一度だけ古い承認待ちと回答待ちを閉じ、初回送信はその完了を待つ", async () => {
     const { runRecording, recorder } = recording();
     const pending = deferred<string>();
     const sessionWorkMain = vi.fn(() => pending.promise);
@@ -1813,7 +1931,220 @@ describe("Mastra の回の記録", () => {
     pending.resolve("1");
     completed(await result);
     expect(h.sends).toHaveLength(2);
-    expect(sessionWorkMain).toHaveBeenCalledOnce();
+    expect(sessionWorkMain).toHaveBeenCalledTimes(2);
+    expect(sessionWorkMain).toHaveBeenNthCalledWith(2, {
+      op: "resolve_pending_answer_links",
+      projectId: request.projectId,
+      chatSessionId: request.chatSessionId,
+    });
+  });
+
+  function questionPlan(write = async () => '"recorded"') {
+    const scope = { projectId: PROJECT_ID, chatSessionId: `session-${TURN_A}` };
+    const sessionWorkMain = vi.fn(async (input: unknown) => {
+      const { op } = input as { op: string };
+      if (op === "proposal_candidate") return '{"taskId":"task"}';
+      if (op === "record_task_link") return write();
+      return "0";
+    });
+    return {
+      options: {
+        runRecording: recording().runRecording,
+        sessionPlanToolsOpen: true,
+        nativeWriterMethods: { sessionWorkMain },
+      },
+      sessionWorkMain,
+      expectLinks(h: Harness, ...outcomes: string[]) {
+        const { executionId } = h.sends[0]!.args.auditContext;
+        expect(sessionWorkMain.mock.calls.map(([input]) => input)).toEqual([
+          { ...scope, op: "resolve_stale_approval_links" },
+          { ...scope, op: "resolve_pending_answer_links" },
+          { ...scope, op: "proposal_candidate" },
+          ...outcomes.map((outcome) => ({
+            ...scope,
+            op: "record_task_link",
+            taskId: "task",
+            kind: "tool_call",
+            refId: `${executionId}:${UI_TOOL_CALL_ID}`,
+            effect: "ui",
+            outcome,
+          })),
+        ]);
+      },
+    };
+  }
+
+  it.each(["回答", "閉じる", "期限切れ", "停止", "拒否"])(
+    "回答待ちの質問だけを更新する: %s",
+    async (end) => {
+      vi.useFakeTimers();
+      const plan = questionPlan();
+      const { h, context, start, question } = await startPendingUiQuestion(
+        "ask_user",
+        ASK_USER_ARGS,
+        plan.options,
+      );
+      plan.expectLinks(h, "pending_answer");
+      const answer = answerForQuestion(question);
+      if (end === "期限切れ") {
+        await vi.advanceTimersByTimeAsync(
+          MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
+        );
+      } else if (end === "停止") {
+        h.owner.cancel(context, { turnId: TURN_A });
+      } else {
+        const request =
+          end === "拒否"
+            ? {
+                requestId: question.requestId,
+                refusal: "authority-revoked" as const,
+              }
+            : end === "閉じる"
+              ? {
+                  ...answer,
+                  result: {
+                    ...answer.result,
+                    content: { answers: [], dismissed: true },
+                  },
+                }
+              : answer;
+        expect(await h.owner.answer(context, request)).toMatchObject({
+          status: "accepted",
+        });
+      }
+      await start;
+      expect(await h.owner.answer(context, answer)).toMatchObject({
+        status: "refused",
+      });
+      plan.expectLinks(
+        h,
+        "pending_answer",
+        end === "回答" ? "confirmed" : "failed",
+      );
+    },
+  );
+
+  it("同じ toolCallId の質問が次の応答で来ても、別の質問として記録する", async () => {
+    const plan = questionPlan();
+    const h: Harness = harness({
+      ...plan.options,
+      sendQuestion: (_senderId, question) => {
+        queueMicrotask(
+          () => void h.owner.answer(context, answerForQuestion(question)),
+        );
+        return true;
+      },
+      runTurn: async (input) => {
+        for (const sendIndex of [0, 1]) {
+          await sendPreparedRequest(input, auditRequestFor(input), sendIndex);
+          await h.owner.requestUiTool(
+            TURN_A,
+            "hermes-0",
+            "ask_user",
+            ASK_USER_ARGS,
+          );
+        }
+      },
+    });
+    const { context } = h.newContext();
+    await h.owner.start(context, startRequest(TURN_A));
+    await flush();
+    const [first, second] = h.sends.map(
+      ({ args }) => `${args.auditContext.executionId}:hermes-0`,
+    );
+    expect(first).not.toBe(second);
+    const links = plan.sessionWorkMain.mock.calls
+      .map(([input]) => input as { op: string; refId: string; outcome: string })
+      .filter(({ op }) => op === "record_task_link")
+      .map(({ refId, outcome }) => [refId, outcome]);
+    expect(links).toHaveLength(4);
+    expect(links).toEqual(
+      expect.arrayContaining([
+        [first, "pending_answer"],
+        [first, "confirmed"],
+        [second, "pending_answer"],
+        [second, "confirmed"],
+      ]),
+    );
+  });
+
+  it("質問の表示中に作業場を切り替えると、失敗の記録が終わるまで待つ", async () => {
+    const failing = deferred<string>();
+    const write = vi
+      .fn(() => failing.promise)
+      .mockResolvedValueOnce('"recorded"');
+    const plan = questionPlan(write);
+    const { h, start } = await startPendingUiQuestion(
+      "ask_user",
+      ASK_USER_ARGS,
+      plan.options,
+    );
+    plan.expectLinks(h, "pending_answer");
+    const switching = h.owner.quiesceForWorkspaceSwitch();
+    const switched = vi.fn();
+    void switching.then(switched);
+    try {
+      await expect(start).rejects.toThrow("ABORTED: workspace-switch");
+      await flush();
+      plan.expectLinks(h, "pending_answer", "failed");
+      expect(switched).not.toHaveBeenCalled();
+    } finally {
+      failing.resolve('"recorded"');
+      await (await switching).resume(false);
+    }
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("質問を送れなければ回答待ちを作らずその質問だけ失敗にする", async () => {
+    const plan = questionPlan();
+    const h = harness({
+      ...plan.options,
+      sendQuestion: () => false,
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        await h.owner.requestUiTool(
+          TURN_A,
+          UI_TOOL_CALL_ID,
+          "ask_user",
+          ASK_USER_ARGS,
+        );
+      },
+    });
+    await expect(
+      h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    ).rejects.toThrow("MASTRA_AGENT_TURN_QUESTION_DELIVERY_FAILED");
+    plan.expectLinks(h, "failed");
+  });
+
+  it("回答待ちの記録が遅れて失敗しても質問を送り回答を採用する", async () => {
+    const writing = deferred<string>();
+    const plan = questionPlan(() => writing.promise);
+    const { h, context, pending, start, question } =
+      await startPendingUiQuestion("ask_user", ASK_USER_ARGS, plan.options);
+    const answer = answerForQuestion(question);
+    expect(await h.owner.answer(context, answer)).toMatchObject({
+      status: "accepted",
+    });
+    await expect(pending).resolves.toEqual(answer.result);
+    plan.expectLinks(h, "pending_answer");
+    writing.reject(new Error("private native detail"));
+    await start;
+    await flush();
+    expect(h.logs.join(" ")).not.toContain("private native detail");
+    expect(h.logs.join(" ")).toContain("QUESTION_LINK");
+  });
+
+  it("回答待ちの片付けに失敗しても初回送信を続ける", async () => {
+    const plan = questionPlan();
+    plan.sessionWorkMain
+      .mockResolvedValueOnce("0")
+      .mockRejectedValueOnce(new Error());
+    const h = harness(plan.options);
+    completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+    expect(h.sends).toHaveLength(1);
+    expect(h.logs.join(" ")).toContain("QUESTION_LINK");
   });
 
   it("計画の片付け中の切替は Native の完了を待ち、元の回は送信しない", async () => {
@@ -1892,8 +2223,116 @@ describe("Mastra の回の記録", () => {
     );
   });
 
+  it.each([
+    "off",
+    "workingMemory",
+    "observationalMemory",
+    "semanticRecall",
+  ] as const)(
+    "記憶設定から台帳に引数を残せる回を決める（%s）",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls[0]![0]).toMatchObject({
+        mastraMemoryTurn: true,
+        mastraMemoryEnabled: setting !== "off",
+      });
+    },
+  );
+
+  it.each([
+    "off",
+    "workingMemory",
+    "observationalMemory",
+    "semanticRecall",
+  ] as const)(
+    "memoryOwner が無い回は、どの記憶の設定でも承認の引数を台帳に残さない（%s）",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls.length).toBeGreaterThan(0);
+      for (const [input] of recorder.start.mock.calls) {
+        expect(input).toMatchObject({
+          mastraMemoryTurn: true,
+          mastraMemoryEnabled: false,
+        });
+      }
+    },
+  );
+
+  it.each(["unset", "invalid"] as const)(
+    "記憶の設定が読めない（%s）回は、記憶なしとして開始に false を渡す",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        memoryRunRecorder: { resolveMastraMemoryRun: () => recorded.runId },
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls.length).toBeGreaterThan(0);
+      for (const [input] of recorder.start.mock.calls) {
+        expect(input).toMatchObject({ mastraMemoryEnabled: false });
+      }
+    },
+  );
+
+  it.each(["off", "semanticRecall"] as const)(
+    "memoryOwner がある回（memoryRunId あり）の開始にも、記憶の設定を渡す（%s）",
+    async (setting) => {
+      const { runRecording, recorder } = recording();
+      const h = harness({
+        runRecording,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        memoryRunRecorder: { resolveMastraMemoryRun: () => recorded.runId },
+        nativeMemoryMethods: memorySettings(setting),
+      });
+      completed(
+        await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+      );
+      expect(recorder.start.mock.calls.length).toBeGreaterThan(0);
+      for (const [input] of recorder.start.mock.calls) {
+        expect(input).toMatchObject({
+          mastraMemoryTurn: true,
+          mastraMemoryEnabled: setting !== "off",
+        });
+      }
+    },
+  );
+
+  it("記憶がすべて無効なら開始済みの回でも段を書かない", async () => {
+    const h = harness({
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      memoryRunRecorder: admittedMemoryRun,
+      nativeMemoryMethods: memorySettings(false),
+      beforeModel: async (input) => {
+        expect(input.memory).toBeDefined();
+        expect(input.memory).not.toHaveProperty("durableRun");
+      },
+    });
+    completed(
+      await h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    );
+  });
+
   it.each([true, false])(
-    "メモリと同じ記録器では登録後から回を照合し、段は渡さない（継続: %s）",
+    "メモリと同じ記録器で設定を読めなければ回を照合し、段は渡さない（継続: %s）",
     async (live) => {
       const { runRecording, recorder } = recording();
       let current: string | undefined;
@@ -1932,6 +2371,41 @@ describe("Mastra の回の記録", () => {
     },
   );
 
+  it.each([true, false])(
+    "記録器が開始した回でだけ起点を渡し、設定が全て off なら段も作らない（記憶: %s）",
+    async (enabled) => {
+      const { runRecording, recorder } = recording();
+      const request = startRequest(TURN_A);
+      const memoryRunRecorder = Object.assign(recorder, {
+        resolveMastraMemoryRun: vi.fn(() => recorded.runId),
+      });
+      const h = harness({
+        runRecording: { ...runRecording, memoryRunRecorder },
+        memoryRunRecorder: admittedMemoryRun,
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        nativeMemoryMethods: memorySettings(enabled),
+        beforeModel: async ({ memory }) => {
+          expect(memory?.getSaveRun?.()?.runId).toBe(recorded.runId);
+          if (enabled) expect(memory?.durableRun?.runId).toBe(recorded.runId);
+          else expect(memory).not.toHaveProperty("durableRun");
+        },
+      });
+      completed(await h.owner.start(h.newContext().context, request));
+      expect(recorder.start).toHaveBeenCalledOnce();
+      expect(memoryRunRecorder.resolveMastraMemoryRun).toHaveBeenCalled();
+      const [start] = recorder.start.mock.calls[0]!;
+      if (!enabled) expect(start).not.toHaveProperty("mastraOrigin");
+      else
+        expect(start.mastraOrigin).toEqual({
+          request: "Continue.",
+          activeSceneId: "scene-1",
+          effectiveSceneId: "scene-1",
+          language: "ja",
+          limits: { tokenBudget: 2000, maxToolCalls: 10, maxUserQuestions: 8 },
+        });
+    },
+  );
+
   it("初回の送信の設定から接続先を解決し、応答の記録後にだけ有効化する", async () => {
     const { runRecording, recorder } = recording();
     const settings = vi
@@ -1953,6 +2427,7 @@ describe("Mastra の回の記録", () => {
       expect(recorder.recordResponse).toHaveBeenCalledOnce(),
     );
     expect(h.issue).not.toHaveBeenCalled();
+    expect(h.read).not.toHaveBeenCalled();
     pending.resolve("recorded");
     completed(await result);
     expect(h.sends).toHaveLength(2);
@@ -1972,6 +2447,7 @@ describe("Mastra の回の記録", () => {
       model: first.args.model,
       toolUses: [
         { id: "call-0", name: writeName, input: { title: "fixture-0" } },
+        { id: "call-1", name: readName, input: { title: "fixture-1" } },
       ],
     });
     expect(recorder.recordResponse.mock.calls[1]![0].toolUses).toEqual([]);
@@ -2023,6 +2499,41 @@ describe("Mastra の回の記録", () => {
       expect(result.loopResult?.finalText).toBe("ok");
     },
   );
+
+  it("読みだけの応答を記録できなくても読みは許し、次の応答の書込みは断る", async () => {
+    const { runRecording, recorder } = recording();
+    recorder.recordResponse.mockResolvedValueOnce("marked_not_resumable");
+    const h = writes(runRecording, {
+      responses: [tools(readName), tools(writeName)],
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, h.request),
+    );
+    expect(recorder.recordResponse).toHaveBeenCalledOnce();
+    expect(recorder.recordResponse.mock.calls[0]![0].toolUses).toMatchObject([
+      { id: "call-0", name: readName },
+    ]);
+    expect(h.read).toHaveBeenCalledOnce();
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(h.write).not.toHaveBeenCalled();
+    expect(
+      result.loopResult?.toolCallRecords.map((r) => r.resultSummary),
+    ).toEqual(["read", registry.MASTRA_WRITE_REFUSED_SUMMARY]);
+  });
+
+  it("引数を読めなかった事を、台帳の記録に伝える", async () => {
+    const { runRecording, recorder } = recording();
+    const reply = tools(readName, readName);
+    Object.assign(reply.blocks[0]!, { input: {}, inputUnreadable: true });
+    const h = writes(runRecording, { responses: [reply] });
+    completed(await h.owner.start(h.newContext().context, h.request));
+    const { toolUses } = recorder.recordResponse.mock.calls[0]![0];
+    expect(toolUses).toMatchObject([
+      { id: "call-0", input: {}, inputUnreadable: true },
+      { id: "call-1", input: { title: "fixture-1" } },
+    ]);
+    expect(toolUses[1]!.inputUnreadable).toBeUndefined();
+  });
 
   it("応答の記録が失敗した後は発行済みの札も照会・消費しない", async () => {
     const { runRecording, recorder } = recording();
@@ -2867,9 +3378,13 @@ describe("reply text progress", () => {
     });
   });
 
-  it.each([false, true])(
+  it.each([
+    ["なし", null, "execution.succeeded"],
+    ["あり", "stopped", "execution.cancelled"],
+    ["あり、応答は最後まで届く", "end_turn", "execution.succeeded"],
+  ] as const)(
     "Agent オフは回の中で Native の逐次通知を受ける（停止=%s）",
-    async (stop) => {
+    async (_, stop, terminal) => {
       const abortChatStream = vi.fn(async () => true);
       const started = deferred<AgentWireArgs & { streamId: string }>();
       const settled = deferred<void>();
@@ -2921,7 +3436,7 @@ describe("reply text progress", () => {
       expect(h.owner.slotsInUse()).toBe(1);
       h.owner.handleBackendEvent("chat:stream-done", {
         streamId,
-        stop_reason: stop ? "stopped" : "end_turn",
+        stop_reason: stop ?? "end_turn",
       });
       if (stop)
         await expect(turn).rejects.toThrow("MASTRA_AGENT_TURN_CANCELLED");
@@ -2931,7 +3446,48 @@ describe("reply text progress", () => {
         stop ? ["甲"] : ["甲", "乙"],
       );
       expect(h.sends).toEqual([]);
-      expect(h.terminalsOf()).toHaveLength(1);
+      expect(h.terminalsOf().map(({ eventType }) => eventType)).toEqual([
+        terminal,
+      ]);
+      if (terminal === "execution.succeeded") {
+        const [received] = h.appended
+          .flatMap(({ events }) => events)
+          .filter(({ eventType }) => eventType === "response.completed");
+        expect(JSON.stringify(received!.payload)).toContain("甲乙");
+      }
+      expect(h.owner.slotsInUse()).toBe(0);
+    },
+  );
+
+  it.each([
+    [
+      "停止の印",
+      AI_REQUEST_STOPPED_BY_USER,
+      "execution.cancelled",
+      /MASTRA_AGENT_TURN_CANCELLED/,
+    ],
+    ["別の失敗", "provider 500", "execution.failed", /^provider 500$/],
+  ] as const)(
+    "Agent オフの停止の後に届いた失敗も、届いた物で監査に残す：%s",
+    async (_, failure, terminal, message) => {
+      const settled = deferred<void>();
+      const send = vi.fn(() => settled.promise);
+      const h = harness({
+        nativeMemoryMethods: { sendChatMessageStream: send },
+      });
+      const { context } = h.newContext();
+      const turn = h.owner.start(context, {
+        ...startRequest(TURN_A),
+        agentOff: true,
+      });
+      turn.catch(() => undefined);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      h.owner.cancel(context, { turnId: TURN_A });
+      settled.reject(new Error(failure));
+      await expect(turn).rejects.toThrow(message);
+      expect(h.terminalsOf().map(({ eventType }) => eventType)).toEqual([
+        terminal,
+      ]);
       expect(h.owner.slotsInUse()).toBe(0);
     },
   );
@@ -3034,6 +3590,7 @@ describe("reply text progress", () => {
       const h = harness({ native: "hold" });
       const { context } = h.newContext();
       const started = h.owner.start(context, startRequest(TURN_A));
+      started.catch(() => undefined);
       await flush();
       if (stop)
         expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
@@ -3042,10 +3599,16 @@ describe("reply text progress", () => {
       h.nativeSends[0]!.resolve(
         JSON.stringify(responseWith("end_turn", "partial")),
       );
-      expect(completed(await started).loopResult?.finalText).toBe("partial");
+      if (stop)
+        await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+      else
+        expect(completed(await started).loopResult?.finalText).toBe("partial");
       expect(replies().map(({ text }) => text)).toEqual(
         stop ? [] : ["partial"],
       );
+      expect(h.terminalsOf().map(({ eventType }) => eventType)).toEqual([
+        "execution.succeeded",
+      ]);
     }
   });
 
@@ -4491,11 +5054,11 @@ describe("M4 read bindings (T-b)", () => {
         name: "list_chapters",
         params: {},
         resultSummary: "1 nodes (parts/chapters/scenes)",
-        tokensUsed: chapterText.length,
+        tokensUsed: truncatedChapterText.length,
       },
     ]);
     expect(ownerLoop?.usage).toEqual({
-      totalTokens: chapterText.length,
+      totalTokens: truncatedChapterText.length,
       tokensIn: 12,
       tokensOut: 5,
       cost: 0.1 + 0.2,
@@ -4562,7 +5125,7 @@ describe("M4 read bindings (T-b)", () => {
         toolName: "list_chapters",
         totalCalls: 2,
         maxCalls: 10,
-        tokensUsed: chapterText.length,
+        tokensUsed: truncatedChapterText.length,
         tokenBudget,
       },
     ]);
@@ -4601,6 +5164,144 @@ describe("M4 read bindings (T-b)", () => {
         args.messages.filter((message) => message.role !== "system"),
       ),
     ).toEqual(legacy.sentMessages);
+  });
+
+  it("窓を超える時は結果を短くし、道具を閉じて答えさせる", async () => {
+    const read = (id: string) => ({
+      type: "tool_use" as const,
+      id,
+      name: "list_chapters",
+      input: {},
+    });
+    /** 道具を 3 件まとめて 2 回呼ぶ相手。3 回目に答える。 */
+    const run = async (contextWindow: number) => {
+      progressDeliveries.length = 0;
+      let declared: boolean | undefined;
+      const counted: string[] = [];
+      const h = harness({
+        responses: [
+          ...["a", "b"].map((step) => ({
+            blocks: [1, 2, 3].map((n) => read(`${step}-${n}`)),
+            stopReason: "tool_use",
+          })),
+          {
+            blocks: [{ type: "text", content: "Done." }],
+            stopReason: "end_turn",
+          },
+        ],
+        runTurn: async (input) => {
+          await driveCoreReadOwnerLoop(input, true);
+          declared = input.isToolDeclared?.("list_chapters");
+        },
+        readDbExecute: mainReadFixture("x".repeat(500)),
+        tokenizer: {
+          ...createPerCodePointTokenizer(),
+          countTokens(text: string) {
+            counted.push(text);
+            return Array.from(text).length;
+          },
+        },
+      });
+      const request = startRequest(TURN_A, { tools: ["list_chapters"] });
+      const result = completed(
+        await h.owner.start(h.newContext().context, {
+          ...request,
+          loop: { ...request.loop, contextWindow, tokenBudget: 100_000 },
+        }),
+      );
+      const sizes = progressDeliveries.flatMap(([, , payload]) => {
+        const { usage } = (
+          payload as { event: { usage?: { reservedTotalTokens?: number } } }
+        ).event;
+        return usage?.reservedTotalTokens ?? [];
+      });
+      const instructions = counted.filter(
+        (text) => text === request.loop.fallbackSystem,
+      );
+      return {
+        h,
+        loop: result.loopResult!,
+        sizes,
+        declared,
+        counts: instructions.length,
+      };
+    };
+    const whole = await run(1_000_000);
+    expect(whole.loop.stoppedReason).toBe("completed");
+    expect(whole.declared).toBe(true);
+    expect(whole.counts).toBeGreaterThan(0);
+    const needed = whole.sizes[2]!;
+    const messagesOf = ({ h }: typeof whole) => h.sends[2]!.args.messages;
+
+    const fits = await run(needed);
+    expect(fits.loop.stoppedReason).toBe("completed");
+    expect(messagesOf(fits)).toEqual(messagesOf(whole));
+
+    for (const missing of [1, 1_500]) {
+      const cut = await run(needed - missing);
+      expect(cut.loop.stoppedReason).toBe("limit_tokens");
+      expect(cut.declared).toBe(false);
+      // 数え直しでも、変わらない行は 1 回の送信につき 1 回だけ数える。
+      expect(cut.counts).toBe(whole.counts);
+      expect(cut.loop.toolCallRecords).toHaveLength(6);
+      expect(cut.sizes[2]).toBeLessThanOrEqual(needed - missing);
+      expect(messagesOf(cut).at(-1)).toMatchObject({
+        role: "user",
+        content: "tokens",
+      });
+      expect(messagesOf(cut)).toHaveLength(messagesOf(whole).length + 1);
+      expect(JSON.stringify(messagesOf(cut))).toContain("[truncated: ");
+    }
+  });
+
+  it("前の回の結果で窓を超える時は、最初の送信では短くするだけで、次の送信で道具を閉じる", async () => {
+    const sent: AgentAuditRequest[] = [];
+    const declared: (boolean | undefined)[] = [];
+    const h = harness({
+      runTurn: async (input) => {
+        const request = auditRequestFor(input, [
+          { role: "user", content: "First." },
+          {
+            role: "assistant",
+            content: "",
+            toolUses: [{ id: "old", name: "list_chapters", input: {} }],
+          },
+          {
+            role: "tool_result",
+            toolUseId: "old",
+            content: "x".repeat(20_000),
+            isError: false,
+          },
+          { role: "assistant", content: "Earlier." },
+          ...input.messages,
+        ]);
+        for (const sendIndex of [0, 1]) {
+          const { prepared } = await sendPreparedRequest(
+            input,
+            request,
+            sendIndex,
+          );
+          sent.push(prepared);
+          declared.push(input.isToolDeclared?.("list_chapters"));
+        }
+      },
+      readDbExecute: mainReadFixture("x"),
+    });
+    const request = startRequest(TURN_A, { tools: ["list_chapters"] });
+    const result = completed(
+      await h.owner.start(h.newContext().context, request),
+    );
+    expect(result.loopResult?.stoppedReason).toBe("limit_tokens");
+    expect(declared).toEqual([true, false]);
+    for (const { messages } of sent)
+      expect(
+        messages.find(({ role }) => role === "tool_result")?.content,
+      ).toContain("[truncated: ");
+    expect(sent[0]!.messages.at(-1)).toEqual(request.messages.at(-1));
+    expect(sent[1]!.messages.at(-1)).toMatchObject({
+      role: "user",
+      content: "tokens",
+    });
   });
 
   it("keeps selected binding order when UI and read tools are interleaved", async () => {
@@ -4852,6 +5553,133 @@ describe("M4 read bindings (T-b)", () => {
     expect(h.types()).toEqual([...audit, ...audit]);
   });
 
+  async function runWithCodexRead(verified: boolean) {
+    const request = startRequest(TURN_A, {
+      tools: [
+        "get_codex_entry",
+        "create_foreshadow",
+        "get_scene",
+        "delete_event",
+      ],
+    });
+    const { approval, begin } = approvalFixture();
+    const resolveRun = vi.spyOn(approval.recorder, "resolveRun");
+    const write = (id: string) => ({
+      type: "tool_use" as const,
+      id,
+      name: "create_foreshadow",
+      input: { title: id },
+    });
+    const writer = vi.fn(async () =>
+      JSON.stringify({ entityId: "clue", undoJournalId: "undo" }),
+    );
+    const issue = vi.fn<
+      NonNullable<MastraTurnOwnerOptions["issueWriteCapabilities"]>
+    >((sender, args, response, backend, identity, defer) =>
+      issueAgentAuthorityCapabilitiesForSender(
+        sender,
+        { ...args },
+        response,
+        backend,
+        identity as never,
+        defer,
+        { issuer: "mastra" },
+      ),
+    );
+    const execute = vi.fn(async () => ({
+      text: "read",
+      summary: "read",
+      tokensUsed: 1,
+      ...(verified && { exposure: [] }),
+    }));
+    const h = harness({
+      memoryOwner: new MemoryRuntimeOwner({
+        memoryResourceRead: async () => '{"id":"resource"}',
+        memoryThreadRead: async () =>
+          JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
+        memoryMessageRead: async () =>
+          '{"messages":[],"page":0,"perPage":10,"hasMore":false,"total":0}',
+        memoryMessageWrite: async ({ messages }: { messages: unknown[] }) =>
+          JSON.stringify({ messages }),
+        ...memoryStepMocks(request.chatMessageId),
+      } as unknown as NativeMemoryBackend),
+      memoryRunRecorder: admittedMemoryRun,
+      nativeMemoryMethods: memorySettings(true),
+      approval,
+      issueWriteCapabilities: issue,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      agentAuthorityRequestId,
+      nativeWriterMethods: { agentForeshadowCreate: writer },
+      responses: [
+        {
+          stopReason: "tool_use",
+          blocks: [
+            write("before"),
+            ...responseWith("tool_use", "", ["get_codex_entry"]).blocks,
+            write("after"),
+          ],
+        },
+        {
+          stopReason: "tool_use",
+          blocks: [
+            write("later"),
+            {
+              type: "tool_use",
+              id: "delete",
+              name: "delete_event",
+              input: { eventId: "event" },
+            },
+            ...responseWith("tool_use", "", ["get_scene"]).blocks,
+          ],
+        },
+        responseWith("end_turn", "done"),
+      ],
+      runTurn: async (input) => {
+        const { createMastraAgentRuntime } =
+          await import("./mastra/agentRuntime.js");
+        await createMastraAgentRuntime().runTurn({
+          ...input,
+          bindings: input.bindings?.map((binding) =>
+            binding.readOnly ? { ...binding, execute } : binding,
+          ),
+        });
+      },
+    });
+    const result = completed(
+      await h.owner.start(h.newContext().context, request),
+    );
+    expect(result.loopResult?.finalText).toBe("done");
+    expect(execute).toHaveBeenCalledTimes(2);
+    return { issue, writer, resolveRun, begin, approval };
+  }
+
+  it("版を返せない読みの後は、同じ応答の後続の許可を発行せず、次の応答の承認対象も observe しない", async () => {
+    const { issue, writer, resolveRun, begin, approval } =
+      await runWithCodexRead(false);
+    expect(issue).toHaveBeenCalledOnce();
+    expect(writer).toHaveBeenCalledOnce();
+    const reply = (await issue.mock.results[0]!.value) as AgentWireResponse;
+    const after = reply.agentAuthorityCapabilities!.after!;
+    expect(
+      isAgentAuthorityGrantCurrent(
+        after,
+        issue.mock.calls[0]![0],
+        PROJECT_ID,
+        "after",
+        "create_foreshadow",
+      ),
+    ).toBe(false);
+    expect(resolveRun).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(approval.recorder.openApproval).not.toHaveBeenCalled();
+  });
+
+  it("露出なしを確認できた時は後続の許可を発行し、次の応答の承認対象を observe する", async () => {
+    const { writer, resolveRun } = await runWithCodexRead(true);
+    expect(writer).toHaveBeenCalledTimes(3);
+    expect(resolveRun).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { durable: true, stopReason: "tool_use" },
     { durable: false, stopReason: "tool_use" },
@@ -4865,6 +5693,8 @@ describe("M4 read bindings (T-b)", () => {
         loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
       });
       const steps = memoryStepMocks(request.chatMessageId);
+      // 予算の 25% で切った結果は、段の控えにも切った後の長さで数える。
+      const cut = `${"r".repeat(500)}...[truncated: 元 600 tokens]`;
       const memoryMessageWrite = vi.fn(
         async ({
           messages,
@@ -4882,9 +5712,9 @@ describe("M4 read bindings (T-b)", () => {
         ...steps,
       } as unknown as NativeMemoryBackend);
       const execute = vi.fn(async () => ({
-        text: "result",
+        text: "r".repeat(600),
         summary: "result",
-        tokensUsed: 1,
+        tokensUsed: 600,
       }));
       const reply = responseWith(
         stopReason,
@@ -4893,9 +5723,8 @@ describe("M4 read bindings (T-b)", () => {
       );
       const h = harness({
         memoryOwner,
-        ...(durable
-          ? { memoryRunRecorder: admittedMemoryRun }
-          : { runRecording: recording().runRecording }),
+        memoryRunRecorder: admittedMemoryRun,
+        nativeMemoryMethods: memorySettings(durable),
         responses: [responseWith("tool_use", "", ["get_scene"]), reply],
         runTurn: async (input) => {
           expect(Boolean(input.memory?.durableRun)).toBe(durable);
@@ -4927,6 +5756,18 @@ describe("M4 read bindings (T-b)", () => {
       expect(execute).toHaveBeenCalledOnce();
       for (const method of Object.values(steps))
         expect(method).toHaveBeenCalledTimes(durable ? 1 : 0);
+      if (durable) {
+        expect(steps.memoryStepOpen).toHaveBeenCalledWith(
+          expect.objectContaining({
+            counts: { tokensUsed: 0, limitNoticeSend: null },
+          }),
+        );
+        expect(steps.memoryStepFill).toHaveBeenCalledWith(
+          expect.objectContaining({
+            counts: { tokensUsed: cut.length, limitNoticeSend: 2 },
+          }),
+        );
+      }
       expect(memoryMessageWrite).toHaveBeenCalledOnce();
       const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
       const parts = messages.flatMap(({ role, content }) =>
@@ -4935,7 +5776,7 @@ describe("M4 read bindings (T-b)", () => {
       expect(parts).toMatchObject([
         {
           type: "tool-invocation",
-          toolInvocation: { state: "result", result: "result" },
+          toolInvocation: { state: "result", result: cut },
         },
         { type: "step-start" },
         { type: "text", text: "final reply" },
@@ -4964,6 +5805,7 @@ describe("M4 read bindings (T-b)", () => {
         memoryMessageWrite,
       } as unknown as NativeMemoryBackend),
       memoryRunRecorder: admittedMemoryRun,
+      nativeMemoryMethods: memorySettings(true),
       responses: [responseWith("tool_use", "", ["get_scene"]), reply],
       runTurn: async (input) => {
         const { createMastraAgentRuntime } =
@@ -5059,10 +5901,44 @@ describe("M4 read bindings (T-b)", () => {
         tools: ["get_scene"],
         loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
       });
-      type SavedMessage = { content: { parts: { type: string }[] } };
-      let history: SavedMessage[] = [];
+      type SavedMessage = {
+        id: string;
+        content: { parts: { type: string }[] };
+      };
+      const history: SavedMessage[] = [];
       const steps = memoryStepMocks(request.chatMessageId);
+      // 保存した行を次の回に送るのは、要約が働く回。
+      const {
+        provider,
+        model,
+        endpointId,
+        apiVariant,
+        expectedOllamaEndpoint,
+      } = request.route;
+      const summaryRoute: AgentRoute = {
+        provider,
+        model,
+        endpointId,
+        apiVariant,
+        expectedOllamaEndpoint,
+        thinking: null,
+        effort: null,
+        reasoningEnabled: null,
+        reasoningEffort: null,
+        webSearch: null,
+      };
+      const { summary, backend: observations } = summaryMemoryFixture({
+        route: summaryRoute,
+        audit: createRecordingAudit({
+          expectedWorkspacePath: "/fixture",
+          projectId: request.projectId,
+          operationId: request.turnId,
+          parentExecutionId: null,
+          pathId: "summary",
+        }),
+      });
       const memoryOwner = new MemoryRuntimeOwner({
+        ...observations,
         memoryResourceRead: async () => '{"id":"resource"}',
         memoryThreadRead: async () =>
           JSON.stringify({ id: request.chatSessionId, resourceId: "resource" }),
@@ -5079,7 +5955,11 @@ describe("M4 read bindings (T-b)", () => {
         }: {
           messages: SavedMessage[];
         }) => {
-          history = messages;
+          for (const row of messages) {
+            const index = history.findIndex(({ id }) => id === row.id);
+            if (index < 0) history.push(row);
+            else history[index] = row;
+          }
           return JSON.stringify({ messages });
         },
         ...steps,
@@ -5106,12 +5986,14 @@ describe("M4 read bindings (T-b)", () => {
       const h = harness({
         memoryOwner,
         memoryRunRecorder: admittedMemoryRun,
+        nativeMemoryMethods: memorySettings(true),
         responses: [responseWith("tool_use", "", ["get_scene"]), reply],
         runTurn: async (input) => {
           const { createMastraAgentRuntime } =
             await import("./mastra/agentRuntime.js");
           await createMastraAgentRuntime().runTurn({
             ...input,
+            memory: input.memory && { ...input.memory, summary },
             bindings: input.bindings?.map((binding) => ({
               ...binding,
               execute,
@@ -6067,24 +6949,175 @@ describe("user-stop (a cancel; DR-MP3-6)", () => {
     expect(h.sends).toHaveLength(0);
   });
 
-  it("after the dispatch the send is not cut: the turn completes normally", async () => {
-    const h = harness({ native: "hold" });
+  it.each([
+    [
+      "停止の印",
+      new Error(AI_REQUEST_STOPPED_BY_USER),
+      "execution.cancelled",
+      /MASTRA_AGENT_TURN_CANCELLED/,
+    ],
+    [
+      "別の失敗",
+      new Error("provider 500"),
+      "execution.failed",
+      /^provider 500$/,
+    ],
+    [
+      "停止の印に別の知らせが付いた失敗",
+      new Error(`${AI_REQUEST_STOPPED_BY_USER}; egress closed`),
+      "execution.failed",
+      /; egress closed$/,
+    ],
+    [
+      "成功の応答",
+      RESPONSE,
+      "execution.succeeded",
+      /MASTRA_AGENT_TURN_CANCELLED/,
+    ],
+  ] as const)(
+    "送信の途中の停止は、その送信を 1 回だけ切る。届いた物は監査にだけ残す：%s",
+    async (_, settled, terminal, message) => {
+      const abortChatStream = vi.fn(async () => true);
+      const issue = vi.fn(async (_id, _args, response) => response);
+      const h = harness({
+        native: "hold",
+        issueWriteCapabilities: issue,
+        nativeMemoryMethods: { abortChatStream },
+      });
+      const { context } = h.newContext();
+      const started = h.owner.start(context, startRequest(TURN_A));
+      started.catch(() => undefined);
+      await flush();
+      expect(h.sends).toHaveLength(1);
+      expect(abortChatStream).not.toHaveBeenCalled();
+      for (let i = 0; i < 2; i += 1)
+        expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+          found: true,
+        });
+      const { executionId } = h.sends[0]!.args.auditContext;
+      expect(abortChatStream).toHaveBeenCalledExactlyOnceWith(executionId);
+      expect(h.owner.slotsInUse()).toBe(1);
+      if (settled instanceof Error) h.nativeSends[0]!.reject(settled);
+      else h.nativeSends[0]!.resolve(JSON.stringify(settled));
+      await expect(started).rejects.toThrow(message);
+      expect(h.terminalsOf().map(({ eventType }) => eventType)).toEqual([
+        terminal,
+      ]);
+      if (terminal === "execution.cancelled")
+        expect(h.terminalsOf()[0]!.payload).toMatchObject({
+          reason: "main agent turn stopped by the user during the send",
+        });
+      expect(issue).not.toHaveBeenCalled();
+      expect(h.sends).toHaveLength(1);
+      expect(h.owner.slotsInUse()).toBe(0);
+    },
+  );
+
+  it("送信が片付いた後の停止は、その送信の中止を頼まない", async () => {
+    const abortChatStream = vi.fn(async () => true);
+    const sent = deferred<void>();
+    const next = deferred<void>();
+    const h = harness({
+      nativeMemoryMethods: { abortChatStream },
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        sent.resolve();
+        await next.promise;
+        await sendPreparedRequest(input, request, 1);
+      },
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(context, startRequest(TURN_A));
+    await sent.promise;
+    h.owner.cancel(context, { turnId: TURN_A });
+    next.resolve();
+    expect(completed(await started).loopResult?.stoppedReason).toBe("aborted");
+    expect(abortChatStream).not.toHaveBeenCalled();
+    expect(h.sends).toHaveLength(1);
+  });
+
+  it("送信を切る口が無い時は、回を始めない", async () => {
+    const h = harness({ nativeMemoryMethods: { abortChatStream: undefined } });
+    const { context } = h.newContext();
+    expect(await h.owner.start(context, startRequest(TURN_A))).toMatchObject({
+      status: "refused",
+      reason: "unsupported",
+    });
+    expect(h.sends).toEqual([]);
+    expect(h.appended).toEqual([]);
+  });
+
+  it("停止していない回に届いた停止の印は、失敗として伝える", async () => {
+    const h = harness({
+      sendError: () => new Error(AI_REQUEST_STOPPED_BY_USER),
+    });
+    const { context } = h.newContext();
+    await expect(h.owner.start(context, startRequest(TURN_A))).rejects.toThrow(
+      AI_REQUEST_STOPPED_BY_USER,
+    );
+    expect(h.terminalsOf().map(({ eventType }) => eventType)).toEqual([
+      "execution.failed",
+    ]);
+  });
+
+  it("中止の依頼が失敗しても、回は停止として終わる", async () => {
+    const h = harness({
+      native: "hold",
+      nativeMemoryMethods: {
+        abortChatStream: async () => {
+          throw new Error("abort failed");
+        },
+      },
+    });
     const { context } = h.newContext();
     const started = h.owner.start(context, startRequest(TURN_A));
     started.catch(() => undefined);
     await flush();
-    expect(h.sends).toHaveLength(1);
-    expect(
-      (h.owner.cancel(context, { turnId: TURN_A }) as { found: boolean }).found,
-    ).toBe(true);
+    h.owner.cancel(context, { turnId: TURN_A });
     h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
-    completed(await started);
-    expect(h.types()).toContain("execution.succeeded");
+    await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
   });
 
-  it("returns an aborted aggregate when Stop lands between sends", async () => {
+  it("停止は、別の会話の送信と、次の回の送信を切らない", async () => {
+    const abortChatStream = vi.fn(async () => true);
     const h = harness({
       native: "hold",
+      nativeMemoryMethods: { abortChatStream },
+    });
+    const { context } = h.newContext();
+    const start = (chatSessionId: string) => {
+      const turnId = uuid();
+      const result = h.owner.start(context, {
+        ...startRequest(turnId),
+        chatSessionId,
+      });
+      result.catch(() => undefined);
+      return { turnId, result };
+    };
+    const stopped = start("session-stopped");
+    await flush();
+    const other = start("session-other");
+    await flush();
+    h.owner.cancel(context, { turnId: stopped.turnId });
+    h.nativeSends[0]!.reject(new Error(AI_REQUEST_STOPPED_BY_USER));
+    await expect(stopped.result).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+    const next = start("session-stopped");
+    await flush();
+    for (const send of h.nativeSends.slice(1))
+      send.resolve(JSON.stringify(RESPONSE));
+    completed(await other.result);
+    completed(await next.result);
+    expect(abortChatStream).toHaveBeenCalledExactlyOnceWith(
+      h.sends[0]!.args.auditContext.executionId,
+    );
+  });
+
+  it("returns an aborted aggregate when Stop lands during the second send", async () => {
+    const abortChatStream = vi.fn(async () => true);
+    const h = harness({
+      native: "hold",
+      nativeMemoryMethods: { abortChatStream },
       runTurn: async (input) => {
         const request = auditRequestFor(input);
         await sendPreparedRequest(input, request, 0);
@@ -6096,12 +7129,17 @@ describe("user-stop (a cancel; DR-MP3-6)", () => {
     started.catch(() => undefined);
     await flush();
     expect(h.sends).toHaveLength(1);
+    const partial = responseWith("tool_use", "partial", ["get_scene"]);
+    h.nativeSends[0]!.resolve(JSON.stringify(partial));
+    await vi.waitFor(() => expect(h.sends).toHaveLength(2));
     expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
       status: "ok",
       found: true,
     });
-    const partial = responseWith("tool_use", "partial", ["get_scene"]);
-    h.nativeSends[0]!.resolve(JSON.stringify(partial));
+    expect(abortChatStream).toHaveBeenCalledExactlyOnceWith(
+      h.sends[1]!.args.auditContext.executionId,
+    );
+    h.nativeSends[1]!.reject(new Error(AI_REQUEST_STOPPED_BY_USER));
 
     const result = completed(await started);
     expect(result.response).toEqual(partial);
@@ -6109,14 +7147,11 @@ describe("user-stop (a cancel; DR-MP3-6)", () => {
       stoppedReason: "aborted",
       finalText: "partial",
     });
-    expect(h.sends).toHaveLength(1);
-    expect(
-      h.types().filter((type) => type === "request.prepared"),
-    ).toHaveLength(1);
-    expect(
-      h.types().filter((type) => type === "execution.started"),
-    ).toHaveLength(1);
-    expect(h.terminalsOf()).toHaveLength(1);
+    expect(h.sends).toHaveLength(2);
+    expect(h.terminalsOf().map(({ eventType }) => eventType)).toEqual([
+      "execution.succeeded",
+      "execution.cancelled",
+    ]);
     expect(
       progressDeliveries
         .map(
@@ -7008,12 +8043,12 @@ describe("workspace lifecycle with the optional M participant", () => {
           response,
           backend,
           identity as never,
-          (publish) => {
+          (publish, id) => {
             stage();
             defer!(() => {
               activate();
               publish();
-            });
+            }, id);
           },
         );
         if (phase === "issuer") await Promise.resolve().then(memory.revoke);
@@ -7225,11 +8260,13 @@ describe("workspace lifecycle with the optional M participant", () => {
     const h = harness({
       memoryOwner,
       memoryRunRecorder: { resolveMastraMemoryRun },
+      nativeMemoryMethods: memorySettings(true),
       runTurn: async (input) => {
         expect(input.memory?.durableRun).toEqual({
           runId: "trusted-run",
           turnId: TURN_A,
           assistantMessageId: request.chatMessageId,
+          getCounts: expect.any(Function),
         });
         currentRun = "later-run";
         await input.memory!.backend.memoryStepOpen({} as never);
@@ -7742,6 +8779,34 @@ describe("settings and key are resolved once, before the turn begins (DR-MP3-13)
     expect(h.owner.slotsInUse()).toBe(0);
   });
 
+  it.each([
+    ["登録なし", []],
+    ["別の接続先だけを登録", [{ id: "y" }]],
+  ] as const)(
+    "%s：未登録の指定先 x は監査と送信の前に断る",
+    async (_, openaiCompatibleEndpoints) => {
+      const provider = "openai-compatible";
+      const h = harness({
+        getSettings: () =>
+          JSON.stringify({ provider, openaiCompatibleEndpoints }),
+      });
+      const request = startRequest(TURN_A);
+      await expect(
+        h.owner.start(h.newContext().context, {
+          ...request,
+          route: {
+            ...request.route,
+            provider,
+            endpointId: "x",
+            resolvedToolProtocol: "native",
+          },
+        }),
+      ).rejects.toThrow("OpenAI-compatible endpoint is not configured");
+      expect(h.appended).toHaveLength(0);
+      expect(h.sends).toHaveLength(0);
+    },
+  );
+
   it("unreadable settings behave the same", async () => {
     const bad = harness({
       backend: {
@@ -7749,6 +8814,7 @@ describe("settings and key are resolved once, before the turn begins (DR-MP3-13)
           throw new Error("settings unreadable");
         },
         aiAuditAppendBatch: async () => "{}",
+        abortChatStream: async () => true,
         sendAgentMessage: async () => "{}",
       } as unknown as NapiBackendLike,
     });
@@ -9276,6 +10342,43 @@ describe("MP-5 main-owned question holds", () => {
     expect(h.owner.activeTurnCount()).toBe(0);
   });
 
+  it.each([
+    ["切った結果は、AI に渡した文の数", 5_000, undefined, null],
+    ["失敗した道具は、画面が数えた数", 9, "failed", 9],
+  ])(
+    "画面の道具の%sを予算と記録に入れる",
+    async (_, tokensUsed, error, expected) => {
+      const { h, context, pending, start, question } =
+        await startAdapterPendingUiTool(
+          "get_ui_state",
+          {},
+          {
+            tokenBudget: 1_000,
+          },
+        );
+      const answer = answerForQuestion(question);
+      await h.owner.answer(context, {
+        ...answer,
+        result: {
+          ...answer.result,
+          content: error ? null : { text: "a".repeat(4_989) },
+          tokensUsed,
+          ...(error ? { error } : {}),
+        },
+      });
+      const delivered = await pending.catch(() => "");
+      if (!error) expect(delivered).toContain("[truncated: ");
+      const count = expected ?? delivered.length;
+      await expect(start).resolves.toMatchObject({
+        loopResult: {
+          stoppedReason: "completed",
+          toolCallRecords: [{ name: "get_ui_state", tokensUsed: count }],
+          usage: { totalTokens: count },
+        },
+      });
+    },
+  );
+
   it("ignores forged resume and approval fields in the real tool adapter context", async () => {
     const { h, context, pending, start, question } =
       await startAdapterPendingUiTool(
@@ -10106,6 +11209,116 @@ describe("MP-5 main-owned question holds", () => {
     });
   }
 
+  function foreshadowPlacement(mode: string): NapiBackendLike["dbExecute"] {
+    return async (_sql, params) =>
+      readAnswer(
+        Array.isArray(params) &&
+          params[0] === PROJECT_ID &&
+          params[1] === "foreshadow-1"
+          ? [
+              {
+                id: "foreshadow-1",
+                is_orphan: 0,
+                project_id: PROJECT_ID,
+                archived_at: null,
+                node_type: "note",
+                context_mode: mode,
+              },
+            ]
+          : [],
+      );
+  }
+
+  async function runForeshadowUpdate(
+    mode: string,
+    id: string,
+    baseVersion: number,
+  ) {
+    const name = "update_foreshadow";
+    const input = { id, baseVersion, title: "Revised" };
+    const row = { title: "Original", version: 4 };
+    const writer = vi.fn(async (payload: unknown) => {
+      const patch = payload as {
+        foreshadowId: string;
+        baseVersion: number;
+        title: string;
+      };
+      if (patch.foreshadowId !== "foreshadow-1")
+        throw new Error("foreshadow not found in project");
+      if (patch.baseVersion !== row.version)
+        throw new Error(`FORESHADOW_VERSION_MISMATCH: ${row.version}`);
+      row.title = patch.title;
+      row.version++;
+      return JSON.stringify({
+        entityId: patch.foreshadowId,
+        undoJournalId: "undo",
+      });
+    });
+    const bind = vi.fn(consumeAndBindAgentAuthorityCapability);
+    const h = foreshadowWriteHarness(
+      [
+        {
+          blocks: [{ type: "tool_use", id: "call", name, input }],
+          stopReason: "tool_use",
+        },
+      ],
+      vi.fn(),
+      {
+        nativeWriterMethods: { agentForeshadowUpdate: writer },
+        readDbExecute: foreshadowPlacement(mode),
+        bindWriteCapability: bind,
+      },
+    );
+    completed(
+      await h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: [name] }),
+      ),
+    );
+    return { row, writer, bind, reply: h.sends[1]?.args.messages.at(-1) };
+  }
+
+  it("update_foreshadow: 除外は版にかかわらず未発見と同じ返答で書き込まない", async () => {
+    const missing = await runForeshadowUpdate("hidden", "missing", 4);
+    expect(missing.reply).toStrictEqual({
+      role: "tool_result",
+      toolUseId: "call",
+      content: "Error: foreshadow not found in project",
+      isError: true,
+    });
+    for (const version of [4, 3]) {
+      const hidden = await runForeshadowUpdate(
+        "hidden",
+        "foreshadow-1",
+        version,
+      );
+      expect.soft(hidden.reply).toStrictEqual(missing.reply);
+      expect.soft(hidden.row).toStrictEqual({ title: "Original", version: 4 });
+      expect.soft(hidden.bind).not.toHaveBeenCalled();
+      expect.soft(hidden.writer).not.toHaveBeenCalled();
+    }
+    expect(missing.writer).not.toHaveBeenCalled();
+  });
+
+  it("update_foreshadow: 手動のみのノートの伏線は更新できる", async () => {
+    const { row, writer, reply } = await runForeshadowUpdate(
+      "suppress",
+      "foreshadow-1",
+      4,
+    );
+    expect(writer).toHaveBeenCalledOnce();
+    expect(row).toStrictEqual({ title: "Revised", version: 5 });
+    expect(reply).toStrictEqual({
+      role: "tool_result",
+      toolUseId: "call",
+      content: JSON.stringify({
+        entityId: "foreshadow-1",
+        undoJournalId: "undo",
+      }),
+      isError: false,
+    });
+  });
+
   it.each([false, true])(
     "監査・書込み結果・表示用の記録を固定する（回の記録: %s）",
     async (enabled) => {
@@ -10926,6 +12139,9 @@ describe("MP-5 main-owned question holds", () => {
       let nested: unknown = "leaf";
       for (let i = 0; i < 61; i++) nested = { child: nested };
       const second = { entityId: "item-2", undoJournalId: "undo-2", nested };
+      const secondText = JSON.stringify(second);
+      // 予算 2000 の 25% で切った、AI に渡す文。
+      const delivered = `${secondText.slice(0, 500)}...[truncated: 元 ${secondText.length} tokens]`;
       const writer = vi
         .fn<(payload: unknown) => Promise<string>>()
         .mockResolvedValueOnce(JSON.stringify(first))
@@ -10969,8 +12185,7 @@ describe("MP-5 main-owned question holds", () => {
       expect(result.loopResult).toMatchObject({
         stoppedReason: reason,
         usage: {
-          totalTokens:
-            JSON.stringify(first).length + JSON.stringify(second).length,
+          totalTokens: JSON.stringify(first).length + delivered.length,
         },
       });
       const records = result.loopResult!.toolCallRecords;
@@ -11309,6 +12524,7 @@ describe("MP-5 main-owned question holds", () => {
               name: "MARK_NAME",
               summary: "MARK_SUMMARY",
               tags_cache: null,
+              version: 7,
             },
           ]);
         }
@@ -11327,12 +12543,42 @@ describe("MP-5 main-owned question holds", () => {
           ]);
         }
         return readAnswer([
-          { id: "entry-1", summary: "MARK_SUMMARY", context_mode: mode },
+          {
+            id: "entry-1",
+            summary: "MARK_SUMMARY",
+            context_mode: mode,
+            version: 7,
+          },
         ]);
       }
       return scene(sql, ...args);
     };
   }
+
+  it("段を記録する読みだけ、実際に適用した項目と phase の版を返す", async () => {
+    const turn = await bindReads(
+      ["list_codex_by_type"],
+      codexFixture("hidden", "mentioned", "Zz"),
+    );
+    const ctx = { signal: new AbortController().signal, toolCallId: "read" };
+    const list = turn.bindings[0]!.execute;
+    expect(await list({ type: "MARK_TYPE" }, ctx)).not.toHaveProperty(
+      "exposure",
+    );
+    const result = await list(
+      { type: "MARK_TYPE" },
+      { ...ctx, includeSourceBasis: true },
+    );
+    expect(result.exposure).toEqual([
+      {
+        entryId: "entry-1",
+        entryVersion: 7,
+        released: true,
+        appliedPhases: [{ phaseId: "phase", phaseVersion: 1 }],
+      },
+    ]);
+    expect(result.text).not.toContain("phaseVersion");
+  });
 
   it("場面を動かすと次の読みの公開判定が変わり、開始時の更新用の記録は残る", async () => {
     let read = codexFixture("hidden", "mentioned", "Zz");
@@ -11412,14 +12658,18 @@ describe("MP-5 main-owned question holds", () => {
       id = "entry-1",
       initial = codexFixture("mentioned"),
       companion,
+      name = "update_codex_entry",
+      method = "agentCodexUpdate",
+      input = { id, summary: "new" },
     }: {
       id?: string;
       initial?: NapiBackendLike["dbExecute"];
       companion?: "get_codex_entry" | "get_scene";
+      name?: MastraAgentWriteToolName;
+      method?: string;
+      input?: Record<string, unknown>;
     } = {},
   ) {
-    const name = "update_codex_entry";
-    const input = { id, summary: "new" };
     const writer = vi.fn(async (_payload: unknown) =>
       JSON.stringify({
         entityId: "entry-1",
@@ -11439,7 +12689,7 @@ describe("MP-5 main-owned question holds", () => {
           stopReason: "tool_use",
         },
       ],
-      nativeWriterMethods: { agentCodexUpdate: writer },
+      nativeWriterMethods: { [method]: writer },
       readDbExecute: (...args) =>
         executing ? read(...args) : initial(...args),
       issueWriteCapabilities: (senderId, args, result, backend, identity) =>
@@ -11659,6 +12909,47 @@ describe("MP-5 main-owned question holds", () => {
   });
 
   it.each([
+    [
+      "create_event",
+      "agentEventCreate",
+      {
+        title: "到着",
+        startTime: 1,
+        precision: "exact",
+        locationCodexId: "entry-1",
+      },
+    ],
+    [
+      "update_event",
+      "agentEventUpdate",
+      { eventId: "event-1", primaryCodexId: "entry-1" },
+    ],
+    [
+      "set_event_participants",
+      "agentEventSetParticipants",
+      { eventId: "event-1", codexEntryIds: ["entry-1"] },
+    ],
+  ] as const)(
+    "%s は、結ぶ項目の公開を確かめられない時と、AI に隠した時に書かない",
+    async (name, method, input) => {
+      for (const [read, text] of [
+        [codexFixture("error"), "MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE"],
+        [codexFixture("hidden"), "Entry not found"],
+      ] as const) {
+        const { writer, bind, outcome, queries } = await runCodexUpdate(read, {
+          name,
+          method,
+          input,
+        });
+        expect(queries[0]?.sql).toContain("context_mode");
+        expect(outcome).toBe(`Error: ${text}`);
+        expect(bind).not.toHaveBeenCalled();
+        expect(writer).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each([
     ["a1", "Zz", false],
     ["Zz", "a1", false],
     ["Zz", "Zz", true],
@@ -11788,7 +13079,9 @@ describe("MP-5 main-owned question holds", () => {
       await h.owner.start(context, startRequest(TURN_A, { tools: [name] }));
       expect(failure).toEqual(
         new Error(
-          `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`,
+          field === "startTime"
+            ? CHRONICLE_EVENT_DATE_REQUIRED
+            : `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`,
         ),
       );
       expect(writer).not.toHaveBeenCalled();
@@ -11845,7 +13138,7 @@ describe("MP-5 main-owned question holds", () => {
         expect(payload).toMatchObject({
           eventId: "event-1",
           title: "Arrival",
-          baseVersion: 3,
+          baseVersion: 2,
         });
       },
     },
@@ -11858,13 +13151,15 @@ describe("MP-5 main-owned question holds", () => {
           eventId: "event-1",
           primaryCodexId: "",
           locationCodexId: "",
-          baseVersion: 3,
+          baseVersion: 2,
         });
       },
     },
   ] as const)(
     "normalizes $name before capability binding and Native dispatch",
     async ({ name, input, method, check }) => {
+      readEvents.set("event-1", 2);
+      onTestFinished(() => readEvents.clear());
       const writer = vi.fn(async (_payload: unknown) =>
         JSON.stringify({
           entityId: `${name}-entity`,
@@ -11883,7 +13178,10 @@ describe("MP-5 main-owned question holds", () => {
           [method]: writer,
           eventGetVersion: async () => "3",
         } as never,
-        readDbExecute: codexFixture("mentioned"),
+        readDbExecute:
+          name === "update_foreshadow"
+            ? foreshadowPlacement("mentioned")
+            : codexFixture("mentioned"),
         issueWriteCapabilities: (senderId, args, result, backend, identity) =>
           issueAgentAuthorityCapabilitiesForSender(
             senderId,
@@ -11901,10 +13199,12 @@ describe("MP-5 main-owned question holds", () => {
             (candidate) => candidate.name === name,
           );
           if (!binding) throw new Error("write binding missing");
-          await binding.execute(input, {
+          const executing = binding.execute(input, {
             toolCallId: `call-${name}`,
             signal: turn.signal,
           });
+          if (name === "create_codex_entry") await acceptReplyRow(h, context);
+          await executing;
         },
       });
       const { context } = h.newContext();
@@ -11922,6 +13222,63 @@ describe("MP-5 main-owned question holds", () => {
       });
     },
   );
+
+  it("同時に始めた 2 つの作成は、返答の行の依頼を 1 回だけ出す", async () => {
+    const calls = ["a", "b"].map((id) => ({
+      id,
+      name: "create_snippet" as const,
+      input: { title: id, content: "本文" },
+    }));
+    const writer = vi.fn(async (payload: unknown) =>
+      JSON.stringify({
+        entityId: (payload as { toolCallId: string }).toolCallId,
+        version: 1,
+        changeEventUid: "write-event",
+        undoJournalId: "write-undo",
+      }),
+    );
+    const h = harness({
+      responses: [
+        {
+          blocks: calls.map((call) => ({ type: "tool_use", ...call })),
+          stopReason: "tool_use",
+        },
+      ],
+      nativeWriterMethods: { agentSnippetCreate: writer } as never,
+      readDbExecute: codexFixture("mentioned"),
+      issueWriteCapabilities: (senderId, args, result, backend, identity) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          args as never,
+          result,
+          backend,
+          identity as never,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      sendWriteCompleted: vi.fn(() => true),
+      runTurn: async (turn) => {
+        await sendPreparedRequest(turn, auditRequestFor(turn), 0);
+        const executing = calls.map(({ id, name, input }) =>
+          turn
+            .bindings!.find((binding) => binding.name === name)!
+            .execute(input, { toolCallId: id, signal: turn.signal }),
+        );
+        await acceptReplyRow(h, context);
+        await Promise.all(executing);
+      },
+    });
+    const { context } = h.newContext();
+    await h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["create_snippet"] }),
+    );
+    expect(questionDeliveries).toHaveLength(1);
+    expect(writer.mock.calls).toMatchObject([
+      [{ toolCallId: "a" }],
+      [{ toolCallId: "b" }],
+    ]);
+  });
 });
 
 describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
@@ -11930,6 +13287,7 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
     port: SessionPlanProposalPort | undefined,
     observed: { error?: unknown },
     extra: Partial<Parameters<typeof harness>[0]> = {},
+    options: { reportFailureToOwner?: boolean } = {},
   ) {
     const name = "propose_scene_body";
     const args = { sceneId: "scene-1", text: "Proposal", mode: "append" };
@@ -11979,6 +13337,15 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
           });
         } catch (error) {
           observed.error = error;
+          // The adapter reports a failed tool to the owner with 0 tokens, then throws.
+          if (options.reportFailureToOwner) {
+            input.onToolResult?.({
+              toolCallId: tool.id,
+              toolName: name,
+              tokens: 0,
+              summary: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
         await sendPreparedRequest(input, auditRequestFor(input), 1);
       },
@@ -12292,6 +13659,39 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
       "MASTRA_AGENT_WRITE_RESULT_INVALID",
     );
     expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("counts the renderer's result when the write then fails its checks, not zero (D47, budget)", async () => {
+    const link = vi.fn(async () => ({ taskId: "task-1" }));
+    const settle = vi.fn(async () => undefined);
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      observed,
+      {},
+      { reportFailureToOwner: true },
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(
+      context,
+      resultFor(question, {
+        stagingId: "stage-other",
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    const settled = await started;
+    expect((observed.error as Error).message).toBe(
+      "MASTRA_AGENT_WRITE_RESULT_INVALID",
+    );
+    expect(settled).toMatchObject({
+      status: "completed",
+      loopResult: {
+        toolCallRecords: [{ name: "propose_scene_body", tokensUsed: 1 }],
+      },
+    });
   });
 
   it("refuses before the question when the proposal has no main-issued staging id (D47)", async () => {
@@ -13051,7 +14451,7 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
   });
 
   it.each([false, true])(
-    "既定の回は計画の更新を実行も記録もしない（回の記録: %s）",
+    "既定の回は計画の更新を実行せず、記録時は呼び出しを残す（回の記録: %s）",
     async (enabled) => {
       const sessionWorkMain = planNative("ready");
       const observed = newObserved();
@@ -13085,7 +14485,9 @@ describe("the session-plan tools: the flag, the presentation, the bindings (D35,
       ]);
       expect(sessionWorkMain).not.toHaveBeenCalled();
       const uses = recorder.recordResponse.mock.calls.map(([r]) => r.toolUses);
-      expect(uses).toEqual(enabled ? [[], []] : []);
+      expect(uses).toMatchObject(
+        enabled ? [[{ id: "update", name: "update_session_plan" }], []] : [],
+      );
     },
   );
 

@@ -122,6 +122,7 @@
     "fix": {
       "disablesRemoved": "Fix 適用により {{count}} 件の Lint 無効化が削除されました",
       "disablesRemovedBulk": "一括 Fix 適用により {{count}} 件の Lint 無効化が削除されました",
+      "partialRuby": "ルビの付いた文字の一部だけが対象のため、自動で置き換えられません。",
       "sceneOpenRequired": "Fix はシーンを開いてから適用できます"
     },
     "export": {
@@ -294,7 +295,9 @@
     "done": "完了",
     "more": "他 {{count}} 件",
     "unitScenes": "シーン",
-    "unitCodex": "Codex"
+    "unitCodex": "Codex",
+    "unreadableScenes": "本文を読み取れないため、次の場面は確認していません：{{scenes}}",
+    "unreadableScene": "この場面の本文を読み取れないため、確認できません"
   },
   "mobileWorkspace": {
     "navigation": {
@@ -478,6 +481,8 @@
     "doneSuccess": "すべてのエントリのインポートが完了しました。",
     "errorTitle": "一部のエントリでエラーが発生しました",
     "failed": "インポートを完了できませんでした。途中まで取り込まれている可能性があるため、内容を確認してから再試行してください。",
+    "stoppedBySwitch": "取り込みの途中で作品が切り替わったため、止めました。途中までの分は「{{title}}」に入っています。",
+    "createdNotOpened": "新しい作品「{{title}}」は作りましたが、切り替えられなかったため、取り込みませんでした。空の作品が一覧に残っています。",
     "cancel": "キャンセル",
     "close": "閉じる",
     "noFile": "ファイルが選択されていません",
@@ -529,6 +534,8 @@
       "success": "インポート完了: フォルダ {{folders}} / シーン {{scenes}}（{{imported}} ノード）",
       "warnings": {
         "emptyBody": "{{file}}: 本文が空です",
+        "bodyLineCountMismatch": "{{file}}: 本文の行数が見出しの記載（{{declared}}行）と異なります。ファイル内の{{actual}}行を読み込みました。",
+        "bodyEndedAtHeading": "{{file}}: 【{{heading}}】から後ろは、本文に入れませんでした。続きの文が入っていないか、元のファイルで確かめてください。",
         "missingEpisodeFile": "目次 episode {{num}} に対応する {{file}} がありません",
         "titleMismatch": "episode {{num}}: 目次タイトル「{{tocTitle}}」とファイルタイトル「{{fileTitle}}」が異なります（ファイル側を採用）",
         "episodeNotInToc": "{{file}} が目次に見つかりません — ツリー末尾に追加します"
@@ -543,6 +550,7 @@
       "folderOrZip": "フォルダ / ZIP",
       "folderOrZipHint": "Markdownファイルを含むZIP",
       "headingRule": "見出し: # タイトル / ## 章 / ### シーン（2段のみの場合は # 章 / ## シーン）",
+      "prefaceNotice": "最初の章より前の文を、最初の場面の先頭に入れます。",
       "pickFolder": "フォルダを選択…",
       "pickFolderBrowser": "フォルダを選択（ブラウザ）",
       "noFiles": "Markdownファイルが見つかりません",
@@ -789,6 +797,9 @@
       "showStickiesDesc": "本文の上に置いた表示専用付箋を表示します。本文・エクスポート・AIコンテキストには影響しません。",
       "codexCompletion": "Codex入力補完",
       "codexCompletionDesc": "Codexの項目名と別名を入力中に候補表示し、Tabで確定します。IME変換中は動作しません。",
+      "rubySection": "ルビ",
+      "autoRuby": "自動ルビ",
+      "autoRubyDesc": "読みの登録された Codex の項目名・別名を本文で打つと、そのシーンで最初の所にルビを付けます。貼り付けた文や AI の文には付けません。作品ごとの設定です。",
       "codexReadingPrompt": "手動ルビを Codex の読みとして登録するか確認",
       "codexReadingPromptDesc": "Codexの項目名・別名に読みがない場合、手動で設定したルビを読みとして登録するか確認します。",
       "codexPopoverOnCaret": "キャレットで Codex ポップオーバーを表示",
@@ -1353,7 +1364,8 @@
       "exportFail": "エクスポートに失敗しました",
       "rebuildMentionCache": "Codex 言及キャッシュを再構築",
       "scanning": "スキャン中…",
-      "running": "実行中…"
+      "running": "実行中…",
+      "exportUnreadableAliases": "別名を読み取れない項目が {{count}} 件あります。その別名は、保存されている文字列のまま書き出しました。"
     },
     "codex": {
       "titleFontSection": "タイトルの見た目",
@@ -1431,7 +1443,6 @@
         "description": "規約ではない、開発者からの言葉"
       },
       "licensingEnabled": "ライセンス機構あり",
-      "licensingDisabled": "ライセンス機構なし（ベータ）",
       "npmPackages": "npm パッケージ",
       "rustCrates": "Rust クレート"
     },
@@ -1522,6 +1533,7 @@
         "context_creator": "Context Creator",
         "codex_judgment": "固有名詞候補の判定",
         "codex_yomi": "読み推定",
+        "codex_relation_classify": "関係の名前を分類する",
         "plot_thread_extract": "プロットスレッド抽出",
         "chronicle_extract": "作中年表 出来事抽出",
         "narrative_observation_extract": "Narrative Observation 抽出",
@@ -1672,6 +1684,7 @@
     }
   },
   "kouetsu": {
+    "emptySceneNotSent": "この場面には本文が無いため、AI に送りませんでした",
     "triage": {
       "openSuffix": "件の指摘がOpenです",
       "noOpen": "Open の指摘はありません",
@@ -1767,6 +1780,7 @@
       "donePartial": "完了（一部シーン失敗）— 指摘 {{count}} 件",
       "cached": "キャッシュから再利用 — 前回から内容が変わっていないため送信していません",
       "failed": "失敗: {{error}}",
+      "sendDeadlineExceeded": "AI の返事が 30 分以内に終わらなかったため、打ち切りました",
       "abort": "中止",
       "aborting": "中止中…",
       "abortFailed": "中止要求に失敗しました",
@@ -2089,6 +2103,9 @@
     "reasoningEffortLocked": "このモデルは effort を変更できません",
     "promptCopied": "プロンプト全文をコピーしました",
     "copyFailed": "コピーに失敗しました",
+    "sendQueue": "順番待ち",
+    "cancelQueuedMessage": "取り消す",
+    "missingTerminal": "この返事は、最後まで届いたことを確認できませんでした。途中で切れているかもしれません。",
     "placeholderStreaming": "生成中…",
     "placeholderScene": "このシーンについて質問...",
     "placeholderGlobal": "このプロジェクトについて質問...",
@@ -2201,6 +2218,7 @@
     "agentFailed": "エージェント実行に失敗しました: {{message}}",
     "rateLimited": "レート制限に達しました。10秒後に再試行します…",
     "sendFailed": "送信に失敗しました: {{message}}",
+    "contextLimitExceeded": "AI に送れる量の上限を超えました。新しい会話で続けるか、添える内容を減らしてください。",
     "ollamaMetadataUnavailable": "Ollamaモデル「{{model}}」のコンテキストとツール能力を /api/show で確認できませんでした。Ollamaの起動状態を確認し、モデルを再ロードしてから再試行してください。",
     "ollamaModelUnavailable": "Ollamaモデル「{{model}}」は設定中のエンドポイントにインストールされていません。インストール済みモデルを選択して再試行してください。",
     "sendCancelledScopeChanged": "送信先が変更されたため、下書きを保持したまま送信を中止しました。",
@@ -2353,10 +2371,15 @@
       "childViaParent": "{{name}} 由来",
       "viaIndicator": "↑{{name}}",
       "decisionSummary": "{{count}} 件を非注入",
+      "decisionListHeading": "{{count}} 件を除外・一部省略",
       "decisionSummaryTitle": "コンテキスト選択の詳細",
       "decisionUnavailable": "取得不可",
       "decisionTrimmed": "予算により除外",
+      "decisionShortened": "予算により前を省略",
       "decisionExcluded": "ポリシーにより対象外",
+      "decisionNotInSummary": "送る要約に入っていません",
+      "olderReplies_one": "古い返答 {{count}} 件",
+      "olderReplies_other": "古い返答 {{count}} 件",
       "decisionMore": "他 {{count}} 件",
       "policyHiddenHint": "AI に渡らない Codex には、「AI から除外」にしたものがあります。量の上限で外れたものもあります。",
       "heading": "コンテキスト"
@@ -2576,6 +2599,7 @@
       "judging": "評価中…",
       "judgeFailed": "AI 評価に失敗しました",
       "judgeNoResult": "AIから有効な評価結果を取得できませんでした。モデル設定を確認して再試行してください。",
+      "judgeNothingToEvaluate": "AI で評価できる候補がありません",
       "acceptAlias": "「{{name}}」の別名として登録",
       "acceptNew": "別名にせず新規エントリとして作成",
       "aliasHint": "「{{name}}」の別名?",
@@ -2596,6 +2620,7 @@
     "lore": "設定・世界観",
     "aliasPlaceholder": "別名...",
     "aliasesLabel": "aka",
+    "aliasesUnreadable": "保存されている別名を読み取れません。ここで別名を編集すると、元の内容は新しい一覧に置き換わります。",
     "addAlias": "別名",
     "kicker": "Codex",
     "untitled": "名称未設定",
@@ -2921,7 +2946,9 @@
       "ambiguousWarning": "同名または別名が一致する別の Codex 項目が存在します。どの項目を指すか自動判別できないため、既定ではすべてオフにしています。内容を確認のうえ個別に選択してください。",
       "selectAll": "すべて選択",
       "deselectAll": "すべて解除",
-      "rubyExcluded": "（ルビは対象外）",
+      "rubyExcluded": "（名前の一部だけのルビは対象外）",
+      "rubyReading": "ルビの付いた名前のふりがな",
+      "rubyReadingHint": "空にすると、ルビを外して新しい名前だけにします。",
       "selectedCount": "{{selected}} / {{total}} 件を選択中",
       "applyButton": "{{count}} 件を反映",
       "applying": "反映中…",
@@ -3677,6 +3704,7 @@
     },
     "store": {
       "evaluateFailed": "AI評価の取得に失敗しました",
+      "setupsHidden": "この伏線の Setup は「AI から除外」のノートだけにあるため、AI に送りません。AI を使う時は、そのノートの「AI コンテキスト設定」を変えてください。",
       "createSuccess": "伏線として登録しました",
       "updateFailed": "伏線の更新に失敗しました",
       "adoptDone": "採用しました",
@@ -4023,7 +4051,8 @@
       "moved": "移動"
     },
     "errors": {
-      "deleteFailed": "ノード削除に失敗しました"
+      "deleteFailed": "ノード削除に失敗しました",
+      "revealCycle": "フォルダの親子関係が壊れているため、この場面をツリーに表示できません。"
     },
     "applyScopeDefaultToChapter": "この章の未設定の場面に既定を当てる"
   },
@@ -4304,6 +4333,13 @@
       "linearMode": "リニアモード",
       "linearModeUnavailable": "リニアモードは本文タブでのみ使えます"
     },
+    "autoRuby": {
+      "askTitle": "「{{surface}}」のふりがなを登録しますか？",
+      "askOne": "別名の「{{reading}}」を読みとして登録し、ルビを付けます。",
+      "askMany": "読みとして登録し、ルビに使う別名：",
+      "use": "登録する",
+      "decline": "使わない"
+    },
     "contextMenu": {
       "cut": "カット",
       "copy": "コピー",
@@ -4315,6 +4351,10 @@
       "searchSnippet": "スニペットを検索…",
       "noSnippet": "スニペットがありません",
       "setRuby": "ルビを付ける…",
+      "addRuby": "「{{surface}}」にルビを付ける",
+      "addRubyWithReading": "「{{surface}}」にルビを付ける（{{reading}}）",
+      "removeRuby": "「{{surface}}」のルビを外す",
+      "applyReading": "付ける",
       "addToCodex": "コデックスに追加",
       "semanticLink": "既存の Codex エントリにリンク…",
       "registerAsExcludedAlias": "「{{name}}」の除外エイリアスに登録",
@@ -4461,6 +4501,19 @@
       "title": "Synopsis",
       "intentLabel": "狙い（このシーンで達成したいこと）",
       "intentSaveFailed": "狙いの保存に失敗しました",
+      "unsaved": {
+        "quoted": "「{{text}}」",
+        "synopsis": {
+          "choose": "保存できていないあらすじがあります。どちらを使うか選んでください。",
+          "use": "保存できていないあらすじを使う",
+          "keepSaved": "保存済みのあらすじのままにする"
+        },
+        "intent": {
+          "choose": "保存できていない狙いがあります。どちらを使うか選んでください。",
+          "use": "保存できていない狙いを使う",
+          "keepSaved": "保存済みの狙いのままにする"
+        }
+      },
       "intentPlaceholder": "このシーンで読者に届けたいこと・達成したい効果",
       "povLabel": "POV",
       "generateFromBeats": "ビートからSynopsisを生成",
@@ -5413,6 +5466,7 @@
   },
   "externalWrite": {
     "conflictBody": "別の AI セッションまたは MCP がこのコンテンツを変更しました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにこの変更を上書きすることがあります。",
+    "sceneConflictBody": "この場面の本文か未配置ビートが、ほかの場所（別の AI セッション、MCP、ほかの画面）で変更されました。再読み込みすると、本文と未配置ビートの保存していない編集は失われます。編集中の内容を保持すると、保存するときにこの変更を上書きすることがあります。",
     "retiredSaveBody": "前の画面で保存できていなかった変更が、いま保存されました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにその変更を上書きすることがあります。",
     "keepMine": "編集中の内容を保持",
     "reload": "DB から再読み込み",
@@ -5492,6 +5546,7 @@
       "mounted": "「{{label}}」をマウントしました",
       "removed": "外部マウントを解除しました",
       "unsavedScenes": "ファイルへの書き出しを終えられないシーンがあるため、解除しませんでした。外部の変更との競合が出ていれば、どちらを残すか選んでから、もう一度お試しください。",
+      "writeConflict": "外で内容が変わったため、書き込みませんでした。もう一度読み直してください。",
       "fileDeletedExternally": "ファイルが外部で削除されました",
       "renamed": "「{{title}}」にリネームされました",
       "reconcileFailed": "「{{label}}」の同期に失敗しました",
@@ -5912,6 +5967,7 @@
   "license": {
     "writeBlocked": "ライセンスが有効でないため編集できません（閲覧・検索・エクスポートは引き続き利用できます）",
     "settings": {
+      "betaThanks": "Grimodex のベータテストにご協力いただき、ありがとうございました。",
       "statusLabel": "ライセンス状態",
       "status": {
         "trial": "試用中 — 残り {{days}} 日（使った日だけ数えます）",
@@ -6279,6 +6335,7 @@
       "reject": "不採用"
     },
     "correlation": {
+      "unreadableAliases": "次の項目の別名を読み取れないため、相関図を作れません：{{items}}。項目を開いて、別名を確かめてください。",
       "noTargetCharacters": "対象キャラクターがありません",
       "defaultBoardTitle": "人物相関図"
     },
@@ -6304,6 +6361,7 @@
     }
   },
   "plotThread": {
+    "deleteThreadFailed": "スレッドを削除できませんでした。作品を開き直してから、もう一度お試しください。",
     "autoArrange": "重要度順に整列",
     "history": {
       "addThread": "スレッド追加",
@@ -6329,6 +6387,13 @@
     "unnamed": "（無名）",
     "discussInChat": "このスレッドを AI で相談",
     "marker": "マーカー",
+    "plan": "予定",
+    "planShelf": "予定の棚",
+    "addPlan": "予定を追加",
+    "phaseUndecided": "未定",
+    "deletePlan": "予定を削除",
+    "deletePlanConfirmTitle": "予定の削除",
+    "planSaveFailed": "予定の保存に失敗しました",
     "thread": "スレッド",
     "name": "名前",
     "color": "色",

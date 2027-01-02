@@ -310,6 +310,27 @@ case!(bulk_after_title, db, basic(), {
     bulk_date(&db)?;
     verify!(db, fields_undeterminable, Undeterminable, Undeterminable);
 });
+case!(bulk_undo_restores_the_title_verdict, db, basic(), {
+    bulk_date(&db)?;
+    let journal: String = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT id FROM undo_journal WHERE entity_kind='chronicle_bulk'",
+            [],
+            |r| r.get(0),
+        )?)
+    })?;
+    crate::agent_writes::agent_undo_journal_impl(
+        &db,
+        serde_json::from_value(json!({
+            "projectId":PROJECT,"sessionId":"test","requestId":"undo-date","journalId":journal,
+            "direction":"undo","origin":"undo","authorityRoute":"history-replay",
+            "caller":"undo-redo-command",
+            "controls":["original-transaction","journal-lineage","typed-writer","occ",
+                "change-event","change-feed"]
+        }))?,
+    )?;
+    verify!(db, declaration_only, AuthorChanged, NotChanged);
+});
 case!(title_after_bulk, db, basic(), {
     bulk_date(&db)?;
     insert(&db, "last", NEW, title(3, 4, "B", "C"))?;

@@ -3,9 +3,12 @@
  * scene = 単発 runPostEffect / folder|project = buildMultiPayload + runPostEffectMulti。
  */
 
+import i18next from "i18next";
+import { toast } from "sonner";
 import { loadPostEffectPrompts } from "@/prompts/index";
 import { appendKouetsuGuidance } from "@/features/post-effect/customInstruction";
 import { flushPendingSceneSaves } from "@/features/post-effect/api";
+import { useTreeStore } from "@/features/tree/treeStore";
 import { buildMultiPayload } from "@/features/post-effect/consistencyPayloadBuilder";
 import {
   buildTypoPayload,
@@ -39,6 +42,10 @@ export async function runTypoCheck(
   if (scope.type === "scene") {
     await flushPendingSceneSaves(scope.sceneId);
     const payload = await buildTypoPayload(scope.sceneId, model, customKouetsu);
+    if (!payload.sceneText.trim()) {
+      if (hooks?.canDispatch && !hooks.canDispatch(projectId)) return SKIPPED;
+      return { ok: true, skipped: true, emptyScene: true };
+    }
     return launchSingle(
       {
         project_id: projectId,
@@ -67,8 +74,24 @@ export async function runTypoCheck(
     "typo_detection",
     customKouetsu,
   );
-  if (payload.scenes.length === 0) return SKIPPED;
-  return launchMulti(
+  const warnUnreadable = () => {
+    const titles = payload.unreadableSceneTitles;
+    if (!titles?.length || hooks?.canDispatch?.(projectId) === false) return;
+    // 実行中に別の作品へ移ったら、前の作品の場面の名前を出さない。
+    if (projectId !== useTreeStore.getState().projectId) return;
+    const scenes = new Intl.ListFormat(i18next.language, {
+      style: "narrow",
+    }).format(titles.map((title) => title || i18next.t("common.untitled")));
+    toast.warning(i18next.t("common.unreadableScenes", { scenes }), {
+      duration: Infinity,
+      closeButton: true,
+    });
+  };
+  if (payload.scenes.length === 0) {
+    warnUnreadable();
+    return SKIPPED;
+  }
+  const outcome = await launchMulti(
     {
       project_id: projectId,
       effect_type: "typo_detection",
@@ -82,4 +105,6 @@ export async function runTypoCheck(
     },
     hooks,
   );
+  if (outcome.ok && "count" in outcome) warnUnreadable();
+  return outcome;
 }

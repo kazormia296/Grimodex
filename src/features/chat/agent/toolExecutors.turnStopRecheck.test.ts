@@ -1,5 +1,13 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import i18next from "@/lib/i18n";
+import {
+  en,
+  ja,
+  refusals,
+  otherFailures,
+} from "@/../electron/test-fixtures/fieldAuthorityRefusal";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "@/../electron/shared/agentRunFixedTextLocales";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { enqueueIpc } from "@/lib/ipcQueue";
 import { agentApplyTreePlan } from "@/features/agent-writes/tree";
@@ -8,6 +16,12 @@ import { beginTimelapseGenesisBarrier } from "@/features/timelapse/genesisBarrie
 import type { AiTreePlan } from "@/features/tree/aiScaffold/types";
 import { executeTool } from "./toolExecutors";
 import { PROTECTED_TOOLS } from "./toolWriteAuthorization";
+import { canonicalAgentToolInputDigest } from "@/../electron/main/agentToolInputDigest";
+import {
+  emptyIdCases,
+  GRANT,
+  nullInputCases,
+} from "@/../electron/shared/agentWriteNullInput.testSupport";
 
 const m = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -31,7 +45,9 @@ vi.mock("../contextBuilder", () => ({
   ensureTokenizer: async () => {},
 }));
 vi.mock("i18next", () => ({ default: { t: (key: string) => key } }));
-vi.mock("@/lib/i18n", () => ({ default: { t: (key: string) => key } }));
+vi.mock("@/lib/i18n", () => ({
+  default: { language: "ja", t: (key: string) => key },
+}));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: () => false,
 }));
@@ -71,6 +87,15 @@ vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
 vi.mock("@/features/codex/api", () => ({ getCodexEntry: m.read }));
 vi.mock("@/features/snippets/api", () => ({ getSnippet: m.read }));
 vi.mock("@/features/foreshadow/api", () => ({ getForeshadow: m.read }));
+vi.mock(
+  "@/../electron/shared/readDomain/core/foreshadowTools",
+  async (original) => ({
+    ...(await original<
+      typeof import("@/../electron/shared/readDomain/core/foreshadowTools")
+    >()),
+    readAiVisibleForeshadowIds: async () => new Set(["h"]),
+  }),
+);
 vi.mock("@/features/chronicle/version", () => ({ getEventVersion: m.read }));
 vi.mock("@/features/codex/version", () => ({
   getCodexEntryVersion: async () => 2,
@@ -105,6 +130,10 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleCodexIndex: m.index,
   scheduleEventIndex: m.index,
 }));
+// 項目の作成・更新から 2.5 秒後に DB を読む予約。動かすと、遅い時に後の試験の呼び出しへ混ざる。
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfill: m.index,
+}));
 vi.mock("@/features/ime/scheduler", () => ({
   scheduleImeExportRefresh: m.index,
 }));
@@ -115,6 +144,8 @@ vi.mock("@/hooks/useAutoSave", () => ({
   hasPendingOrFailedAutoSaveForEntity: () => false,
 }));
 
+// 実行環境が混んでいる時のための上限（既定は 1 秒）。
+const WAIT = { timeout: 10_000 };
 const plan: AiTreePlan = {
   kind: "scaffold",
   ops: [
@@ -376,6 +407,21 @@ function run(name: string, turn = context(), params = fixtures[name][1]) {
   return executeTool(name, "call", params, grant, turn);
 }
 
+it.each([
+  ["update_codex_entry", "name"],
+  ["update_foreshadow", "title"],
+  ["update_event", "title"],
+] as const)("%s は空の %s を書く前に断る", async (name, field) => {
+  const result = await executeTool(
+    name,
+    "call",
+    { ...fixtures[name][1], [field]: " " },
+    grant,
+  );
+  expect(result.error).toBe(`${field} must not be empty`);
+  expect(m.invoke).not.toHaveBeenCalled();
+});
+
 type Guard = { allow(): boolean; cancelledValue: unknown };
 function dispatch(
   name: string,
@@ -430,6 +476,58 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it.each([...nullInputCases, ...emptyIdCases])(
+  "$tool の $field の null・空文字の扱い（$input）",
+  async ({ tool, input, legacy }) => {
+    dispatch(tool, async () => {});
+    const result = await executeTool(tool, "call", input, grant, context());
+    const refused = legacy !== null && legacy !== GRANT;
+    expect(result.error ?? null).toBe(refused ? legacy : null);
+    expect(sent).toHaveBeenCalledTimes(refused ? 0 : 1);
+    if (refused) return;
+    // Main の許可の照合と同じ比べ方。
+    const { payload } = sent.mock.calls[0]![1];
+    expect(
+      canonicalAgentToolInputDigest(
+        tool,
+        payload,
+        false,
+        "model",
+        "effective",
+      ) === canonicalAgentToolInputDigest(tool, input, true),
+    ).toBe(legacy === null);
+  },
+);
+
+for (const [name, refusal] of Object.entries(refusals)) {
+  it.each([
+    ["ja", refusal, ja],
+    ["en", refusal, en],
+    ...otherFailures.map((message) => ["ja", message, message]),
+  ])(
+    `${name}: 行だけを訳し AI の文を保つ %s %s`,
+    async (language, error, summary) => {
+      i18next.language = language;
+      m.invoke.mockRejectedValueOnce(new Error(error));
+      expect(await run(name)).toMatchObject({ summary, error });
+      expect(m.invoke.mock.calls[0]?.[0]).toBe(fixtures[name][0]);
+    },
+  );
+}
+
+it.each(["ja", "en"] as const)(
+  "delete_event: 行も AI も削除の固定文 %s",
+  async (language) => {
+    i18next.language = language;
+    m.invoke.mockRejectedValueOnce(new Error(refusals.update_event));
+    const text = AGENT_RUN_FIXED_TEXT_LOCALES[language].executionFailed;
+    expect(await run("delete_event")).toMatchObject({
+      summary: text,
+      error: text,
+    });
+  },
+);
+
 it("書込み台帳と入力が過不足なく一致する", () => {
   expect(Object.keys(fixtures).sort()).toEqual(
     [...PROTECTED_TOOLS.keys()].sort(),
@@ -469,8 +567,9 @@ for (const name of PROTECTED_TOOLS.keys()) {
     m.invoke.mockImplementation(invoke);
     const task = run(name);
     try {
-      await vi.waitFor(() =>
-        expect(m.invoke.mock.calls[0]?.[0]).toBe(fixtures[name][0]),
+      await vi.waitFor(
+        () => expect(m.invoke.mock.calls[0]?.[0]).toBe(fixtures[name][0]),
+        WAIT,
       );
       expect(shouldAbort).not.toHaveBeenCalled();
       stopped = true;
@@ -508,8 +607,9 @@ it.each([
     ...(!tree && { content: "body" }),
   });
   try {
-    await vi.waitFor(() =>
-      expect(tree ? m.hold : m.fence).toHaveBeenCalledOnce(),
+    await vi.waitFor(
+      () => expect(tree ? m.hold : m.fence).toHaveBeenCalledOnce(),
+      WAIT,
     );
     expect(m.invoke).not.toHaveBeenCalled();
     stopped = true;
@@ -537,18 +637,40 @@ it.each([
   });
   dispatch(name, async () => {});
   const task = run(name);
-  await vi.waitFor(() => expect(wait).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(wait).toHaveBeenCalledOnce(), WAIT);
   expect(m.invoke).not.toHaveBeenCalled();
   stopped = true;
   gate.release();
   checkStopped(await task);
 });
 
+it("apply_ai_tree_plan: 履歴の待機中に作業場が切り替わったら、送らずに失敗を返す", async () => {
+  const gate = deferred();
+  m.hold.mockImplementationOnce(async () => {
+    await gate.promise;
+    return vi.fn();
+  });
+  dispatch("apply_ai_tree_plan", async () => {});
+  const task = run("apply_ai_tree_plan");
+  await vi.waitFor(() => expect(m.hold).toHaveBeenCalledOnce());
+  setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 2 });
+  gate.release();
+  const result = await task;
+  expect(m.invoke).not.toHaveBeenCalled();
+  expect(m.push).not.toHaveBeenCalled();
+  // 受け手は error の文の有無で失敗を見分ける。
+  expect(result).toMatchObject({
+    content: null,
+    error: "agent tool mutation authority changed",
+    summary: "agent tool mutation authority changed",
+  });
+});
+
 it("update_event: 停止した書込みを静止処理が正常に待ち終える", async () => {
   const gate = deferred();
   dispatch("update_event", () => gate.promise);
   const task = run("update_event");
-  await vi.waitFor(() => expect(m.invoke).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(m.invoke).toHaveBeenCalledOnce(), WAIT);
   stopped = true;
   const drain = awaitPendingAuthoritativeMutations();
   gate.release();

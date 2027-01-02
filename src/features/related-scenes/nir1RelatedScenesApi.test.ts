@@ -1,6 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const h = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
+const h = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  listen: vi.fn(),
+  repair: vi.fn(),
+  current: vi.fn(),
+}));
+vi.mock("@/features/semantic-search/api", () => ({
+  scheduleRepairs: h.repair,
+}));
+vi.mock("@/runtime/workspaceIdentity", () => ({
+  getCurrentWorkspaceIdentity: () => ({ path: "/workspace", openRevision: 1 }),
+  isCurrentWorkspaceIdentity: h.current,
+}));
 vi.mock("@/lib/tauri", () => ({ invoke: h.invoke, listen: h.listen }));
 
 import {
@@ -35,6 +47,26 @@ describe("Related Scenes typed renderer wire", () => {
       currentSceneId: "s2",
       query: "  Saved query\n",
     });
+  });
+
+  it("補修する場面は検索開始時と同じ作業場に限る", async () => {
+    const request = {
+      expectedWorkspacePath: "/workspace",
+      projectId: "p",
+      currentSceneId: "s2",
+      query: "q",
+    };
+    const response = {
+      status: "raw-ready",
+      denseHits: [],
+      repairSceneIds: ["s1"],
+    };
+    h.invoke.mockResolvedValueOnce(response).mockResolvedValueOnce(response);
+    h.current.mockReturnValueOnce(false).mockReturnValueOnce(true);
+    await beginRelatedScenes(request);
+    expect(h.repair).not.toHaveBeenCalled();
+    expect(await beginRelatedScenes(request)).toBe(response);
+    expect(h.repair).toHaveBeenCalledExactlyOnceWith("p", ["s1"]);
   });
 
   it("keeps continuation, release and qualification capabilities opaque", async () => {

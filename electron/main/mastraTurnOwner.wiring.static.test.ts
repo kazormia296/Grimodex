@@ -1,5 +1,5 @@
 import { setImmediate } from "node:timers/promises";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import {
   MASTRA_AGENT_TURN_ANSWER_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
@@ -12,6 +12,8 @@ import {
 import { createMastraWriteToolDefinitions } from "../shared/mastraWriteToolDefinitions.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import type { AgentWireArgs } from "./mastra/agentWire.js";
+import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
+import type { NativeMemoryBackend } from "./mastra/napiMemoryBackend.js";
 
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -21,8 +23,8 @@ import { IPC, type Envelope } from "../shared/ipcContract.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
 
-// 起動を実際に行うため、負荷の高い時の既定の 5 秒では時間切れになり得る。
-vi.setConfig({ testTimeout: 30_000 });
+// 最初の試験は index.ts と依存先の読み込みを含み、負荷の高い機械では 30 秒を超える。
+vi.setConfig({ testTimeout: 120_000 });
 
 afterEach(() => {
   vi.doUnmock("@mastra/core/tools");
@@ -32,7 +34,7 @@ afterEach(() => {
 });
 
 // 記録が無効な起動では factory は呼ばれず、shutdown はローカルなオブジェクトの
-// メソッド。終了試験だけ、宣言直後にその参照を公開する写しを使う。呼出し側は変更しない。
+// メソッド。記録を観測する試験だけ、宣言直後にその参照を渡す写しを使う。
 async function importWithRecording() {
   const { default: ts } = await import("typescript");
   const text = await readFile(new URL("./index.ts", import.meta.url), "utf8");
@@ -55,12 +57,12 @@ async function importWithRecording() {
   );
   await writeFile(
     copy,
-    `export let recordingForTest;\n${text.slice(0, end)}\nrecordingForTest = agentRunRecording;\n${text.slice(end)}`,
+    `import { vi } from "vitest";\nexport const onRecording = vi.fn();\n${text.slice(0, end)}\nonRecording(agentRunRecording);\n${text.slice(end)}`,
     { flag: "wx" },
   );
   try {
     return (await import(/* @vite-ignore */ copy)) as {
-      recordingForTest: ProductAgentRunRecording;
+      onRecording: Mock<(recording: ProductAgentRunRecording) => void>;
     };
   } finally {
     await unlink(copy);
@@ -155,7 +157,15 @@ function stubServices() {
   }));
 }
 
-async function boot({ unavailable = false, exposeRecording = false } = {}) {
+async function boot({
+  unavailable = false,
+  exposeRecording = false,
+  memoryOwner,
+}: {
+  unavailable?: boolean;
+  exposeRecording?: boolean;
+  memoryOwner?: MemoryRuntimeOwner;
+} = {}) {
   vi.resetModules();
   vi.stubEnv("GRIMODEX_APP_VERSION", "test");
   stubServices();
@@ -277,10 +287,25 @@ async function boot({ unavailable = false, exposeRecording = false } = {}) {
       vi.spyOn(owner, "setSuccessfulWriteProcessor");
       return owner;
     });
-  const recordingModule = exposeRecording
-    ? await importWithRecording()
-    : undefined;
-  if (!exposeRecording) await import("./index.js");
+  const runtime = await import("./mastra/memoryRuntimeOwner.js");
+  const constructMemory = vi.spyOn(runtime, "MemoryRuntimeOwner");
+  const wireMemory = vi.spyOn(
+    await import("./mastraMemoryOwnerWiring.js"),
+    "mastraMemoryOwnerWiring",
+  );
+  const onRecording =
+    exposeRecording || memoryOwner
+      ? (await importWithRecording()).onRecording
+      : undefined;
+  if (!onRecording) await import("./index.js");
+  if (memoryOwner && onRecording) {
+    // 定数は閉じたまま、記録の状態と配線の戻り値を識別できるようにする。
+    open.mockReturnValue(true);
+    onRecording.mockImplementation((recording) => {
+      Object.assign(recording, { recordingState: "unavailable" });
+    });
+    wireMemory.mockReturnValue({ memoryOwner });
+  }
   await then.mock.calls[0][0]();
   const handler = handle.mock.calls.find(
     ([channel]) => channel === IPC.invoke,
@@ -313,12 +338,21 @@ async function boot({ unavailable = false, exposeRecording = false } = {}) {
       typeof owners.createMastraTurnOwner
     >,
     options: create.mock.calls[0][0],
-    recording: recordingModule?.recordingForTest,
+    constructMemory,
+    wireMemory,
+    onRecording,
+    recording: onRecording?.mock.calls[0][0],
     invoke: (cmd: string, args: object) => handler({ sender }, cmd, args),
   };
 }
 
 describe("index.ts の Mastra turn owner", () => {
+  it("承認の切り出しは製品で開かず、組み立てからも指定しない", async () => {
+    const h = await boot();
+    expect(h.owners.DETACHED_APPROVAL_OPEN).toBe(false);
+    expect(h.options.detachedApprovalOpen).toBeUndefined();
+  });
+
   it("同じ起動情報と閉じた門を loader、owner、IPC で共有し、計画の道具を渡さない", async () => {
     const h = await boot();
     expect(h.gate.MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN).toBe(false);
@@ -364,6 +398,48 @@ describe("index.ts の Mastra turn owner", () => {
       value: { status: "refused", reason: "gate-closed" },
     });
     expect(h.profile.issueCallerIdentity).not.toHaveBeenCalled();
+  });
+
+  it("閉じた起動でもメモリを一度だけ配線し、入口では生成しない", async () => {
+    const h = await boot();
+    expect(h.wireMemory).toHaveBeenCalledExactlyOnceWith({
+      enabled: false,
+      open: false,
+      backend: h.backend,
+    });
+    expect(h.wireMemory).toHaveBeenCalledBefore(h.create);
+    expect(h.constructMemory).not.toHaveBeenCalled();
+    expect(h.options).not.toHaveProperty("runRecording");
+    expect(h.options).not.toHaveProperty("memoryOwner");
+    expect(h.owner.withObservationClear).toBeUndefined();
+  });
+
+  it("回の記録の直後にメモリの配線結果を渡して同じ owner を組み立てる", async () => {
+    const memoryOwner = new MemoryRuntimeOwner({} as NativeMemoryBackend);
+    const h = await boot({ memoryOwner });
+    expect(h.onRecording).toHaveBeenCalledOnce();
+    expect(h.onRecording).toHaveBeenCalledBefore(h.wireMemory);
+    expect(h.wireMemory).toHaveBeenCalledExactlyOnceWith({
+      enabled: false,
+      open: true,
+      backend: h.backend,
+    });
+    expect(h.wireMemory.mock.calls[0][0].backend).toBe(h.backend);
+    expect(h.wireMemory).toHaveBeenCalledBefore(h.create);
+    expect(h.constructMemory).not.toHaveBeenCalled();
+    expect(h.create).toHaveBeenCalledOnce();
+    expect(h.options.open).toBe(true);
+    expect(h.options.runRecording).toBe(h.recording);
+    expect(h.options.memoryOwner).toBe(memoryOwner);
+    expect(Object.keys(h.options).slice(0, 3)).toEqual([
+      "open",
+      "runRecording",
+      "memoryOwner",
+    ]);
+    expect(h.router.mock.calls[0][13]).toBe(h.owner);
+    expect(memoryOwner.accepting).toBe(true);
+    await h.owner.shutdown();
+    expect(memoryOwner.accepting).toBe(false);
   });
 
   it("egress に一度登録し、停止の文脈と強制停止を owner に届ける", async () => {

@@ -47,6 +47,7 @@ function chain(rows: unknown[]) {
   return {
     from: vi.fn().mockReturnThis(),
     innerJoin: vi.fn().mockReturnThis(),
+    leftJoin: vi.fn().mockReturnThis(),
     where: vi.fn().mockResolvedValue(rows),
   };
 }
@@ -71,6 +72,38 @@ describe("getSceneForeshadowContext setup dedup", () => {
       );
     const ctx = await getSceneForeshadowContext("scene-1");
     expect(ctx.payoffs[0]?.setupSceneTitle).toBe("手動");
+  });
+
+  it("場面側の分類では除外したノートの弱い仕掛けを使わない", async () => {
+    const setup = {
+      foreshadowId: "f1",
+      sceneId: "scene-1",
+      nodeProjectId: "project",
+      isOrphan: false,
+      archivedAt: null,
+      strength: "overt",
+      nodeType: "scene",
+    };
+    mockSelect
+      .mockReturnValueOnce(chain([{ ...setup, notes: "notes" }]))
+      .mockReturnValueOnce(chain([]))
+      .mockReturnValueOnce(
+        chain([{ id: "f1", projectId: "project", loadBearing: "critical" }]),
+      )
+      .mockReturnValueOnce(
+        chain([
+          setup,
+          {
+            ...setup,
+            sceneId: "note-1",
+            nodeType: "note",
+            contextMode: "hidden",
+            strength: "subtle",
+          },
+        ]),
+      );
+    const ctx = await getSceneForeshadowContext("scene-1");
+    expect(ctx.setups[0]?.derivedLabel).toBe("seeded");
   });
 
   it("returns one setup row per foreshadow when multiple setups exist in scene", async () => {

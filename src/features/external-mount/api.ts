@@ -29,12 +29,19 @@ export async function readExternalFile(
   return invoke<string>("external_mount_read_file", { rootId, relPath });
 }
 
+/** 書いた file の mtime を、走査と同じ形で返す。 */
 export async function writeExternalFile(
   rootId: string,
   relPath: string,
   content: string,
-): Promise<void> {
-  return invoke("external_mount_write_file", { rootId, relPath, content });
+  expectedContent?: string,
+): Promise<string> {
+  return invoke<string>("external_mount_write_file", {
+    rootId,
+    relPath,
+    content,
+    ...(expectedContent !== undefined && { expectedContent }),
+  });
 }
 
 export async function getExternalFileMtime(

@@ -118,6 +118,7 @@ import {
 import type { ChatSession } from "./chatTypes";
 import { useAiSettingsStore } from "./store";
 import { DEFAULT_AI_SETTINGS } from "./types";
+import { resolveChatTurnRoute } from "./turn/resolveTurnRoute";
 import { pendingCompletedTurnPersistence } from "@/application/chat/pendingCompletedTurnPersistence";
 
 // Helper to set up chained drizzle query mock
@@ -979,6 +980,7 @@ describe("chatApi - Ollama endpoint snapshots", () => {
         resolvedToolProtocol: "native",
         expectedOllamaEndpoint: "http://127.0.0.1:11434",
       }),
+      expect.anything(),
     );
   });
 });
@@ -999,6 +1001,117 @@ describe("chatApi - session title usage scope", () => {
     useAiSettingsStore.setState({ settings: { ...DEFAULT_AI_SETTINGS } });
   });
 
+  it.each([false, true])(
+    "題名は Ollama の元の接続先だけを使う（URL 変更: %s）",
+    async (changed) => {
+      const route = resolveChatTurnRoute({
+        surface: "chat",
+        activeSettings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "ollama",
+          model: "local:latest",
+        },
+        taskEffort: "low",
+      });
+      if (changed) {
+        useAiSettingsStore.setState(({ settings }) => ({
+          settings: { ...settings!, ollamaEndpoint: "http://localhost:23456" },
+        }));
+      } else {
+        vi.mocked(invoke).mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "題" }],
+          stopReason: "end_turn",
+        });
+      }
+      const title = await generateSessionTitle(
+        "質問",
+        "返事",
+        route,
+        "ja",
+        "A",
+      );
+      if (changed) {
+        expect(title).toBeNull();
+        expect(invoke).not.toHaveBeenCalled();
+        return;
+      }
+      expect(title).toBe("題");
+      expect(invoke).toHaveBeenCalledExactlyOnceWith(
+        "send_chat_message",
+        expect.objectContaining({
+          provider: "ollama",
+          model: route.model,
+          expectedOllamaEndpoint: route.resolvedOllamaEndpoint,
+        }),
+        expect.anything(),
+      );
+      expect(mockRecordAiUsage).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: "ollama", model: route.model }),
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "題名は OpenRouter の元の上流の固定だけを使う（固定の変更: %s）",
+    async (changed) => {
+      const route = resolveChatTurnRoute({
+        surface: "chat",
+        activeSettings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "anthropic/claude-sonnet-4",
+          openrouterProviderPin: "anthropic",
+        },
+        taskEffort: "low",
+      });
+      useAiSettingsStore.setState({
+        settings: {
+          ...route.effectiveSettings,
+          openrouterProviderPin: changed ? "amazon-bedrock" : "anthropic",
+        },
+      });
+      if (!changed) {
+        vi.mocked(invoke).mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "題" }],
+          stopReason: "end_turn",
+        });
+      }
+      await expect(
+        generateSessionTitle("質問", "返事", route, "ja", "A"),
+      ).resolves.toBe(changed ? null : "題");
+      expect(invoke).toHaveBeenCalledTimes(changed ? 0 : 1);
+    },
+  );
+
+  it("OpenAI 互換では同名の推論モデルの引数を題名に付けない", async () => {
+    const route = resolveChatTurnRoute({
+      surface: "chat",
+      activeSettings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "openai-compatible",
+        model: "gpt-5",
+        openaiCompatible: { baseUrl: "https://example.org/v1" },
+      },
+      taskEffort: "low",
+    });
+    useAiSettingsStore.setState({ settings: route.effectiveSettings });
+    vi.mocked(invoke).mockResolvedValueOnce({
+      blocks: [{ type: "text", content: "題" }],
+      stopReason: "end_turn",
+    });
+    await expect(
+      generateSessionTitle("質問", "返事", route, "ja", "A"),
+    ).resolves.toBe("題");
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(
+      "send_chat_message",
+      expect.objectContaining({
+        reasoningEnabled: null,
+        reasoningEffort: null,
+      }),
+      expect.anything(),
+    );
+  });
+
   it("records usage against the project captured by the chat turn", async () => {
     vi.mocked(invoke).mockResolvedValueOnce({
       blocks: [{ type: "text", content: "Captured title" }],
@@ -1011,7 +1124,11 @@ describe("chatApi - session title usage scope", () => {
       generateSessionTitle(
         "Question",
         "Answer",
-        "openrouter/anthropic/claude-sonnet-4.6",
+        resolveChatTurnRoute({
+          surface: "chat",
+          activeSettings: useAiSettingsStore.getState().settings!,
+          taskEffort: "low",
+        }),
         "ja",
         "captured-project",
       ),
@@ -1019,6 +1136,7 @@ describe("chatApi - session title usage scope", () => {
 
     expect(mockRecordAiUsage).toHaveBeenCalledWith({
       surface: "session_title",
+      provider: "openrouter",
       model: "openrouter/anthropic/claude-sonnet-4.6",
       projectId: "captured-project",
       tokensIn: 3,

@@ -12,6 +12,8 @@ import {
 } from "./chatContentGeneration";
 import * as lazyTransport from "./lazyTransportApi";
 import * as transport from "./singleShotTransport";
+import { resolveChatTurnRoute } from "./turn/resolveTurnRoute";
+import { DEFAULT_AI_SETTINGS } from "./types";
 
 const { tree, getProject, beginAudit, invoke, recordUsage } = vi.hoisted(
   () => ({
@@ -46,6 +48,7 @@ vi.mock("sonner", () => ({
 }));
 const titleState = vi.hoisted(() => ({
   blockedProject: "",
+  bodyWrite: true,
   restricted: false,
   refresh: vi.fn(),
 }));
@@ -82,7 +85,7 @@ vi.mock("@/features/project/projectStore", () => ({
           preset: "custom",
           toggles: {
             chat: id !== titleState.blockedProject,
-            bodyWrite: true,
+            bodyWrite: titleState.bodyWrite,
             analysis: true,
           },
         }),
@@ -112,8 +115,15 @@ vi.mock("@/lib/tauri", () => ({ invoke }));
 vi.mock("./contextBuilder", async () => import("./context/sceneContent"));
 vi.mock("./modelRouting", () => ({ resolveRoleSendOverride: () => ({}) }));
 vi.mock("./store", () => ({
-  useAiSettingsStore: { getState: () => ({ settings: null }) },
+  useAiSettingsStore: {
+    getState: () => ({ settings: titleRoute.effectiveSettings }),
+  },
 }));
+const titleRoute = resolveChatTurnRoute({
+  surface: "chat",
+  activeSettings: { ...DEFAULT_AI_SETTINGS, model: "model" },
+  taskEffort: "low",
+});
 
 function gate() {
   let release!: () => void;
@@ -146,7 +156,7 @@ describe("generateSessionTitle の送信権限", () => {
     englishPrompts.unloaded = true;
     try {
       await expect(
-        generateSessionTitle("質問", "返答", "model", "en", "A"),
+        generateSessionTitle("質問", "返答", titleRoute, "en", "A"),
       ).resolves.toBeNull();
     } finally {
       englishPrompts.unloaded = false;
@@ -155,7 +165,7 @@ describe("generateSessionTitle の送信権限", () => {
   });
 
   const title = (projectId = "A") =>
-    generateSessionTitle("質問", "返答", "model", "ja", projectId);
+    generateSessionTitle("質問", "返答", titleRoute, "ja", projectId);
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -164,6 +174,21 @@ describe("generateSessionTitle の送信権限", () => {
   afterEach(() => {
     titleState.blockedProject = "";
     titleState.restricted = false;
+  });
+
+  it("開始時の経路の照合が失敗しても監査・送信せず null を返す", async () => {
+    const isTitleRoleCurrent = vi.fn(() => {
+      throw new RangeError("invalid route");
+    });
+    await expect(
+      generateSessionTitle("質問", "返答", {
+        ...titleRoute,
+        isTitleRoleCurrent,
+      }),
+    ).resolves.toBeNull();
+    expect(isTitleRoleCurrent).toHaveBeenCalledOnce();
+    expect(beginAudit).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it.each(["policy", "license"])(
@@ -405,6 +430,22 @@ describe("generateSynopsisFromContent の作品境界", () => {
         workspace: null,
       }),
     );
+  });
+
+  it("準備の間に本文の提案がオフになったら、単発の送信を出さない", async () => {
+    const send = vi.fn(() => response);
+    invoke.mockImplementationOnce(async (_command, _args, guard) => {
+      titleState.bodyWrite = false;
+      return guard.allow() ? send() : guard.cancelledValue;
+    });
+    try {
+      await expect(generate()).rejects.toThrow();
+    } finally {
+      titleState.bodyWrite = true;
+    }
+    expect(cancelAiAuditExecution).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+    expect(recordUsage).not.toHaveBeenCalled();
   });
 
   it("送出を許さない時は、単発の送信を出さない", async () => {

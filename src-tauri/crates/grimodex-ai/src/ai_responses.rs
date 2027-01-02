@@ -30,7 +30,7 @@
 
 use crate::{
     AgentMessage, AgentToolDef, AiProvider, AiSettings, ChatParams, ChatResponse, Citation,
-    ProviderEndpoints, ResponseBlock, HERMES_READ_ONLY_TOOL_NAMES,
+    ProviderEndpoints, ProviderTerminal, ResponseBlock, HERMES_READ_ONLY_TOOL_NAMES,
 };
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc};
@@ -345,7 +345,6 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
     let mut citations: Vec<Citation> = Vec::new();
     let mut native_tool_uses = 0usize;
     let mut last_call_id: Option<String> = None;
-    let mut saw_function_call = false;
 
     if let Some(output) = result["output"].as_array() {
         for item in output {
@@ -439,7 +438,6 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
                     }
                 }
                 Some("function_call") => {
-                    saw_function_call = true;
                     let call_id = item["call_id"].as_str().unwrap_or("").to_string();
                     let name = item["name"].as_str().unwrap_or("").to_string();
                     // 低信頼 provider では mutating ツールを silent drop(Chat 経路と対称)。
@@ -448,14 +446,13 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
                     {
                         continue;
                     }
-                    let args_str = item["arguments"].as_str().unwrap_or("{}");
-                    let input: Value =
-                        serde_json::from_str(args_str).unwrap_or(Value::Object(Default::default()));
+                    let (input, input_unreadable) = crate::read_tool_args(&item["arguments"]);
                     last_call_id = Some(call_id.clone()).filter(|id| !id.is_empty());
                     blocks.push(ResponseBlock::ToolUse {
                         id: call_id,
                         name,
                         input,
+                        input_unreadable,
                     });
                     native_tool_uses += 1;
                 }
@@ -469,14 +466,13 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
     let status = result["status"].as_str().unwrap_or("completed");
     let incomplete = status == "incomplete";
 
-    // ツール呼び出しが(drop 後も)残れば tool_use。全て drop されたら通常終了に戻す。
-    let stop_reason = if native_tool_uses > 0 {
-        "tool_use"
-    } else if saw_function_call {
-        // 全 function_call が mutating で drop された → 通常終了扱い。
-        "end_turn"
-    } else if incomplete {
+    // 打ち切りを先に見る：途中で切れた応答のツールは 1 つも実行しない(引数がどこまで
+    // 届いたか分からない)。続いて、ツール呼び出しが(drop 後も)残れば tool_use、
+    // 無い・全て drop されたなら通常終了。
+    let stop_reason = if incomplete {
         "length"
+    } else if native_tool_uses > 0 {
+        "tool_use"
     } else {
         "end_turn"
     }
@@ -501,7 +497,7 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
 /// 非ストリーミング/単発の最初の出力テキストを取り出す(校閲 post-effect 用)。
 /// `output_text`(集約フィールド、互換 gateway では欠落しうる) → `output[].message.
 /// output_text` の順で探す。
-fn extract_first_output_text(result: &Value) -> anyhow::Result<String> {
+pub(crate) fn extract_first_output_text(result: &Value) -> anyhow::Result<String> {
     if let Some(s) = result["output_text"].as_str() {
         if !s.is_empty() {
             return Ok(s.to_string());
@@ -589,30 +585,33 @@ pub fn interpret_stream_event(json: &Value) -> StreamAction<'_> {
                 StreamAction::ThinkingDelta(d)
             }
         }
-        Some("response.completed") | Some("response.incomplete") => {
+        Some("response.completed" | "response.incomplete" | "response.failed") => {
             let resp = &json["response"];
-            let usage = &resp["usage"];
-            let status = resp["status"].as_str().unwrap_or("completed");
-            // incomplete は理由(max_output_tokens / content_filter 等)に依らず
-            // 打ち切りなので length 扱い(非ストリーム parse_output と揃える)。
-            let stop_reason = if status == "incomplete" {
+            let status = resp["status"].as_str().unwrap_or_default();
+            if json["type"] == "response.failed"
+                || matches!(status, "failed" | "cancelled" | "canceled" | "error")
+                || !resp["error"].is_null()
+            {
+                let msg = resp["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Responses stream failed");
+                return StreamAction::Failed(omit_error_ciphertext(msg));
+            }
+            let stop_reason = if json["type"] == "response.incomplete" || status == "incomplete" {
                 "length"
-            } else {
+            } else if status == "completed" || status.trim().is_empty() {
                 "end_turn"
+            } else {
+                status
             }
             .to_string();
+            let (input_tokens, output_tokens, cache_read_tokens) = stream_usage(resp);
             StreamAction::Completed {
-                input_tokens: usage["input_tokens"].as_u64(),
-                output_tokens: usage["output_tokens"].as_u64(),
-                cache_read_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
                 stop_reason,
             }
-        }
-        Some("response.failed") => {
-            let msg = json["response"]["error"]["message"]
-                .as_str()
-                .unwrap_or("Responses stream failed");
-            StreamAction::Failed(omit_error_ciphertext(msg))
         }
         Some("error") => {
             let msg = json["message"].as_str().unwrap_or("Responses stream error");
@@ -620,6 +619,52 @@ pub fn interpret_stream_event(json: &Value) -> StreamAction<'_> {
         }
         _ => StreamAction::Ignore,
     }
+}
+
+fn stream_usage(response: &Value) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let usage = &response["usage"];
+    (
+        usage["input_tokens"].as_u64(),
+        usage["output_tokens"].as_u64(),
+        usage["input_tokens_details"]["cached_tokens"].as_u64(),
+    )
+}
+
+/// 失敗時も使用量は Err に残し、呼出し側に表示するメッセージは変えない。
+#[derive(Debug)]
+pub struct ResponsesStreamFailure {
+    message: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+}
+
+impl std::fmt::Display for ResponsesStreamFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ResponsesStreamFailure {}
+
+// 終端は delta を含む全文。送出済みの本文と先頭が一致するときだけ残りを送る。
+fn final_text_delta(response: &Value, sent: &str) -> Option<String> {
+    let mut text = match response["output_text"].as_str().filter(|s| !s.is_empty()) {
+        Some(text) => text.to_owned(),
+        None => response["output"]
+            .as_array()?
+            .iter()
+            .filter(|item| item["type"] == "message")
+            .flat_map(|item| item["content"].as_array().into_iter().flatten())
+            .filter(|part| part["type"] == "output_text")
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+    };
+    if text.len() <= sent.len() || !text.starts_with(sent) {
+        return None;
+    }
+    text.drain(..sent.len());
+    Some(text)
 }
 
 /// stream-chunk emit のペイロード。毎 delta に `json!` で Value ツリーを組み立てず、
@@ -890,107 +935,113 @@ pub async fn send_stream(
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
     let mut stop_reason = "end_turn".to_string();
-    let mut provider_terminal_observed = false;
-    let mut input_tokens: Option<u64> = None;
-    let mut output_tokens: Option<u64> = None;
-    let mut cache_read_tokens: Option<u64> = None;
+    let terminal = ProviderTerminal::Pending;
+    let mut input_tokens = None;
+    let mut output_tokens = None;
+    let mut cache_read_tokens = None;
+    let mut sent_text = Some(String::new());
+    let emit_chunk = |delta: &str, block_type| {
+        emitter.emit(
+            &chunk_event,
+            serde_json::to_value(StreamChunkPayload { delta, block_type }).unwrap_or(Value::Null),
+        );
+    };
 
     'responses_stream: loop {
         let next_chunk = tokio::select! {
             biased;
-            chunk = stream.next() => chunk,
             _ = crate::wait_for_stream_abort(abort_flag.as_ref()) => None,
+            chunk = stream.next() => chunk,
         };
-        let Some(bytes) = crate::resolve_provider_stream_item(
-            next_chunk,
-            abort_flag.load(Ordering::Acquire),
-            provider_terminal_observed,
-            &mut stop_reason,
-        )?
-        else {
-            break;
-        };
-        buf.push_str(&String::from_utf8_lossy(&bytes));
+        let aborted = abort_flag.load(Ordering::Acquire);
+        let eof = next_chunk.is_none() && !aborted;
+        if let Some(Ok(bytes)) = &next_chunk {
+            buf.push_str(&String::from_utf8_lossy(bytes));
+        } else if !eof {
+            buf.clear();
+        }
         if buf.len() > crate::MAX_SSE_BUFFER_BYTES
             && crate::find_sse_frame_separator(&buf).is_none()
         {
-            if provider_terminal_observed {
-                break 'responses_stream;
-            }
-            return Err(anyhow::anyhow!(
-                "SSE buffer exceeded {} bytes without a frame separator",
-                crate::MAX_SSE_BUFFER_BYTES
-            ));
+            terminal.on_buffer_overflow(abort_flag.load(Ordering::Acquire), &mut stop_reason)?;
+            break 'responses_stream;
         }
 
-        while let Some((pos, sep_len)) = crate::find_sse_frame_separator(&buf) {
+        // 正常な EOF に限り、空行のない末尾も終端判定の前に読み切る。
+        while let Some((pos, sep_len)) = crate::find_sse_frame_separator(&buf)
+            .or_else(|| (eof && !buf.is_empty()).then_some((buf.len(), 0)))
+        {
             let chunk_str = buf[..pos].to_string();
             buf.drain(..pos + sep_len);
 
             for line in chunk_str.lines() {
-                let Some(rest) = line.strip_prefix("data: ") else {
+                let Some(rest) = line.strip_prefix("data:") else {
                     continue;
                 };
-                let data = rest.trim_end_matches('\r');
-                if data == "[DONE]" {
-                    provider_terminal_observed = true;
-                    break;
+                let data = rest.trim();
+                if terminal.check_abort(&abort_flag, &mut stop_reason) || data == "[DONE]" {
+                    break 'responses_stream;
                 }
                 let Ok(json) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
-                match interpret_stream_event(&json) {
+                let result = match interpret_stream_event(&json) {
                     StreamAction::TextDelta(d) => {
-                        emitter.emit(
-                            &chunk_event,
-                            serde_json::to_value(StreamChunkPayload {
-                                delta: d,
-                                block_type: "text",
-                            })
-                            .unwrap_or(serde_json::Value::Null),
-                        );
+                        // 終端との照合用にストリーム全体を無制限に保持しない。
+                        if let Some(sent) = &mut sent_text {
+                            if sent.len() + d.len() <= crate::MAX_SSE_BUFFER_BYTES {
+                                sent.push_str(d);
+                            } else {
+                                sent_text = None;
+                            }
+                        }
+                        emit_chunk(d, "text");
+                        continue;
                     }
                     StreamAction::ThinkingDelta(d) => {
-                        emitter.emit(
-                            &chunk_event,
-                            serde_json::to_value(StreamChunkPayload {
-                                delta: d,
-                                block_type: "thinking",
-                            })
-                            .unwrap_or(serde_json::Value::Null),
-                        );
+                        emit_chunk(d, "thinking");
+                        continue;
                     }
+                    StreamAction::Ignore => continue,
                     StreamAction::Completed {
                         input_tokens: it,
                         output_tokens: ot,
                         cache_read_tokens: cr,
                         stop_reason: sr,
                     } => {
-                        let first_provider_terminal = !provider_terminal_observed;
-                        provider_terminal_observed = true;
-                        if it.is_some() {
-                            input_tokens = it;
-                        }
-                        if ot.is_some() {
-                            output_tokens = ot;
-                        }
-                        if cr.is_some() {
-                            cache_read_tokens = cr;
-                        }
-                        if first_provider_terminal {
-                            stop_reason = sr;
-                        }
+                        (input_tokens, output_tokens, cache_read_tokens) = (it, ot, cr);
+                        Ok(sr)
                     }
                     StreamAction::Failed(msg) => {
-                        crate::reject_provider_stream_failure_before_terminal(
-                            provider_terminal_observed,
-                            msg,
-                        )?;
-                        break 'responses_stream;
+                        (input_tokens, output_tokens, cache_read_tokens) =
+                            stream_usage(&json["response"]);
+                        Err(ResponsesStreamFailure {
+                            message: msg,
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                        })
                     }
-                    StreamAction::Ignore => {}
+                };
+                if json["type"] != "error" {
+                    if let Some(delta) = sent_text
+                        .as_deref()
+                        .and_then(|sent| final_text_delta(&json["response"], sent))
+                    {
+                        emit_chunk(&delta, "text");
+                    }
                 }
+                if !terminal.check_abort(&abort_flag, &mut stop_reason) {
+                    stop_reason = result?;
+                }
+                break 'responses_stream;
             }
+        }
+
+        if crate::resolve_provider_stream_item(next_chunk, aborted, terminal, &mut stop_reason)?
+            .is_none()
+        {
+            break;
         }
     }
 
@@ -1507,7 +1558,9 @@ mod tests {
         assert_eq!(resp.stop_reason, "tool_use");
         assert_eq!(resp.blocks.len(), 1);
         match &resp.blocks[0] {
-            ResponseBlock::ToolUse { id, name, input } => {
+            ResponseBlock::ToolUse {
+                id, name, input, ..
+            } => {
                 assert_eq!(id, "call_42");
                 assert_eq!(name, "search_codex");
                 assert_eq!(input["q"], "鍵");
@@ -1569,6 +1622,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resp.stop_reason, "length");
+    }
+
+    #[test]
+    fn parse_output_incomplete_never_asks_to_run_tools() {
+        for block_mutating_on_native in [false, true] {
+            for (name, arguments) in [
+                ("search_codex", "{\"query\":\"a\"}"),
+                ("search_codex", "{\"query\":\"a"),
+                ("create_event", "{}"),
+            ] {
+                let result = json!({
+                    "status": "incomplete",
+                    "incomplete_details": { "reason": "max_output_tokens" },
+                    "output": [
+                        { "type": "function_call", "call_id": "c1",
+                          "name": name, "arguments": arguments }
+                    ]
+                });
+                let resp = parse_output(
+                    &result,
+                    &ParseResponsesOptions {
+                        block_mutating_on_native,
+                    },
+                )
+                .unwrap();
+                assert_eq!(resp.stop_reason, "length", "{name} {arguments}");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_output_tool_arguments_separate_empty_from_unreadable() {
+        for (arguments, input, unreadable) in [
+            (json!("{\"query\":\"a\"}"), json!({ "query": "a" }), false),
+            (json!({ "query": "a" }), json!({ "query": "a" }), false),
+            (json!("{}"), json!({}), false),
+            (json!(""), json!({}), false),
+            (json!("{\"query\":\"a"), json!({}), true),
+            (json!("[1]"), json!({}), true),
+        ] {
+            let result = json!({
+                "status": "completed",
+                "output": [
+                    { "type": "function_call", "call_id": "c1",
+                      "name": "search_codex", "arguments": arguments }
+                ]
+            });
+            let resp = parse_output(
+                &result,
+                &ParseResponsesOptions {
+                    block_mutating_on_native: false,
+                },
+            )
+            .unwrap();
+            let resp = serde_json::to_value(&resp).unwrap();
+            let call = &resp["blocks"][0];
+            assert_eq!(resp["stopReason"], "tool_use", "{arguments}");
+            assert_eq!(call["input"], input, "{arguments}");
+            let mark = unreadable.then_some(json!(true));
+            assert_eq!(call.get("inputUnreadable"), mark.as_ref(), "{arguments}");
+        }
     }
 
     #[test]
@@ -1830,6 +1944,43 @@ mod tests {
     }
 
     #[test]
+    fn interpret_stream_event_completed_with_failure_status() {
+        for status in ["failed", "cancelled", "canceled", "error"] {
+            let event = json!({
+                "type": "response.completed",
+                "response": {"status": status, "stop_reason": "end_turn"}
+            });
+            assert!(matches!(
+                interpret_stream_event(&event),
+                StreamAction::Failed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn interpret_stream_event_incomplete_with_or_without_status() {
+        for event in [
+            json!({"type": "response.incomplete", "response": {}}),
+            json!({"type": "response.incomplete", "response": {"status": "completed"}}),
+            json!({"type": "response.completed", "response": {"status": "incomplete"}}),
+        ] {
+            assert!(matches!(
+                interpret_stream_event(&event),
+                StreamAction::Completed { stop_reason, .. } if stop_reason == "length"
+            ));
+        }
+    }
+
+    #[test]
+    fn interpret_stream_event_completed_preserves_unknown_status() {
+        let event = json!({"type": "response.completed", "response": {"status": "eos"}});
+        assert!(matches!(
+            interpret_stream_event(&event),
+            StreamAction::Completed { stop_reason, .. } if stop_reason == "eos"
+        ));
+    }
+
+    #[test]
     fn interpret_stream_event_failed_and_error() {
         let failed = json!({
             "type": "response.failed",
@@ -1850,56 +2001,14 @@ mod tests {
     }
 
     #[test]
-    fn responses_terminal_marker_wins_abort_stream_error_and_late_failed() -> anyhow::Result<()> {
-        let completed = json!({
-            "type": "response.completed",
-            "response": {
-                "status": "completed",
-                "usage": { "input_tokens": 5, "output_tokens": 3 }
-            }
-        });
-        let (mut stop_reason, provider_terminal_observed) = match interpret_stream_event(&completed)
-        {
-            StreamAction::Completed {
-                stop_reason: completed_reason,
-                ..
-            } => (completed_reason, true),
-            other => panic!("expected Completed, got {other:?}"),
-        };
-
-        let aborted = crate::resolve_provider_stream_item::<Vec<u8>, std::io::Error>(
-            None,
-            true,
-            provider_terminal_observed,
-            &mut stop_reason,
-        )?;
-        assert!(aborted.is_none());
-        assert_eq!(stop_reason, "end_turn");
-
-        let transport_error = crate::resolve_provider_stream_item(
-            Some(Err::<Vec<u8>, _>(std::io::Error::other(
-                "connection reset after response.completed",
-            ))),
-            false,
-            provider_terminal_observed,
-            &mut stop_reason,
-        )?;
-        assert!(transport_error.is_none());
-
-        let late_failed = json!({
-            "type": "response.failed",
-            "response": { "error": { "message": "late failure" } }
-        });
-        let StreamAction::Failed(message) = interpret_stream_event(&late_failed) else {
-            panic!("expected Failed");
-        };
-        crate::reject_provider_stream_failure_before_terminal(provider_terminal_observed, message)?;
-        assert!(crate::reject_provider_stream_failure_before_terminal(
-            false,
-            "failure before terminal".to_string(),
-        )
-        .is_err());
-        Ok(())
+    fn responses_stream_final_text_skips_deltas_across_parts() {
+        let mut response = json!({"output": [{"type":"message", "content":[
+            {"type":"output_text", "text":"最初"},
+            {"type":"output_text", "text":"本文"}
+        ]}]});
+        assert_eq!(final_text_delta(&response, "最初本").as_deref(), Some("文"));
+        response["output_text"] = json!("最初本文");
+        assert_eq!(final_text_delta(&response, "最初本文"), None);
     }
 
     #[test]
@@ -2207,7 +2316,9 @@ mod responses_live_tests {
         for b in &r1.blocks {
             match b {
                 ResponseBlock::Text { content: c } => content.push_str(c),
-                ResponseBlock::ToolUse { id, name, input } => {
+                ResponseBlock::ToolUse {
+                    id, name, input, ..
+                } => {
                     if first_call_id.is_empty() {
                         first_call_id = id.clone();
                     }

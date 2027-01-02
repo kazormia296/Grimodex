@@ -13,7 +13,10 @@ use std::sync::Arc;
 use crate::error::{AppError, AppResult};
 use crate::migration_supervisor::live_db_watch::LiveDbWatch;
 use crate::narrative_extraction::ensure_restore_epochs_for_workspace;
-use crate::open::{claim_workspace_maintenance_exclusive, SwitchingGuard};
+use crate::open::{
+    claim_workspace_maintenance_exclusive, next_restore_copy_time, restore_copy_stamp,
+    SwitchingGuard, RESTORE_COPY_PREFIX,
+};
 use crate::state::{ActiveWorkspace, PinnedWorkspaceDb, WorkspaceAuthority, WorkspaceState};
 use crate::workspace_lease;
 use crate::Database;
@@ -489,9 +492,11 @@ fn live_safety_artifact(
 ) -> AppResult<LiveSafetyArtifact> {
     let backups_dir = workspace.join("backups");
     std::fs::create_dir_all(&backups_dir).map_err(anyhow::Error::from)?;
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
+    let (stamp, _reserved) =
+        reserve_restore_copy_stamp(&backups_dir, next_restore_copy_time(&backups_dir))
+            .map_err(anyhow::Error::from)?;
 
-    let logical = backups_dir.join(format!("grimodex-pre-restore-{stamp}.db"));
+    let logical = backups_dir.join(format!("{RESTORE_COPY_PREFIX}{stamp}.db"));
     let pending = PendingSnapshot::create(&logical)?;
     let logical_result =
         capture_live_snapshot(db_path).and_then(|snapshot| snapshot.write_scrubbed(&pending.path));
@@ -521,6 +526,53 @@ fn live_safety_artifact(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// 復元前の退避の名前に使う日時を、`time_ms` から順に探して 1 つ取る。同じ日時の退避がある時は
+/// 次の 1 ミリ秒へ進み、既にある物を書き換えない。返した `CleanupPath` を持つ間は目印の file があり、
+/// 同時に動くほかの復元は同じ日時を取れない。
+fn reserve_restore_copy_stamp(
+    backups_dir: &Path,
+    time_ms: i64,
+) -> io::Result<(String, CleanupPath)> {
+    for time_ms in time_ms..time_ms.saturating_add(1000) {
+        let Some(stamp) = restore_copy_stamp(time_ms) else {
+            break;
+        };
+        let path = |suffix: &str| backups_dir.join(format!("{RESTORE_COPY_PREFIX}{stamp}{suffix}"));
+        let reserved = path(".reserved");
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&reserved)
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+        let reserved = CleanupPath::new(reserved);
+        let unused = [".db", ".db.gz", ".forensic"].iter().all(|suffix| {
+            std::fs::symlink_metadata(path(suffix))
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        });
+        if unused {
+            return Ok((stamp, reserved));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "復元前の退避に使える日時がありません",
+    ))
+}
+
+/// 復元の前に書いておいた gzip の控えを、復元前の退避の名前に付け替える。
+fn name_as_restore_copy(backups_dir: &Path, copy: &Path) -> io::Result<()> {
+    let (stamp, _reserved) =
+        reserve_restore_copy_stamp(backups_dir, next_restore_copy_time(backups_dir))?;
+    let named = backups_dir.join(format!("{RESTORE_COPY_PREFIX}{stamp}.db.gz"));
+    crate::fs_replace::rename_replace_with_retry(copy, &named)?;
+    crate::sync_parent_dir(&named);
+    Ok(())
 }
 
 fn sqlite_corruption(error: &rusqlite::Error) -> bool {
@@ -727,6 +779,7 @@ pub fn install_staged_workspace_db(
         .switching
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let _switching_guard = SwitchingGuard(&ws_state.switching);
+    let mut gzip_copy: Option<PathBuf> = None;
     let detached_active = if options.detach_active_workspace {
         let old = {
             let mut inner = ws_state.inner.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -762,10 +815,15 @@ pub fn install_staged_workspace_db(
         if let Err(error) = std::fs::create_dir_all(&backups_dir) {
             tracing::warn!("restore: cannot create backups dir for safety copy: {error}");
         } else {
+            // まず自動の世代の名前で書き、復元が成功した時に退避の名前へ付け替える。断った回の
+            // 控えが、前に成功した復元の退避を掃除の枠から外さないようにするため。
             let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
             let safety = backups_dir.join(format!("grimodex-{timestamp}.db.gz"));
-            if let Err(error) = old.authority.db().backup_to(&safety) {
-                tracing::warn!("restore: pre-restore safety backup failed (continuing): {error}");
+            match old.authority.db().backup_to(&safety) {
+                Ok(()) => gzip_copy = Some(safety),
+                Err(error) => tracing::warn!(
+                    "restore: pre-restore safety backup failed (continuing): {error}"
+                ),
             }
         }
 
@@ -1227,6 +1285,11 @@ pub fn install_staged_workspace_db(
             // in-memory state.
             if let Some(on_reopened) = options.on_reopened.take() {
                 on_reopened();
+            }
+            if let Some(copy) = &gzip_copy {
+                if let Err(error) = name_as_restore_copy(&backups_dir, copy) {
+                    tracing::warn!("restore: {copy:?} keeps its automatic name: {error}");
+                }
             }
             #[cfg(feature = "test-failpoints")]
             hit_restore_failpoint(options.failpoint, RestoreFailpoint::FailFinalizeMarker)
@@ -3372,6 +3435,33 @@ mod tests {
     }
 
     #[test]
+    fn restore_copy_stamps_never_reuse_an_existing_name() {
+        let dir = std::env::temp_dir().join(format!("restore-stamp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create directory");
+        let time = 1_767_225_600_000; // 2026-01-01 00:00:00 UTC
+        let path = |ms: i64, suffix: &str| {
+            let stamp = restore_copy_stamp(time + ms).expect("stamp");
+            dir.join(format!("{RESTORE_COPY_PREFIX}{stamp}{suffix}"))
+        };
+        std::fs::write(path(0, ".db"), b"db").expect("db");
+        std::fs::write(path(1, ".db.gz"), b"gz").expect("gz");
+        std::fs::create_dir(path(2, ".forensic")).expect("forensic");
+
+        let (first, held) = reserve_restore_copy_stamp(&dir, time).expect("first");
+        assert_eq!(first, "20260101-000000003");
+        // 1 つ目を持つ間は、同じ日時を取れない。
+        let (second, _) = reserve_restore_copy_stamp(&dir, time).expect("second");
+        assert_eq!(second, "20260101-000000004");
+        drop(held);
+
+        // 目印は残らず、既にある物は変わらない。
+        assert_eq!(std::fs::read_dir(&dir).expect("read").count(), 3);
+        assert_eq!(std::fs::read(path(0, ".db")).expect("db"), b"db");
+        assert_eq!(std::fs::read(path(1, ".db.gz")).expect("gz"), b"gz");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn restore_refuses_while_another_connection_uses_the_live_database() {
         let (dir, state) = fixture("in-use");
         set_marker(&state, "v1");
@@ -3394,12 +3484,13 @@ mod tests {
         );
         assert_eq!(marker(&state), "v2");
         assert!(!state.switching.load(Ordering::SeqCst));
-        // Refused before the mandatory safety copy was made.
+        // Refused before the mandatory safety copy was made, and the gzip copy
+        // of this attempt does not count as one made by a restore.
         let safety: Vec<_> = std::fs::read_dir(dir.join("backups"))
             .expect("read backups")
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("grimodex-pre-restore-"))
+            .filter(|name| name.starts_with(RESTORE_COPY_PREFIX))
             .collect();
         assert!(safety.is_empty(), "{safety:?}");
         assert_no_internal_restore_files(&dir);

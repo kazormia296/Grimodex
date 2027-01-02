@@ -1393,6 +1393,42 @@ fn record_manual_event_fields(
     )
 }
 
+/// 人が編集した出来事の持ち主を記録する。1 件ずつの編集と、年表のまとめ編集で同じ決まりを使う。
+/// 機械が入れた日付とロックのある日付は、値が変わった欄だけを人にする。
+pub(crate) fn record_human_event_edit(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    date_repaired: bool,
+    date_field_changed: impl Fn(&str) -> bool,
+    updated_at: &str,
+) -> anyhow::Result<()> {
+    // Keep existing manual ownership behavior outside generated or explicitly locked dates.
+    let mut protected = std::collections::HashSet::new();
+    if !date_repaired {
+        let mut stmt = conn.prepare(
+            "SELECT field_path FROM narrative_field_authority WHERE project_id = ?1
+             AND entity_kind = 'event' AND entity_id = ?2 AND (owner_kind = 'system' OR explicit_lock = 1)",
+        )?;
+        protected = stmt
+            .query_map(rusqlite::params![project_id, event_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    let paths: Vec<_> = EVENT_AUTHORITY_FIELDS
+        .iter()
+        .copied()
+        .filter(|path| {
+            !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(path)
+                || (!date_repaired && (!protected.contains(*path) || date_field_changed(path)))
+        })
+        .collect();
+    crate::narrative_extraction::record_human_field_write(
+        conn, project_id, "event", event_id, &paths, updated_at,
+    )
+}
+
 const CODEX_ENTRY_AUTHORITY_FIELDS: &[&str] = &[
     "/type",
     "/name",
@@ -1654,32 +1690,56 @@ fn stamp_mcp_body(
     spans: &mut [AuthorshipSpanInput],
     now: &str,
 ) -> anyhow::Result<()> {
-    let (Some(content), Some(span)) = (
-        content.as_mut(),
-        spans
-            .iter_mut()
-            .find(|span| span.source == "ai" && span.model.as_deref() == Some(LANE_CONTENT_MODEL)),
-    ) else {
+    let Some(content) = content else {
         return Ok(());
     };
+    let mut ranges = spans
+        .iter_mut()
+        .filter(|s| s.source == "ai" && s.model.as_deref() == Some(LANE_CONTENT_MODEL))
+        .map(|s| {
+            s.timestamp = Some(now.to_owned());
+            s.from_pos..s.to_pos
+        })
+        .peekable();
+    if ranges.peek().is_none() {
+        return Ok(());
+    }
     let mut doc: Value = serde_json::from_str(content)?;
+    stamp_mcp_ranges(&mut doc, ranges, now);
+    *content = doc.to_string();
+    Ok(())
+}
+
+fn stamp_mcp_ranges(
+    doc: &mut Value,
+    mut ranges: std::iter::Peekable<impl Iterator<Item = std::ops::Range<i64>>>,
+    now: &str,
+) {
     let marks = json!([{"type": "authorship", "attrs": {
         "source": "ai", "model": null, "timestamp": now,
         "chatMessageId": null, "traceId": null,
     }}]);
-    // MCP's Markdown converter stores literal Markdown in paragraph text nodes.
-    for paragraph in doc["content"].as_array_mut().into_iter().flatten() {
-        if paragraph["type"] == "paragraph" {
-            for node in paragraph["content"].as_array_mut().into_iter().flatten() {
+    // Spans cover whole new paragraphs. Reused blocks still advance the UTF-16 cursor.
+    let mut pos = 0;
+    for block in doc["content"].as_array_mut().into_iter().flatten() {
+        let start = pos;
+        pos += grimodex_core::pm_text::walk_pm_text_len(block);
+        while ranges.peek().is_some_and(|range| range.end <= start) {
+            ranges.next();
+        }
+        if pos > start
+            && block["type"] == "paragraph"
+            && ranges
+                .peek()
+                .is_some_and(|range| range.start <= start && pos <= range.end)
+        {
+            for node in block["content"].as_array_mut().into_iter().flatten() {
                 if node["type"] == "text" {
                     node["marks"] = marks.clone();
                 }
             }
         }
     }
-    *content = doc.to_string();
-    span.timestamp = Some(now.to_owned());
-    Ok(())
 }
 
 fn codex_create_request_hash(
@@ -2513,6 +2573,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             input.now,
         ],
     )?;
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(conn, input.project_id)?;
 
     merge_codex_authorship_spans(
         conn,
@@ -2684,6 +2745,14 @@ fn ensure_alias_storage_shape(field: &str, raw: &str) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("{field} must be a JSON array of strings"))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Codex entry '{entry_id}' version conflict: expected {expected} but database has {actual}")]
+pub struct CodexUpdateVersionConflict {
+    entry_id: String,
+    expected: i64,
+    actual: i64,
+}
+
 fn patch_codex_entry(
     conn: &rusqlite::Connection,
     input: CodexEntryPatchTxInput<'_>,
@@ -2750,12 +2819,11 @@ fn patch_codex_entry(
     )?;
     let before_snapshot: Value = serde_json::from_str(&before_json)?;
     if db_version != input.base_version {
-        anyhow::bail!(
-            "Codex entry '{}' version conflict: expected {} but database has {}",
-            input.entry_id,
-            input.base_version,
-            db_version
-        );
+        anyhow::bail!(CodexUpdateVersionConflict {
+            entry_id: input.entry_id.to_owned(),
+            expected: input.base_version,
+            actual: db_version,
+        });
     }
     if let Some(next_type) = input.type_slug {
         let current_type = before_snapshot["type"].as_str().unwrap_or_default();
@@ -3223,6 +3291,7 @@ fn restore_deleted_codex_entry_from_snapshot(
         inserted == 1,
         "Codex delete restore did not insert its root"
     );
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(conn, project_id)?;
 
     for child in &cascade.children {
         let child_id = child
@@ -3892,6 +3961,41 @@ fn has_added_cascade_rows<'a>(
     })
 }
 
+// 取消しで未結合の控えは消える。やり直しで再び控える値は、同じ履歴が戻したままの段階に限る。
+fn has_unsaved_phase_values(
+    conn: &rusqlite::Connection,
+    row: &grimodex_core::undo_journal::UndoJournalRow,
+    current: &CodexDeleteCascadeSnapshot,
+    links_saved: bool,
+) -> anyhow::Result<bool> {
+    for phase in &current.phase_feed {
+        if phase["detailOverrides"].as_array().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        if !links_saved {
+            return Ok(true);
+        }
+        let key = json!({"kind":"codex-phase", "phaseId":phase["id"]});
+        let identity = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+        let unchanged = conn.prepare_cached(
+            "SELECT 1 FROM narrative_change_object_heads h
+               JOIN narrative_change_events e ON e.id=h.event_id AND e.project_id=h.project_id
+               JOIN narrative_change_transactions t ON t.id=e.transaction_id AND t.project_id=e.project_id
+              WHERE h.project_id=?1 AND h.object_identity=?2 AND h.after_digest=?3
+                AND e.mutation_kind='restore' AND t.cause_kind='undo' AND t.undo_journal_id=?4",
+        )?.exists(rusqlite::params![
+            row.project_id,
+            identity,
+            narrative_snapshot_digest(phase)?,
+            row.id
+        ])?;
+        if !unchanged {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn ensure_codex_history_content_preserved_in_tx(
     conn: &rusqlite::Connection,
     row: &grimodex_core::undo_journal::UndoJournalRow,
@@ -3917,15 +4021,14 @@ fn ensure_codex_history_content_preserved_in_tx(
     let entry_id = &row.entity_id;
     // やり直しでは同じ取引で控えた紐づけだけを許可する。
     let has_unrestored_content: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM codex_phase_detail_overrides
-                         JOIN codex_entry_phases phase ON phase.id = phase_id
-                        WHERE phase.entry_id = ?1)
-             OR (?2 AND EXISTS(SELECT 1 FROM editor_stickies
+        "SELECT (?2 AND EXISTS(SELECT 1 FROM editor_stickies
                                WHERE codex_entry_id = ?1 OR phase_id IN
                                  (SELECT id FROM codex_entry_phases WHERE entry_id = ?1)))
-             OR EXISTS(SELECT 1 FROM tree_nodes WHERE location_id = ?1)
+             OR EXISTS(SELECT 1 FROM tree_nodes WHERE location_id = ?1
+                         AND (NOT ?3 OR project_id <> ?4 OR node_type <> 'scene'))
              OR EXISTS(SELECT 1 FROM map_node_positions WHERE codex_entry_id = ?1)
-             OR EXISTS(SELECT 1 FROM events WHERE primary_codex_id = ?1 OR location_codex_id = ?1)
+             OR EXISTS(SELECT 1 FROM events WHERE (primary_codex_id = ?1 OR location_codex_id = ?1)
+                         AND (NOT ?3 OR project_id <> ?4))
              OR (NOT ?3 AND (
                  EXISTS(SELECT 1 FROM scene_codex_pins WHERE entry_id = ?1)
                  OR EXISTS(SELECT 1 FROM codex_quick_pins WHERE entry_id = ?1)
@@ -3934,7 +4037,7 @@ fn ensure_codex_history_content_preserved_in_tx(
                  OR EXISTS(SELECT 1 FROM chat_session_pinned_codex
                             WHERE codex_entry_id = ?1 AND pin_source = 'manual')
                  OR EXISTS(SELECT 1 FROM chat_sessions WHERE codex_anchor_id = ?1)))",
-        rusqlite::params![entry_id, undo_create, links_saved && !undo_create],
+        rusqlite::params![entry_id, undo_create, links_saved && !undo_create, row.project_id],
         |result| result.get(0),
     )?;
     let added = if has_unrestored_content {
@@ -4044,6 +4147,7 @@ fn ensure_codex_history_content_preserved_in_tx(
                 ],
             ) || has_added_cascade_rows(&current.tags, &saved.tags, "tagId", &[])
                 || has_added_cascade_rows(&current.children, &saved.children, "id", &[])
+                || has_unsaved_phase_values(conn, row, current, links_saved)?
         }
     };
     anyhow::ensure!(
@@ -4090,17 +4194,31 @@ fn restore_renderer_codex_delete_cascade_in_tx(
         return Ok(None);
     };
     let mut cascade: CodexDeleteCascadeSnapshot = serde_json::from_value(cascade_value.clone())?;
-    let child_before = cascade
-        .children
-        .iter()
-        .map(|child| {
-            let child_id = child
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("Codex child restore snapshot has no id"))?;
-            collect_codex_entry_snapshot(conn, child_id)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut child_before = Vec::new();
+    let deletion = if link_receipt_id.is_some() && !cascade.children.is_empty() {
+        crate::trash_bin::links::history::deletion_sequence(conn, &payload.project_id, journal_id)?
+    } else {
+        None
+    };
+    for child in std::mem::take(&mut cascade.children) {
+        let child_id = child
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Codex child restore snapshot has no id"))?;
+        // 今回の削除で外れたままの子だけを更新と台帳に渡す。残りは控えの照合で数える。
+        if let Some(after) = deletion {
+            if !crate::trash_bin::links::history::detached_child(
+                conn,
+                &payload.project_id,
+                after,
+                child_id,
+            )? {
+                continue;
+            }
+        }
+        child_before.push(collect_codex_entry_snapshot(conn, child_id)?);
+        cascade.children.push(child);
+    }
     let replay_version = journal
         .base_version
         .checked_add(1)
@@ -4561,7 +4679,111 @@ pub fn agent_codex_update_with_request_impl(
     agent_codex_update_internal(
         db,
         payload,
-        request_id,
+        request_id.map(|id| CodexUpdateRequest { id, body: None }),
+        tags,
+        None,
+        false,
+        SummaryWriter::Ai,
+    )
+}
+
+/// Keep the version-dependent edit separate from the plain payload used for retries.
+pub enum McpCodexBodyRequest {
+    Missing,
+    Current {
+        version: i64,
+        edit: grimodex_core::codex_body::BodyEdit,
+    },
+}
+
+/// 印の無い本文の文字を、AI か不明の行が 1 文字でも覆うか。
+/// 要約の行は、位置が本文ではなく要約を指すので見ない。
+fn row_covers_unmarked_text(
+    conn: &rusqlite::Connection,
+    entry_id: &str,
+    unmarked: &[std::ops::Range<i64>],
+) -> anyhow::Result<bool> {
+    if unmarked.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT from_pos, to_pos FROM authorship_spans
+         WHERE codex_entry_id = ?1 AND phase_id IS NULL AND detail_value_id IS NULL
+           AND model IS NOT ?2 AND source IN ('ai', 'unknown') AND from_pos < to_pos",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![entry_id, LANE_SUMMARY_MODEL])?;
+    while let Some(row) = rows.next()? {
+        let (from, to): (i64, i64) = (row.get(0)?, row.get(1)?);
+        let i = unmarked.partition_point(|range| range.end <= from);
+        if unmarked.get(i).is_some_and(|range| range.start < to) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn apply_mcp_body_edit(
+    payload: &mut AgentCodexUpdatePayload,
+    mut edit: grimodex_core::codex_body::BodyEdit,
+    now: &str,
+) {
+    stamp_mcp_ranges(&mut edit.doc, edit.new_text.into_iter().peekable(), now);
+    let spans = payload.authorship_spans.get_or_insert_default();
+    spans.retain(|s| s.model.as_deref() != Some(LANE_CONTENT_MODEL));
+    let lanes = payload.authorship_span_lanes.get_or_insert_default();
+    lanes.truncate(spans.len());
+    // As in mainOwnedCodexAuthorship, emit only AI spans and let lane_model select the DB lane.
+    grimodex_core::codex_body::visit_authorship(&edit.doc, &mut 0, &mut |range, attrs| {
+        if attrs["source"] != "ai" {
+            return;
+        }
+        let model = attrs["model"].as_str().unwrap_or(LANE_CONTENT_MODEL);
+        let timestamp = attrs["timestamp"].as_str().unwrap_or(now);
+        let chat = attrs["chatMessageId"].as_str();
+        let trace = attrs["traceId"].as_str();
+        if let Some(last) = spans.last_mut().filter(|s| {
+            s.to_pos == range.start
+                && s.model.as_deref() == Some(model)
+                && s.timestamp.as_deref() == Some(timestamp)
+                && s.chat_msg_id.as_deref() == chat
+                && s.trace_id.as_deref() == trace
+        }) {
+            last.to_pos = range.end;
+            return;
+        }
+        spans.push(AuthorshipSpanInput {
+            from_pos: range.start,
+            to_pos: range.end,
+            source: "ai".into(),
+            model: Some(model.into()),
+            timestamp: Some(timestamp.into()),
+            chat_msg_id: chat.map(str::to_owned),
+            trace_id: trace.map(str::to_owned),
+        });
+        lanes.push(Some("content".into()));
+    });
+    payload.content = Some(edit.doc.to_string());
+}
+
+struct CodexUpdateRequest<'a> {
+    id: &'a str,
+    body: Option<McpCodexBodyRequest>,
+}
+
+pub fn mcp_codex_update_impl(
+    db: &Database,
+    payload: AgentCodexUpdatePayload,
+    request_id: &str,
+    tags: Option<&[String]>,
+    body: Option<McpCodexBodyRequest>,
+) -> anyhow::Result<Value> {
+    agent_codex_update_internal(
+        db,
+        payload,
+        Some(CodexUpdateRequest {
+            id: request_id,
+            body,
+        }),
         tags,
         None,
         false,
@@ -4626,7 +4848,7 @@ pub fn renderer_codex_update_wire_impl(
 fn agent_codex_update_internal(
     db: &Database,
     mut payload: AgentCodexUpdatePayload,
-    legacy_request_id: Option<&str>,
+    legacy_request: Option<CodexUpdateRequest<'_>>,
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
@@ -4635,7 +4857,8 @@ fn agent_codex_update_internal(
     let request_id = renderer_context
         .as_ref()
         .map(|context| context.request_id.as_str())
-        .or(legacy_request_id);
+        .or_else(|| legacy_request.as_ref().map(|r| r.id));
+    let body = legacy_request.and_then(|r| r.body);
     let request_hash = match renderer_context.as_ref() {
         Some(context) => Some(renderer_codex_request_hash(
             "renderer_agent_codex_update",
@@ -4666,14 +4889,6 @@ fn agent_codex_update_internal(
         .map(|context| context.event_uid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
-    if payload.surface.as_deref() == Some("mcp")
-        && payload.content.is_some()
-        && payload.authorship_span_lanes.is_some()
-    {
-        // An empty replacement still clears the old content spans.
-        let spans = payload.authorship_spans.get_or_insert_with(Vec::new);
-        stamp_mcp_body(&mut payload.content, spans, &now)?;
-    }
     let timestamp = chrono::Utc::now().timestamp_millis();
 
     db.with_conn_mut(|conn| {
@@ -4691,6 +4906,35 @@ fn agent_codex_update_internal(
                         request.conflict_marker,
                     )?;
                     return serde_json::from_value(existing).map_err(Into::into);
+                }
+            }
+            if payload.surface.as_deref() == Some("mcp")
+                && payload.content.is_some()
+                && payload.authorship_span_lanes.is_some()
+            {
+                let reuse = match body {
+                    Some(McpCodexBodyRequest::Missing) => anyhow::bail!("Codex entry not found"),
+                    Some(McpCodexBodyRequest::Current { version, edit }) => {
+                        // Check the alignment version as well as the version checked by the patch.
+                        if version != payload.base_version {
+                            anyhow::bail!(CodexUpdateVersionConflict {
+                                entry_id: payload.entry_id.clone(),
+                                expected: payload.base_version,
+                                actual: version,
+                            });
+                        }
+                        let covered =
+                            row_covers_unmarked_text(conn, &payload.entry_id, &edit.old_unmarked)?;
+                        (!covered).then_some(edit)
+                    }
+                    None => None,
+                };
+                if let Some(edit) = reuse {
+                    apply_mcp_body_edit(&mut payload, edit, &now);
+                } else {
+                    // Row-only attribution requires a full replacement, not shifted spans.
+                    let spans = payload.authorship_spans.get_or_insert_default();
+                    stamp_mcp_body(&mut payload.content, spans, &now)?;
                 }
             }
             validate_renderer_replay_lineage_in_tx(
@@ -5708,7 +5952,7 @@ struct ProseStageResult {
     status: String,
 }
 
-fn is_file_backed_scene(source_uri: Option<&str>) -> bool {
+pub(crate) fn is_file_backed_scene(source_uri: Option<&str>) -> bool {
     match source_uri {
         None => false,
         Some(uri) if uri.ends_with("/.mount") => false,
@@ -6767,6 +7011,29 @@ fn replay_foreshadow_delete_in_tx(
     let snapshot: Value = serde_json::from_str(raw)?;
     match direction {
         "undo" => {
+            // 復元先の子は元の番号を保つ。親を作る前に、この削除の取り消しだけを断る。
+            for (field, table) in [
+                ("setups", "foreshadow_setups"),
+                ("payoffs", "foreshadow_payoffs"),
+            ] {
+                let Some(children) = snapshot[field].as_array() else {
+                    continue;
+                };
+                let mut moved = conn.prepare(&format!(
+                    "SELECT EXISTS(SELECT 1 FROM {table} c JOIN foreshadows f ON f.id=c.foreshadow_id
+                      WHERE c.id=?1 AND c.foreshadow_id<>?2 AND f.project_id=?3)"
+                ))?;
+                for child in children {
+                    if let Some(id) = child["id"].as_str() {
+                        let conflict: bool =
+                            moved.query_row([id, &row.entity_id, project_id], |r| r.get(0))?;
+                        anyhow::ensure!(
+                            !conflict,
+                            "foreshadow version conflict during journal restore"
+                        );
+                    }
+                }
+            }
             let now = chrono::Utc::now().to_rfc3339();
             let replay_version = crate::narrative_extraction::reapply_created_snapshot(
                 conn,
@@ -7579,6 +7846,10 @@ pub fn agent_foreshadow_update_with_request_impl(
     agent_foreshadow_update_with_context_impl(db, payload, request_id, surface, None)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("foreshadow not found in project")]
+struct ForeshadowNotFound;
+
 fn agent_foreshadow_update_with_context_impl(
     db: &Database,
     payload: AgentForeshadowUpdatePayload,
@@ -7613,7 +7884,15 @@ fn agent_foreshadow_update_with_context_impl(
     .collect::<Vec<_>>();
     let authority_updated_at = chrono::Utc::now().to_rfc3339();
     db.with_conn(|conn| {
+        let is_visible = |conn: &rusqlite::Connection| {
+            if matches!(surface, "manual" | "import") {
+                return Ok(true);
+            }
+            crate::foreshadow::is_visible_to_ai(conn, &payload.project_id, &payload.foreshadow_id)
+        };
+        // 取引内では再送結果が先なので、後から除外された再送は道具の事前確認で断る。
         let before_change = |conn: &rusqlite::Connection| {
+            anyhow::ensure!(is_visible(conn)?, ForeshadowNotFound);
             preflight_agent_field_authority(
                 conn,
                 &payload.project_id,
@@ -7669,10 +7948,13 @@ fn agent_foreshadow_update_with_context_impl(
                 before_change,
                 append,
             )
-            .map_err(|error| anyhow::anyhow!("agent_foreshadow_update: {error:#}"))?;
-        result
-            .ok_or_else(|| anyhow::anyhow!("foreshadow not found in project"))
-            .and_then(agent_write_result_json)
+            .map_err(|error| match error.downcast::<ForeshadowNotFound>() {
+                Ok(missing) => anyhow::Error::new(missing),
+                // 版の照合は可視の確認より先なので、除外中は版を返さず未発見にそろえる。
+                Err(_) if matches!(is_visible(conn), Ok(false)) => ForeshadowNotFound.into(),
+                Err(error) => anyhow::anyhow!("agent_foreshadow_update: {error:#}"),
+            })?;
+        agent_write_result_json(result.ok_or(ForeshadowNotFound)?)
     })
 }
 
@@ -8325,6 +8607,9 @@ type SceneEventIncarnations = std::collections::BTreeMap<String, String>;
 
 type SceneEventLinks = std::collections::BTreeMap<String, (String, String)>;
 
+/// 作り直した紐づけ。場面の id → (前の識別子, 新しい識別子)。
+pub(crate) type SceneLinkTokens = std::collections::BTreeMap<String, (String, String)>;
+
 fn collect_event_scene_links(
     conn: &rusqlite::Connection,
     event_id: &str,
@@ -8436,7 +8721,7 @@ fn is_scene_event_link_batch_snapshot(snap: &Value) -> bool {
 // (DELETE → INSERT OR IGNORE) and always scoped to `project_id` (XPROJ).
 // ---------------------------------------------------------------------------
 
-/// Rows per multi-row INSERT chunk. Keeps bind variables (up to 3 per row)
+/// Rows per multi-row INSERT chunk. Keeps bind variables (up to 4 per row)
 /// well below SQLite's default limit of 999.
 const INSERT_CHUNK_ROWS: usize = 100;
 
@@ -8465,12 +8750,20 @@ fn batch_insert_event_participants(
     Ok(())
 }
 
+/// 「描く」は作者の明示的な選択であり、出来事の作成時には付けない。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum InitialSceneLinkKind<'a> {
+    Unclassified,
+    TouchFor(&'a std::collections::BTreeSet<String>),
+}
+
 /// Bulk-insert fresh scene-link incarnations for one event. Every successful
 /// physical insertion receives a UUID distinct from any prior incarnation.
 fn batch_insert_scene_events(
     conn: &rusqlite::Connection,
     event_id: &str,
     scene_ids: &[&str],
+    kind: InitialSceneLinkKind<'_>,
 ) -> anyhow::Result<SceneEventIncarnations> {
     let incarnations = scene_ids
         .iter()
@@ -8479,16 +8772,20 @@ fn batch_insert_scene_events(
     let rows = incarnations.iter().collect::<Vec<_>>();
     let mut inserted = 0usize;
     for chunk in rows.chunks(INSERT_CHUNK_ROWS) {
-        let placeholders = vec!["(?, ?, ?)"; chunk.len()].join(", ");
+        let placeholders = vec!["(?, ?, ?, ?)"; chunk.len()].join(", ");
         let sql = format!(
             "INSERT OR IGNORE INTO scene_events
-             (scene_id, event_id, incarnation_token) VALUES {placeholders}"
+             (scene_id, event_id, incarnation_token, kind) VALUES {placeholders}"
         );
-        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 3);
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 4);
         for (scene_id, token) in chunk {
             params.push(scene_id);
             params.push(&event_id);
             params.push(token);
+            params.push(match kind {
+                InitialSceneLinkKind::TouchFor(ids) if ids.contains(*scene_id) => &"touch",
+                _ => &"unclassified",
+            });
         }
         inserted += conn.execute(&sql, params.as_slice())?;
     }
@@ -8769,7 +9066,12 @@ pub(crate) fn apply_event_snapshot(
         } else if !legacy_scene_ids.is_empty() {
             // Public-floor journals predate incarnation tokens. Replaying one
             // necessarily creates a fresh association generation.
-            batch_insert_scene_events(conn, id, &legacy_scene_ids)?;
+            batch_insert_scene_events(
+                conn,
+                id,
+                &legacy_scene_ids,
+                InitialSceneLinkKind::Unclassified,
+            )?;
         }
     }
 
@@ -9039,110 +9341,108 @@ fn set_scene_event_snapshot_incarnations(
     Ok(())
 }
 
-fn rewrite_scene_event_snapshot_incarnation(
+fn rebind_link_token(token: Option<&mut Value>, scene_id: &str, tokens: &SceneLinkTokens) -> bool {
+    match (token, tokens.get(scene_id)) {
+        (Some(token), Some((previous, next))) if token.as_str() == Some(previous) => {
+            *token = Value::from(next.as_str());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 出来事の写しの `sceneLinks` が持つ識別子を付け替え、変えたかを返す。
+pub(crate) fn rebind_snapshot_scene_links(snap: &mut Value, tokens: &SceneLinkTokens) -> bool {
+    let mut changed = false;
+    for link in snap
+        .get_mut("sceneLinks")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let Some(scene_id) = link["sceneId"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        changed |= rebind_link_token(link.get_mut("incarnationToken"), &scene_id, tokens);
+    }
+    changed
+}
+
+fn rewrite_scene_event_snapshot_incarnations(
     raw: &str,
     event_id: &str,
-    scene_id: &str,
-    previous_token: &str,
-    replay_token: &str,
-) -> anyhow::Result<Option<String>> {
-    let mut snap: Value = serde_json::from_str(raw)?;
-    if snap["eventId"].as_str() != Some(event_id) || snap["linked"].as_bool() != Some(true) {
-        return Ok(None);
-    }
-    let changed = if is_scene_event_link_batch_snapshot(&snap) {
-        let includes_scene = snap["sceneIds"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(scene_id)));
-        if !includes_scene {
-            false
-        } else if snap["incarnationTokens"][scene_id].as_str() == Some(previous_token) {
-            snap["incarnationTokens"][scene_id] = Value::from(replay_token);
-            true
-        } else {
-            false
+    tokens: &SceneLinkTokens,
+) -> Option<String> {
+    let mut snap: Value = serde_json::from_str(raw).ok()?;
+    let changed = if snap["eventData"]["id"].as_str() == Some(event_id) {
+        rebind_snapshot_scene_links(&mut snap, tokens)
+    } else if snap["eventId"].as_str() != Some(event_id) || snap["linked"].as_bool() != Some(true) {
+        false
+    } else if is_scene_event_link_batch_snapshot(&snap) {
+        let mut changed = false;
+        for (scene_id, token) in snap
+            .get_mut("incarnationTokens")
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flatten()
+        {
+            changed |= rebind_link_token(Some(token), scene_id, tokens);
         }
-    } else if snap["sceneId"].as_str() == Some(scene_id)
-        && snap["incarnationToken"].as_str() == Some(previous_token)
-    {
-        snap["incarnationToken"] = Value::from(replay_token);
-        true
+        changed
+    } else if let Some(scene_id) = snap["sceneId"].as_str().map(str::to_owned) {
+        rebind_link_token(snap.get_mut("incarnationToken"), &scene_id, tokens)
     } else {
         false
     };
-    Ok(changed.then(|| snap.to_string()))
+    changed.then(|| snap.to_string())
 }
 
+/// 作り直した紐づけの識別子へ、出来事のほかの履歴（作成・更新・削除・一括編集）を付け替える。
+/// 前の識別子と一致する所だけを変える。読めない行は、その行の取り消しがもともとできないので飛ばす。
 fn rewrite_scene_event_journal_incarnation_chain(
     conn: &rusqlite::Connection,
     project_id: &str,
     event_id: &str,
     excluded_journal_id: &str,
-    scene_id: &str,
-    previous_token: &str,
-    replay_token: &str,
+    tokens: &SceneLinkTokens,
 ) -> anyhow::Result<()> {
-    if previous_token.is_empty() {
+    if tokens.is_empty() {
         return Ok(());
     }
-    let rows = {
-        let mut statement = conn.prepare(
+    let rows = conn
+        .prepare(
             "SELECT id, before_json, after_json FROM undo_journal
               WHERE project_id = ?1 AND entity_kind = 'event'
-                AND entity_id = ?2 AND op_kind = 'update' AND id <> ?3",
-        )?;
-        let rows = statement
-            .query_map(
-                rusqlite::params![project_id, event_id, excluded_journal_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-    for (journal_id, before_json, after_json) in rows {
-        let rewritten_before = before_json
-            .as_deref()
-            .map(|raw| {
-                rewrite_scene_event_snapshot_incarnation(
-                    raw,
-                    event_id,
-                    scene_id,
-                    previous_token,
-                    replay_token,
-                )
-            })
-            .transpose()?
-            .flatten();
-        let rewritten_after = after_json
-            .as_deref()
-            .map(|raw| {
-                rewrite_scene_event_snapshot_incarnation(
-                    raw,
-                    event_id,
-                    scene_id,
-                    previous_token,
-                    replay_token,
-                )
-            })
-            .transpose()?
-            .flatten();
-        if rewritten_before.is_some() || rewritten_after.is_some() {
+                AND entity_id = ?2 AND id <> ?3",
+        )?
+        .query_map(
+            rusqlite::params![project_id, event_id, excluded_journal_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    [row.get_ref(1)?, row.get_ref(2)?].map(|value| {
+                        rewrite_scene_event_snapshot_incarnations(
+                            value.as_str().ok()?,
+                            event_id,
+                            tokens,
+                        )
+                    }),
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (journal_id, [before_json, after_json]) in rows {
+        if before_json.is_some() || after_json.is_some() {
             conn.execute(
                 "UPDATE undo_journal
                     SET before_json = COALESCE(?1, before_json),
                         after_json = COALESCE(?2, after_json)
                   WHERE id = ?3 AND project_id = ?4",
-                rusqlite::params![rewritten_before, rewritten_after, journal_id, project_id],
+                rusqlite::params![before_json, after_json, journal_id, project_id],
             )?;
         }
     }
-    Ok(())
+    crate::chronicle_bulk::rebind_bulk_scene_links(conn, project_id, event_id, tokens)
 }
 
 fn replay_event_scene_association_snapshot(
@@ -9209,7 +9509,12 @@ fn replay_event_scene_association_snapshot(
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        let fresh = batch_insert_scene_events(conn, &target.event_id, &scene_ids)?;
+        let fresh = batch_insert_scene_events(
+            conn,
+            &target.event_id,
+            &scene_ids,
+            InitialSceneLinkKind::Unclassified,
+        )?;
         if target.kind != "unclassified" {
             anyhow::ensure!(
                 target.shape == SceneEventSnapshotShape::Single,
@@ -9240,6 +9545,7 @@ fn replay_event_scene_association_snapshot(
             updated == 1,
             "scene-event journal disappeared during replay"
         );
+        let mut tokens = SceneLinkTokens::new();
         for scene_id in &target.scene_ids {
             let previous = target
                 .incarnations
@@ -9248,16 +9554,17 @@ fn replay_event_scene_association_snapshot(
             let replay = fresh
                 .get(scene_id)
                 .ok_or_else(|| anyhow::anyhow!("fresh incarnation token is missing"))?;
-            rewrite_scene_event_journal_incarnation_chain(
-                conn,
-                project_id,
-                &target.event_id,
-                &row.id,
-                scene_id,
-                previous,
-                replay,
-            )?;
+            if !previous.is_empty() {
+                tokens.insert(scene_id.clone(), (previous.clone(), replay.clone()));
+            }
         }
+        rewrite_scene_event_journal_incarnation_chain(
+            conn,
+            project_id,
+            &target.event_id,
+            &row.id,
+            &tokens,
+        )?;
     }
     Ok(())
 }
@@ -9383,9 +9690,10 @@ fn normalize_legacy_event_journal_chain(
 }
 
 /// A monotonically replayed state replaces the old state token everywhere it
-/// appears in the Event's journal chain. This keeps adjacent commands
-/// connected across multi-level undo/redo (A.result == B.base), while an
-/// external write still conflicts because it cannot update these tokens.
+/// appears in the Event's journal chain, including the snapshots held by bulk
+/// journals. This keeps adjacent commands connected across multi-level
+/// undo/redo (A.result == B.base), while an external write still conflicts
+/// because it cannot update these tokens.
 fn advance_event_journal_state_token(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -9406,7 +9714,13 @@ fn advance_event_journal_state_token(
         event_id,
         previous_version
     );
-    Ok(())
+    crate::chronicle_bulk::rebind_bulk_event_version(
+        conn,
+        project_id,
+        event_id,
+        previous_version,
+        replay_version,
+    )
 }
 
 /// この版を指す履歴を新しい版へ付け替え、付け替えた件数を返す。
@@ -9449,6 +9763,27 @@ fn rebind_event_history(
         previous_version,
         replay_version,
     )
+}
+
+/// まとめ操作の再生で進めた出来事の版と場面の更新時刻へ、単独の編集と一括編集の履歴を付け替える。
+/// `versions` は出来事の id → (戻した状態が持っていた版, 書いた版)。`scene_times` は場面の更新時刻で同じ形。
+/// 指す履歴が無くてもよい。
+pub(crate) fn rebind_replayed_histories(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    versions: &std::collections::BTreeMap<String, (i64, i64)>,
+    scene_times: &std::collections::BTreeMap<String, (String, String)>,
+) -> anyhow::Result<()> {
+    for (event_id, &(previous_version, replay_version)) in versions {
+        rebind_event_journal_state_token(
+            conn,
+            project_id,
+            event_id,
+            previous_version,
+            replay_version,
+        )?;
+    }
+    crate::chronicle_bulk::rebind_bulk_states(conn, project_id, versions, scene_times)
 }
 
 /// 参加者を変える時の版の照合。版が違えば何も書かず 0 を返す。
@@ -10095,6 +10430,7 @@ pub(crate) struct EventCreateTxInput<'a> {
     pub reveal_scene_id: Option<&'a str>,
     pub participants: &'a [String],
     pub scene_ids: &'a [String],
+    pub scene_link_kind: InitialSceneLinkKind<'a>,
     pub request_hash: Option<&'a str>,
     pub now: &'a str,
     pub timestamp: i64,
@@ -10201,7 +10537,7 @@ pub(crate) fn apply_event_create_in_tx(
         .collect();
     batch_insert_event_participants(conn, input.event_id, &participant_rows)?;
     let scene_id_refs: Vec<&str> = input.scene_ids.iter().map(String::as_str).collect();
-    batch_insert_scene_events(conn, input.event_id, &scene_id_refs)?;
+    batch_insert_scene_events(conn, input.event_id, &scene_id_refs, input.scene_link_kind)?;
 
     let after_snapshot = collect_event_snapshot(conn, input.event_id)?;
     let after = after_snapshot.to_string();
@@ -10359,6 +10695,7 @@ pub fn agent_event_create_with_authority_impl(
                     reveal_scene_id: reveal_scene_id.as_deref(),
                     participants: &participants,
                     scene_ids: &scene_ids,
+                    scene_link_kind: InitialSceneLinkKind::Unclassified,
                     request_hash: Some(&request_hash),
                     now: &now,
                     timestamp,
@@ -11418,37 +11755,19 @@ fn agent_event_update_with_request_and_authority_impl(
                 && authority_paths.is_empty()
                 && !has_date_input;
             if payload.surface.as_deref() == Some("manual") && !author_only {
-                // Keep existing manual ownership behavior outside generated or explicitly locked dates.
-                let mut protected = std::collections::HashSet::new();
-                if repair.is_none() {
-                    let mut stmt = conn.prepare(
-                        "SELECT field_path FROM narrative_field_authority WHERE project_id = ?1
-                         AND entity_kind = 'event' AND entity_id = ?2 AND (owner_kind = 'system' OR explicit_lock = 1)",
-                    )?;
-                    protected = stmt.query_map(rusqlite::params![payload.project_id, payload.event_id],
-                        |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
-                }
-                let manual_paths: Vec<_> = EVENT_AUTHORITY_FIELDS.iter().copied()
-                    .filter(|path| {
-                        if !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(path) {
-                            return true;
-                        }
-                        if repair.is_some() {
-                            return false;
-                        }
-                        if !protected.contains(*path) {
-                            return true;
-                        }
-                        match *path {
-                            "/startGranularity" => canonical_start.granularity != current.start_granularity,
-                            "/endGranularity" => canonical_end.granularity != current.end_granularity,
-                            "/precision" => payload.precision.as_ref().is_some_and(|p| p != &current.precision),
-                            _ => authority_paths.iter().any(|changed| changed.as_str() == *path),
-                        }
-                    })
-                    .collect();
-                record_manual_event_fields(conn, &payload.project_id, &payload.event_id,
-                    payload.surface.as_deref(), &manual_paths, &now)?;
+                record_human_event_edit(
+                    conn,
+                    &payload.project_id,
+                    &payload.event_id,
+                    repair.is_some(),
+                    |path| match path {
+                        "/startGranularity" => canonical_start.granularity != current.start_granularity,
+                        "/endGranularity" => canonical_end.granularity != current.end_granularity,
+                        "/precision" => payload.precision.as_ref().is_some_and(|p| p != &current.precision),
+                        _ => authority_paths.iter().any(|changed| changed.as_str() == path),
+                    },
+                    &now,
+                )?;
             }
 
             let response = AgentWriteResult {
@@ -11501,6 +11820,88 @@ pub fn agent_event_delete_with_request_impl(
         RemovedVia::ScreenDelete
     };
     agent_event_delete_with_request_and_authority_impl(db, payload, request_id, None, via)
+}
+
+// 出来事が消えた後は、不一致だけを「見つからない」と扱い、読み取りの失敗は返す。
+fn replay_idempotent_event(
+    db: &Database,
+    surface: Option<&str>,
+    request_id: &str,
+    domain: &str,
+    conflict_marker: &str,
+    request_hash: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Option<Value>> {
+    if surface != Some("mcp") || request_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let request = IdempotencyRequest {
+        domain,
+        request_id: Some(request_id),
+        payload_hash: &request_hash()?,
+        conflict_marker,
+    };
+    match db.with_conn(|conn| {
+        let Some(existing) = load_idempotent_response(conn, &request)? else {
+            return Ok(None);
+        };
+        ensure_mcp_replay_surface(conn, &existing, surface, conflict_marker)?;
+        Ok(Some(existing))
+    }) {
+        Err(error) if error.to_string().contains(conflict_marker) => Ok(None),
+        result => result,
+    }
+}
+
+/// 出来事が無い時にだけ呼ぶ。同じ MCP の更新の、保存済みの結果だけを返す。
+pub fn agent_event_update_replay(
+    db: &Database,
+    payload: &AgentEventUpdatePayload,
+    request_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    replay_idempotent_event(
+        db,
+        payload.surface.as_deref(),
+        request_id,
+        "agent_event_update",
+        "AGENT_EVENT_UPDATE_IDEMPOTENCY_CONFLICT",
+        || event_update_request_hash(payload),
+    )
+}
+
+/// 出来事が無い時にだけ呼ぶ。同じ MCP の参加者の設定の、保存済みの結果だけを返す。
+pub fn agent_event_participants_replay(
+    db: &Database,
+    payload: &AgentEventParticipantsPayload,
+    request_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    replay_idempotent_event(
+        db,
+        payload.surface.as_deref(),
+        request_id,
+        "agent_event_participants",
+        "AGENT_EVENT_PARTICIPANTS_IDEMPOTENCY_CONFLICT",
+        || event_participants_request_hash(payload),
+    )
+}
+
+/// MCP の出来事の削除の再送を、保存された結果で返す。
+///
+/// 出来事が無い時にだけ呼ぶ。要求の番号・作品・道具・引数の要約（ハッシュ）が全部同じで、
+/// 前の結果が MCP のものである時だけ `Some` を返す。1 つでも違う時は `None` を返し、
+/// 呼び出し側は `event not found` で断る。違う要求に前の結果の中身が渡ることはない。
+pub fn agent_event_delete_replay(
+    db: &Database,
+    payload: &AgentEventIdPayload,
+    request_id: &str,
+) -> anyhow::Result<Option<Value>> {
+    replay_idempotent_event(
+        db,
+        payload.surface.as_deref(),
+        request_id,
+        "agent_event_delete",
+        "AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT",
+        || event_delete_request_hash(payload),
+    )
 }
 
 pub fn agent_event_delete_with_authority_impl(
@@ -12588,8 +12989,12 @@ pub fn agent_scene_event_link_batch_with_authority_impl(
             let before_feed = collect_event_snapshot(conn, &payload.event_id)?;
             let scene_id_refs: Vec<&str> =
                 added_scene_ids.iter().map(String::as_str).collect();
-            let added_incarnations =
-                batch_insert_scene_events(conn, &payload.event_id, &scene_id_refs)?;
+            let added_incarnations = batch_insert_scene_events(
+                conn,
+                &payload.event_id,
+                &scene_id_refs,
+                InitialSceneLinkKind::Unclassified,
+            )?;
             let after_feed = collect_event_snapshot(conn, &payload.event_id)?;
             let before_snapshot = scene_event_link_batch_snapshot(
                 &payload.event_id,
@@ -12687,6 +13092,59 @@ pub fn agent_scene_event_link_batch_with_authority_impl(
     })
 }
 
+fn replay_event_journal(
+    db: &Database,
+    surface: Option<&str>,
+    request_id: &str,
+    conflict_marker: &str,
+    request_hash: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Option<Value>> {
+    if surface != Some("mcp") || request_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let hash = request_hash()?;
+    db.with_conn(|conn| {
+        match existing_request_result(conn, request_id, &hash, conflict_marker, surface) {
+            Ok(Some(existing)) => Ok(Some(serde_json::to_value(existing)?)),
+            Ok(None) => Ok(None),
+            Err(error) if error.to_string().contains(conflict_marker) => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+}
+
+/// 出来事が無い時にだけ呼ぶ。在る時は、今の結び付きも照合する writer を使う。
+pub fn agent_scene_event_replay(
+    db: &Database,
+    payload: &AgentSceneEventPayload,
+    link: bool,
+) -> anyhow::Result<Option<Value>> {
+    replay_event_journal(
+        db,
+        payload.surface.as_deref(),
+        &payload.request_id,
+        "AGENT_SCENE_EVENT_IDEMPOTENCY_CONFLICT",
+        || scene_event_request_hash(payload, link, None),
+    )
+}
+
+const EVENT_RELATION_CONFLICT: &str = "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT";
+
+/// 原因か結果が消えた後、同じ MCP 要求の保存済みの結果だけを返す。
+pub fn agent_event_relation_replay(
+    db: &Database,
+    payload: &AgentEventRelationPayload,
+    add: bool,
+) -> anyhow::Result<Option<Value>> {
+    replay_event_journal(
+        db,
+        payload.surface.as_deref(),
+        &payload.request_id,
+        EVENT_RELATION_CONFLICT,
+        || event_relation_request_hash(payload, add),
+    )
+}
+
 pub fn agent_event_relation_mutate_impl(
     db: &Database,
     payload: AgentEventRelationPayload,
@@ -12725,7 +13183,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
                 conn,
                 &payload.request_id,
                 &request_hash,
-                "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT",
+                EVENT_RELATION_CONFLICT,
                 payload.surface.as_deref(),
             )?;
             if payload.cause_event_id == payload.effect_event_id {
@@ -15730,6 +16188,7 @@ pub(crate) mod tests {
             tracked_codex_create_payload(&project_id, "codex-feed-rollback", "Must roll back", 8),
         )
         .expect_err("Feed append failure must abort the full tracked write");
+        assert_eq!(body_mention_generation(&db, &project_id), None);
         assert!(error
             .to_string()
             .contains("forced agent Change Feed failure"));
@@ -18444,6 +18903,74 @@ pub(crate) mod tests {
         expected_after["version"] = Value::from(4);
         assert_eq!(restored_after, expected_after);
         assert_eq!(created["version"], 1);
+    }
+
+    fn body_mention_generation(db: &Database, project_id: &str) -> Option<String> {
+        db.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM project_settings WHERE project_id = ?1 AND key = ?2",
+                    rusqlite::params![
+                        project_id,
+                        grimodex_core::body_mention_index::BODY_MENTION_GENERATION_KEY
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .expect("read the body mention generation")
+    }
+
+    #[test]
+    fn only_inserting_a_codex_entry_renews_its_projects_body_mention_generation() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let other = insert_project(&db);
+        let entry = "indexed-entry";
+        let replay = |journal: &Value, direction: &str| {
+            agent_undo_journal_impl(
+                &db,
+                undo_payload(
+                    &project,
+                    journal["undoJournalId"].as_str().expect("journal"),
+                    direction,
+                ),
+            )
+            .expect("replay the journal");
+        };
+        let mut seen = vec![body_mention_generation(&db, &project)];
+        assert_eq!(seen, [None]);
+        let mut step = |label: &str, renewed: bool| {
+            let now = body_mention_generation(&db, &project);
+            if renewed {
+                assert!(now.is_some() && !seen.contains(&now), "{label}");
+                seen.push(now);
+            } else {
+                assert_eq!(seen.last(), Some(&now), "{label}");
+            }
+        };
+
+        let created = tracked_codex_create(&db, &project, entry, "before", 6);
+        step("create", true);
+        let deleted = agent_codex_delete_impl(
+            &db,
+            AgentCodexDeletePayload {
+                project_id: project.clone(),
+                session_id: "sess".to_string(),
+                surface: None,
+                entry_id: entry.to_string(),
+                base_version: 1,
+            },
+        )
+        .expect("tracked codex delete");
+        step("delete", false);
+        replay(&deleted, "undo");
+        step("undo of a delete", true);
+        replay(&created, "undo");
+        step("undo of a create", false);
+        replay(&created, "redo");
+        step("redo of a create", true);
+        assert_eq!(body_mention_generation(&db, &other), None);
     }
 
     #[test]

@@ -8,11 +8,13 @@
  * 1500ms 以内 Ctrl+Z を吸収できる。
  */
 
+import type { JSONContent } from "@tiptap/core";
 import type {
   DeletedSnippetFields,
   LinkSnapshot,
 } from "../../../electron/shared/ipcContract.js";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
@@ -128,6 +130,37 @@ function allBlank(...parts: Array<string | null | undefined>): boolean {
   return parts.every((p) => !p || p.trim().length === 0);
 }
 
+/** ルビの親文字は text ではなく atom の attrs にある。 */
+function hasRubyBase(content: string): boolean {
+  const doc = tiptapContentFromDb(content);
+  function visit(node: JSONContent): boolean {
+    if (node.type === "ruby") {
+      const base = node.attrs?.base;
+      return typeof base === "string" && !allBlank(base);
+    }
+    return Array.isArray(node.content) && node.content.some(visit);
+  }
+  return typeof doc !== "string" && visit(doc);
+}
+
+/** 設定・断片の退避時だけ、doc の text とルビの親文字を出現順に拾う。 */
+function captureBodyText(
+  raw: string,
+  fallback: (raw: string) => string,
+): string {
+  const doc = tiptapContentFromDb(raw);
+  if (typeof doc === "string" || doc.type !== "doc") return fallback(raw);
+
+  const parts: string[] = [];
+  function visit(node: JSONContent) {
+    const text = node.type === "ruby" ? node.attrs?.base : node.text;
+    if (typeof text === "string") parts.push(text);
+    if (Array.isArray(node.content)) node.content.forEach(visit);
+  }
+  visit(doc);
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
 function hasLinks(snapshot?: LinkSnapshot): boolean {
   return !!snapshot && (snapshot.count > 0 || snapshot.unreadable > 0);
 }
@@ -181,10 +214,11 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
 
   const bodyText = extractPlainText(content);
   const kept = stickyField(opts.stickies);
-  // タイトルには既定名が入るため判定に含めない。作中日付・紐づけ・付箋・未配置ビートを見る。
+  // タイトルには既定名が入るため判定に含めない。
   if (
     allBlank(
       bodyText,
+      node.synopsis,
       sceneFields?.intent,
       node.povCharacterId,
       node.locationId,
@@ -195,7 +229,8 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
     !sceneFields?.aliasesUnreadable &&
     !kept.stickies &&
     !opts.unplacedBeatsUnreadable &&
-    !unplacedBeatCount(beats)
+    !unplacedBeatCount(beats) &&
+    !hasRubyBase(content)
   )
     return;
   const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
@@ -307,7 +342,7 @@ export interface CaptureCodexOpts {
 export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   const { projectId, entry, categoryLabel, iconName, tempId } = opts;
   const summary = summaryPlain(entry.summary ?? "");
-  const bodyText = extractPlainText(entry.content ?? "");
+  const bodyText = captureBodyText(entry.content ?? "", extractPlainText);
   // base の付箋は記録の直下に、段階の付箋はその段階の欄の中に残す。
   const kept = stickyField(codexStickiesOf(opts.stickies, null));
   const phaseData = phaseFields(opts.phases, opts.stickies);
@@ -315,14 +350,17 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
     phaseData.phasesUnreadable === true || (phaseData.phases?.length ?? 0) > 0;
   // 名前は初期値でも埋まるため判定に含めない。空の読みは {} で保存される。
   const readings = entry.readings?.trim();
+  const notes = entry.notes?.trim();
   if (
-    allBlank(summary, bodyText) &&
+    allBlank(summary, bodyText, entry.icon, entry.parentId) &&
     !hasLinks(opts.linkSnapshot) &&
     (!readings || readings === "{}") &&
+    !arrayLength(entry.aliases) &&
     !arrayLength(entry.tagsCache) &&
     !kept.stickies &&
     !opts.stickiesUnreadable &&
-    !hasPhaseData
+    !hasPhaseData &&
+    (!notes || notes === "[]" || allBlank(readSnippetBody(notes)))
   ) {
     return;
   }
@@ -387,10 +425,10 @@ export interface CaptureSnippetOpts extends DeletedSnippetFields {
 
 export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
   const { projectId, snippet, tempId } = opts;
-  const bodyText = readSnippetBody(snippet.content);
+  const bodyText = captureBodyText(snippet.content, readSnippetBody);
   const kept = stickyField(opts.stickies);
   if (
-    allBlank(bodyText) &&
+    allBlank(bodyText, snippet.sceneId) &&
     !hasLinks(opts.linkSnapshot) &&
     !kept.stickies &&
     !arrayLength(snippet.tagsCache)
@@ -438,10 +476,15 @@ export interface CaptureMapStickyOpts {
   sticky: MapSticky;
   position: MapNodePosition;
   tempId: string;
+  authorship: {
+    aiDerived: number;
+    aiBranchId: string | null;
+    spans: MapStickyPayload["authorshipSpans"];
+  };
 }
 
 export function captureMapStickyDeletion(opts: CaptureMapStickyOpts): void {
-  const { projectId, sticky, position, tempId } = opts;
+  const { projectId, sticky, position, tempId, authorship } = opts;
   const bodyText = extractPlainText(sticky.body ?? "");
   // previewText + 本文の両方が空の Sticky は保存しない。
   // タイトルはデフォルト名で常に埋まっているため判定に含めない。
@@ -464,6 +507,9 @@ export function captureMapStickyDeletion(opts: CaptureMapStickyOpts): void {
     y: position.y,
     pinned: Boolean(position.pinned),
     zIndex: position.zIndex,
+    aiDerived: authorship.aiDerived,
+    aiBranchId: authorship.aiBranchId,
+    authorshipSpans: authorship.spans,
   };
 
   useTrashBinStore.getState().enqueuePending(
@@ -488,14 +534,21 @@ export function captureMapStickyDeletion(opts: CaptureMapStickyOpts): void {
 export interface CaptureForeshadowOpts {
   projectId: string;
   foreshadow: ForeshadowRow;
+  linkCount?: number;
   tempId: string;
 }
 
 export function captureForeshadowDeletion(opts: CaptureForeshadowOpts): void {
   const { projectId, foreshadow, tempId } = opts;
-  // intent + notes の両方が空の伏線は保存しない。
-  // タイトルはデフォルト名で常に埋まっているため判定に含めない。
-  if (allBlank(foreshadow.intent, foreshadow.notes)) return;
+  // 回収先の場面が消えても、位置だけ残ることがある。
+  const hasPayoffRange =
+    foreshadow.payoffFromPos != null && foreshadow.payoffToPos != null;
+  if (
+    allBlank(foreshadow.intent, foreshadow.notes, foreshadow.payoffSceneId) &&
+    !hasPayoffRange &&
+    (opts.linkCount ?? 0) <= 0
+  )
+    return;
   const previewText = truncate(
     foreshadow.title || foreshadow.intent || "",
     PREVIEW_TEXT_MAX,

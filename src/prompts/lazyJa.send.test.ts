@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { resolveChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { buildSessionTitlePromptJa } from "./ja/chatApi";
 import { buildSessionTitlePromptEn } from "./en/chatApi";
 import { buildCandidateJudgmentPromptJa } from "./ja/cj";
@@ -21,10 +23,16 @@ vi.mock("@/features/chat/contextBuilder", () => ({}));
 vi.mock("@/features/chat/modelRouting", () => ({
   resolveRoleSendOverride: () => ({}),
 }));
-vi.mock("@/features/chat/agent/modelLimits", () => ({
-  buildThinkingParams: () => ({}),
-  getEffortForTask: () => undefined,
+vi.mock("@/features/chat/store", () => ({
+  useAiSettingsStore: {
+    getState: () => ({ settings: titleRoute.effectiveSettings }),
+  },
 }));
+const titleRoute = resolveChatTurnRoute({
+  surface: "chat",
+  activeSettings: { ...DEFAULT_AI_SETTINGS, model: "model" },
+  taskEffort: "low",
+});
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   isAiFeatureBlockedByPolicy: () => false,
   blockIfPolicyOff: () => false,
@@ -65,7 +73,7 @@ it.each(["ja", "en"])(
     const languages = first === "ja" ? ["ja", "en", "ja"] : ["en", "ja"];
     for (const lang of languages) {
       await expect(
-        generateSessionTitle("質問", "返答", "model", lang),
+        generateSessionTitle("質問", "返答", titleRoute, lang),
       ).resolves.toBe("題");
       const build =
         lang === "ja" ? buildSessionTitlePromptJa : buildSessionTitlePromptEn;
@@ -84,7 +92,10 @@ const candidate = { surface: "太郎", lemma: "太郎", count: 2, context: "登�
 it("候補判定の初回に日本語の指示文を送る", async () => {
   const { judgeCandidates } =
     await import("@/features/codex/candidateJudgment");
-  await judgeCandidates([{ ...candidate, firstSceneId: "s" }], []);
+  await judgeCandidates(
+    [{ ...candidate, firstSceneId: "s", forAi: candidate }],
+    [],
+  );
   expect(judge.mock.calls[0]?.[0]).toEqual([
     {
       role: "user",
@@ -105,10 +116,13 @@ it("日本語の読込に失敗したら、他言語や空の指示文を送ら�
   const { judgeCandidates } =
     await import("@/features/codex/candidateJudgment");
   await expect(
-    generateSessionTitle("質問", "返答", "model"),
+    generateSessionTitle("質問", "返答", titleRoute),
   ).resolves.toBeNull();
   await expect(
-    judgeCandidates([{ ...candidate, firstSceneId: "s" }], []),
+    judgeCandidates(
+      [{ ...candidate, firstSceneId: "s", forAi: candidate }],
+      [],
+    ),
   ).rejects.toThrow();
   expect(title).not.toHaveBeenCalled();
   expect(judge).not.toHaveBeenCalled();

@@ -21,8 +21,11 @@ vi.mock("@/features/ai-policy/policyGuard", async (importOriginal) => ({
 }));
 import {
   createAssistantRowReservation,
+  replacesOriginalReply,
   sendableHistory,
 } from "./chatAssistantRowReservation";
+import { replacementCreatedAt, replaceReplyRow } from "./chatTurnUserRow";
+import { CLI_INPUT_RETURNED } from "./chatMessageMetadata";
 import { createGuardedExecuteTool } from "./chatAgentToolHandlers";
 import { cliFailureCases } from "@/features/chat/cliFailure.testSupport";
 // 失敗の文の訳は、本番では初期の chatStoreSupport が登録する。試験でも先に登録する。
@@ -56,6 +59,14 @@ describe("sendableHistory", () => {
       m("a2", "assistant", "r2"),
     ];
     expect(sendableHistory(messages)).toEqual(messages);
+  });
+
+  it("入力欄に返した印のある user 行だけを除き、同文の印なしの行を残す", () => {
+    const returned = m("returned", "user", "最初", {
+      runtime_error: CLI_INPUT_RETURNED,
+    });
+    const sent = m("sent", "user", "最初");
+    expect(sendableHistory([returned, sent])).toEqual([sent]);
   });
 
   it("drops an empty assistant row left by a stopped or failed turn", () => {
@@ -118,6 +129,84 @@ describe("sendableHistory", () => {
       ]).map((x) => x.id),
     ).toEqual(["u1", "a1", "summary-1", "u2", "a2", "summary-2"]);
   });
+
+  // 作り直しで上限に達した返答は、次の送信では使わない（元の返答と並ぶとき）。
+  // 保存と画面には両方が残るが、送る物は従来と同じ（元の返答だけ）。
+  it("sends the same history when a limited regeneration follows a normal reply", () => {
+    expect(
+      sendableHistory([
+        m("u1", "user", "q1"),
+        m("a1c", "assistant", "正常の返事"),
+        m("a1b", "assistant", "上限の返事", { output_truncated: true }),
+        m("u2", "user", "q2"),
+      ]).map((x) => x.id),
+    ).toEqual(["u1", "a1c", "u2"]);
+  });
+
+  it("sends the same history when the earlier turn is gone and a limited reply remains", () => {
+    expect(
+      sendableHistory([
+        m("u0", "user", "q0"),
+        m("a0", "assistant", "返事0"),
+        m("a1b", "assistant", "上限の返事", { output_truncated: true }),
+        m("u2", "user", "q2"),
+      ]).map((x) => x.id),
+    ).toEqual(["u0", "a0", "u2"]);
+  });
+
+  // 保存 → 読み直し → 次の送信の順。置き換えた返答は、読み直しても画面と同じ位置に入る。
+  it("sends the same history after a reload as on screen when a regenerated reply replaces the original", () => {
+    const row = (
+      id: string,
+      role: "user" | "assistant",
+      content: string,
+      createdAt: string,
+      metadata?: Record<string, unknown>,
+    ) => ({
+      id,
+      sessionId: "session-1",
+      role,
+      content,
+      createdAt,
+      ...(metadata ? { metadata: JSON.stringify(metadata) } : {}),
+    });
+    const before = [
+      row("u1", "user", "q1", "2027-01-01T00:00:00.000Z"),
+      row("O", "assistant", "元の返事", "2027-01-01T00:00:01.000Z"),
+      row("P", "assistant", "途中の返事", "2027-01-01T00:00:05.000Z", {
+        output_truncated: true,
+      }),
+    ];
+    const createdAt = replacementCreatedAt(before, "O")!;
+    const N = row("N", "assistant", "新しい返事", createdAt);
+    const screen = replaceReplyRow([...before, N], "O", "N");
+    const saved = [...before.filter((x) => x.id !== "O"), N];
+    const reloaded = [...saved].sort(
+      (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+    );
+    expect(reloaded.map((x) => x.id)).toEqual(screen.map((x) => x.id));
+    expect(sendableHistory(reloaded).map((x) => x.id)).toEqual(
+      sendableHistory(screen).map((x) => x.id),
+    );
+    expect(
+      sendableHistory([
+        ...reloaded,
+        row("u2", "user", "q2", "2027-01-01T00:00:09.000Z"),
+      ]).map((x) => x.id),
+    ).toEqual(["u1", "N", "u2"]);
+  });
+
+  it("keeps the regenerated reply's time unchanged when nothing follows the original", () => {
+    expect(
+      replacementCreatedAt(
+        [
+          { id: "u1", role: "user", createdAt: "2027-01-01T00:00:00.000Z" },
+          { id: "O", role: "assistant", createdAt: "2027-01-01T00:00:01.000Z" },
+        ] as never,
+        "O",
+      ),
+    ).toBeNull();
+  });
 });
 
 describe("createAssistantRowReservation", () => {
@@ -125,6 +214,147 @@ describe("createAssistantRowReservation", () => {
     gates.licenseRestricted = false;
     gates.quiescent = true;
   });
+  it("置き換えない返答は、作り直しの回で早い予約の行が無いときだけ仕上げの時刻で保存し、店の行も移す", async () => {
+    const addMessage = vi.fn(async () => ({}) as never);
+    const settleStored = vi.fn();
+    const reservation = createAssistantRowReservation({
+      chatApi: {
+        addMessage: addMessage as never,
+        listMessages: vi.fn(() => Promise.resolve([])) as never,
+      },
+      getSessionId: () => "s1",
+      message: { id: "a1", createdAt: "2026-11-18T00:00:00.000Z" },
+      getMessages: () => [],
+      assertCurrent: () => {},
+      writeGuards: [() => true],
+      regeneratesReply: { keptCreatedAt: null },
+      settleStored,
+      debugLog: { warn: vi.fn() },
+      errorDetail: (error) => String(error),
+    });
+    await reservation.persist("s1", "途中の本文", {
+      settledAt: "2026-12-31T00:00:00.000Z",
+    });
+    expect(addMessage).toHaveBeenCalledWith(
+      "s1",
+      "assistant",
+      "途中の本文",
+      expect.objectContaining({
+        id: "a1",
+        createdAt: "2026-12-31T00:00:00.000Z",
+      }),
+    );
+    expect(settleStored).toHaveBeenCalledWith("a1", "2026-12-31T00:00:00.000Z");
+  });
+  it("書込みの出典の行を置けなかった作り直しも、置き換えない返答は仕上げの時刻で保存し、店の行も移す", async () => {
+    const addMessage = vi
+      .fn(async () => ({}) as never)
+      .mockRejectedValueOnce(new Error("insert failed") as never);
+    const settleStored = vi.fn();
+    const reservation = createAssistantRowReservation({
+      chatApi: {
+        addMessage: addMessage as never,
+        listMessages: vi.fn(() => Promise.resolve([])) as never,
+      },
+      getSessionId: () => "s1",
+      message: { id: "a1", createdAt: "2026-11-18T00:00:00.000Z" },
+      getMessages: () => [],
+      assertCurrent: () => {},
+      writeGuards: [() => true],
+      regeneratesReply: { keptCreatedAt: null },
+      settleStored,
+      debugLog: { warn: vi.fn() },
+      errorDetail: (error) => String(error),
+    });
+    const failed = await reservation.before("create_snippet", "tool-1", true);
+    expect(failed).not.toBeNull();
+    expect(reservation.reserved).toBe(false);
+    await reservation.persist("s1", "途中の本文", {
+      settledAt: "2026-12-31T00:00:00.000Z",
+    });
+    expect(addMessage).toHaveBeenLastCalledWith(
+      "s1",
+      "assistant",
+      "途中の本文",
+      expect.objectContaining({
+        id: "a1",
+        createdAt: "2026-12-31T00:00:00.000Z",
+      }),
+    );
+    expect(settleStored).toHaveBeenCalledWith("a1", "2026-12-31T00:00:00.000Z");
+  });
+
+  it("作り直しでない回は、途中で切れた返答も元の時刻のまま保存し、店の行も動かさない", async () => {
+    const addMessage = vi.fn(async () => ({}) as never);
+    const settleStored = vi.fn();
+    const reservation = createAssistantRowReservation({
+      chatApi: {
+        addMessage: addMessage as never,
+        listMessages: vi.fn(() => Promise.resolve([])) as never,
+      },
+      getSessionId: () => "s1",
+      message: { id: "a1", createdAt: "2026-11-18T00:00:00.000Z" },
+      getMessages: () => [],
+      assertCurrent: () => {},
+      writeGuards: [() => true],
+      settleStored,
+      debugLog: { warn: vi.fn() },
+      errorDetail: (error) => String(error),
+    });
+    await reservation.persist("s1", "途中の本文", {
+      settledAt: "2026-12-31T00:00:00.000Z",
+    });
+    expect(addMessage).toHaveBeenCalledWith(
+      "s1",
+      "assistant",
+      "途中の本文",
+      expect.objectContaining({
+        id: "a1",
+        createdAt: "2026-11-18T00:00:00.000Z",
+      }),
+    );
+    expect(settleStored).not.toHaveBeenCalled();
+  });
+  it.each([
+    {
+      name: "書込みの出典の行がある回は、途中で止めても置き換える",
+      turn: { reserved: true, normalEnd: false, hasBody: true },
+      expected: true,
+    },
+    {
+      name: "書込みの出典の行がある回は、本文が無くても置き換える",
+      turn: { reserved: true, normalEnd: false, hasBody: false },
+      expected: true,
+    },
+    {
+      name: "予約の無い回は、途中で切れたら元の返答を残す",
+      turn: { reserved: false, normalEnd: false, hasBody: true },
+      expected: false,
+    },
+    {
+      name: "予約の無い回は、普通に答え終わった時だけ置き換える",
+      turn: { reserved: false, normalEnd: true, hasBody: true },
+      expected: true,
+    },
+    {
+      name: "予約の無い回は、普通に答え終わっても本文が無ければ残す",
+      turn: { reserved: false, normalEnd: true, hasBody: false },
+      expected: false,
+    },
+    {
+      name: "承認の満了は、本文があれば置き換える",
+      turn: {
+        reserved: false,
+        normalEnd: false,
+        hasBody: true,
+        approvalTimedOut: true,
+      },
+      expected: true,
+    },
+  ])("$name", ({ turn, expected }) => {
+    expect(replacesOriginalReply(turn)).toBe(expected);
+  });
+
   const setup = (opts: {
     addMessage: ReturnType<typeof vi.fn>;
     listMessages?: ReturnType<typeof vi.fn>;

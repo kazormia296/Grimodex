@@ -11,10 +11,10 @@ use super::{NarrativeChangeEventInput, SkippedLink};
 
 mod apply;
 pub(super) use apply::finish;
-mod history;
+pub(crate) mod history;
 mod unsaved;
 
-pub(crate) use unsaved::foreshadow_unsaved;
+pub(super) use unsaved::deleted_foreshadow;
 
 // delete_cv_on_* の保護条件と同じ。版の本文は削除の応答や履歴には載せない。
 const DELETED_VERSIONS: &str = "entity_id=?1
@@ -25,15 +25,10 @@ const DELETED_VERSIONS: &str = "entity_id=?1
 const VERSION_BYTES: usize = 2 * 1024 * 1024;
 
 const SCENE_DIRECT: [&str; 2] = ["label", "scenePin"];
-const NEW_LINKS: &[&str] = &[
-    "setups", "payoffs", "payoffScene", "payoffSupport", "sceneEvent", "plot", "plotBranch",
-    "plotStart", "plotEnd", "phaseAnchor", "snippetScene", "povCharacter", "location",
-    "eventPrimary", "eventLocation", "childEntry",
-];
 
 fn notice_kind(name: &str) -> &str {
     match name {
-        "plotBranch" | "plotStart" | "plotEnd" => "plot",
+        "plotBranch" | "plotStart" | "plotEnd" | "planPosition" => "plot",
         _ => name,
     }
 }
@@ -42,6 +37,9 @@ fn notice_kind(name: &str) -> &str {
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     rows: BTreeMap<String, Vec<Value>>,
+    /// 段階 ID → 定義 ID → 値と欄の型。壊れた値は紐づけ全体ではなく個別に見送る。
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    phase_values: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     versions_over_limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -55,6 +53,15 @@ struct Snapshot {
     /// 控えを作った時の最後の履歴。これより後の履歴は、削除の後の編集。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     journal_mark: Option<String>,
+}
+
+// 位置を持たない旧控えも読む。型の壊れた行は控え全体でなくその一件だけを見送る。
+#[derive(Deserialize)]
+pub(super) struct PayoffRange {
+    #[serde(default, alias = "payoffFromPos")]
+    pub payoff_from_pos: Option<i64>,
+    #[serde(default, alias = "payoffToPos")]
+    pub payoff_to_pos: Option<i64>,
 }
 
 #[derive(Default)]
@@ -118,7 +125,7 @@ impl Snapshot {
                 "foreshadow" | "setups" | "payoffs" | "payoffScene" | "payoffSupport" => {
                     ("foreshadows", "foreshadow_id")
                 }
-                "plot" | "plotStart" | "plotEnd" => ("plot_threads", "thread_id"),
+                "plot" | "plotStart" | "plotEnd" | "planPosition" => ("plot_threads", "thread_id"),
                 "plotBranch" => ("plot_threads", ""),
                 "phaseAnchor" | "childEntry" => ("codex_entries", "entry_id"),
                 "snippetScene" => ("snippets", "snippet_id"),
@@ -230,6 +237,7 @@ pub(crate) fn capture(
     let mut snapshot = Snapshot::default();
     match kind {
         "codex-entry" => {
+            snapshot.phase_values = super::phases::capture_values(conn, project, original)?;
             for (name, query) in [
                 ("childEntry", "SELECT id AS entry_id,parent_id FROM codex_entries WHERE parent_id=?1"),
                 ("povCharacter", "SELECT id AS scene_id,pov_character_id FROM tree_nodes WHERE pov_character_id=?1"),
@@ -284,11 +292,13 @@ pub(crate) fn capture(
                     JOIN foreshadow_setups s ON s.id=l.setup_id AND s.foreshadow_id=l.foreshadow_id
                     JOIN foreshadow_payoffs p ON p.id=l.payoff_id AND p.foreshadow_id=l.foreshadow_id
                     WHERE s.scene_id=?1 OR p.scene_id=?1"),
-                ("payoffScene", "SELECT id AS foreshadow_id,payoff_scene_id FROM foreshadows WHERE payoff_scene_id=?1"),
+                ("payoffScene", "SELECT id AS foreshadow_id,payoff_scene_id,payoff_from_pos,payoff_to_pos
+                    FROM foreshadows WHERE payoff_scene_id=?1"),
                 ("plot", "SELECT * FROM plot_thread_scene_links WHERE node_id=?1"),
                 ("plotBranch", "SELECT * FROM plot_thread_branches WHERE at_node_id=?1"),
                 ("plotStart", "SELECT id AS thread_id,start_node_id FROM plot_threads WHERE start_node_id=?1"),
                 ("plotEnd", "SELECT id AS thread_id,end_node_id FROM plot_threads WHERE end_node_id=?1"),
+                ("planPosition", "SELECT id AS plan_id,thread_id,after_node_id,version FROM plot_thread_plans WHERE after_node_id=?1"),
                 ("sceneEvent", "SELECT * FROM scene_events WHERE scene_id=?1"),
                 ("phaseAnchor", "SELECT id AS phase_id,entry_id,anchor_node_id FROM codex_entry_phases WHERE anchor_node_id=?1"),
                 ("snippetScene", "SELECT id AS snippet_id,scene_id FROM snippets WHERE scene_id=?1"),
@@ -598,6 +608,29 @@ pub(crate) fn undo(
     journal: &str,
     receipt: Option<&str>,
 ) -> anyhow::Result<Outcome> {
+    undo_inner(conn, project, kind, original, journal, receipt, false)
+}
+
+/// 場面を履歴から作り直した取引だけが、その場面に直接付くラベルとピンを戻せる。
+pub(crate) fn undo_scene(
+    conn: &Connection,
+    project: &str,
+    scene: &str,
+    journal: &str,
+    receipt: &str,
+) -> anyhow::Result<Outcome> {
+    undo_inner(conn, project, "scene", scene, journal, Some(receipt), true)
+}
+
+fn undo_inner(
+    conn: &Connection,
+    project: &str,
+    kind: &str,
+    original: &str,
+    journal: &str,
+    receipt: Option<&str>,
+    recreated_scene: bool,
+) -> anyhow::Result<Outcome> {
     let Some(receipt) = receipt else {
         return Ok(Outcome::default());
     };
@@ -641,7 +674,23 @@ pub(crate) fn undo(
             ..Outcome::default()
         }
     } else {
-        apply::write(conn, project, kind, original, original, &raw, false)?
+        let after = if kind == "snippet" {
+            None
+        } else {
+            history::deletion_sequence(conn, project, journal)?
+        };
+        apply::write(
+            conn,
+            project,
+            kind,
+            original,
+            original,
+            (receipt, &raw),
+            apply::Mode::Undo {
+                after,
+                recreated_scene,
+            },
+        )?
     };
     if unbound {
         conn.execute(
@@ -702,15 +751,15 @@ pub(super) fn restore(
     let scene = (kind == "scene").then(|| remember(false)).transpose()?;
     let outcome = row
         .as_ref()
-        .map(|(_, raw)| {
+        .map(|(receipt, raw)| {
             apply::write(
                 conn,
                 project,
                 kind,
                 original,
                 scene.as_deref().unwrap_or(new_id),
-                raw,
-                withhold_sessions,
+                (receipt, raw),
+                apply::Mode::Copy { withhold_sessions },
             )
         })
         .transpose()?;

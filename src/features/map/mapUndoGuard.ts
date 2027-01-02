@@ -64,7 +64,9 @@ export function pushMapDeletionHistory(command: HistoryCommand): void {
       await replay();
     } catch (err) {
       entry.retainOnVersionConflict =
-        err instanceof MapDeletionConflict && err.notice === "draftFlushFailed";
+        (err instanceof MapDeletionConflict &&
+          err.notice === "draftFlushFailed") ||
+        (err instanceof Error && "mapDraftFlushFailed" in err);
       throw err;
     }
   };

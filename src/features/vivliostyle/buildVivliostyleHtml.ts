@@ -1,4 +1,8 @@
-import { generateExport } from "@/features/export/exportEngine";
+import {
+  SceneBodyRenderError,
+  generateExport,
+  isReadableBody,
+} from "@/features/export/exportEngine";
 import type {
   GenerateExportInput,
   MentionNameResolver,
@@ -91,8 +95,20 @@ ${body}
 `;
 }
 
-/** Vivliostyle CLI に渡す組版用 HTML（完全な文書）を生成する純粋関数。 */
+/**
+ * Vivliostyle CLI に渡す組版用 HTML（完全な文書）を生成する純粋関数。
+ * 本文を読めない・描画できない場面があれば {@link SceneBodyRenderError} を投げる。
+ */
 export function buildVivliostyleHtml(input: BuildVivliostyleHtmlInput): string {
+  // doc でない本文や行の無い場面は、描画で例外にならず空になるので先に止める。
+  const unreadable = input.nodes.find(
+    (n) =>
+      n.nodeType === "scene" &&
+      input.checkedIds.has(n.id) &&
+      (!Object.hasOwn(input.contentMap, n.id) ||
+        !isReadableBody(input.contentMap[n.id])),
+  );
+  if (unreadable) throw new SceneBodyRenderError(unreadable.id);
   const exportInput: GenerateExportInput = {
     nodes: input.nodes,
     contentMap: input.contentMap,
@@ -104,6 +120,8 @@ export function buildVivliostyleHtml(input: BuildVivliostyleHtmlInput): string {
     resolveMentionName: input.resolveMentionName,
     htmlWrapper: wrapVivliostyleHtml,
     htmlParagraphs: true,
+    // 描画できない場面は、空の行のまま組まず止める。
+    unrenderableBody: "refuse",
   };
   return generateExport(exportInput);
 }

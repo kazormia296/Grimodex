@@ -15,6 +15,7 @@ vi.mock("@/features/chat/chatApi", () => ({
 import {
   createForeshadow,
   deleteSetup,
+  discardOrphanSetup,
   getChapterForeshadowStats,
   getSceneForeshadowContext,
   getSceneForeshadowInfo,
@@ -351,6 +352,21 @@ describe("foreshadow api tauri mapping", () => {
       ([command]) => command === "foreshadow_update_setup",
     )?.[1]?.patch;
     expect(setupPatch).not.toHaveProperty("undoJournalId");
+  });
+
+  it("discards an orphan with an action of its own", async () => {
+    mockInvoke.mockResolvedValue({ setupId: null, foreshadow: null });
+
+    await discardOrphanSetup("s1", 8);
+
+    expect(mockInvoke).toHaveBeenCalledWith("foreshadow_resolve_orphan", {
+      payload: expect.objectContaining({
+        projectId: "default-project",
+        setupId: "s1",
+        action: "discard",
+        baseVersion: 8,
+      }),
+    });
   });
 
   it("preserves omitted fields and explicit null in update payload", async () => {

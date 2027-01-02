@@ -440,6 +440,102 @@
           "test/model-a": 2
         }
       }
+    },
+    {
+      "name": "ruby-unmarked",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"ruby\",\"attrs\":{\"base\":\"漢字\",\"annotation\":\"よみ\",\"baseAuthorship\":null}},{\"type\":\"text\",\"text\":\"は\"}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 3,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "ruby-ai",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"ruby\",\"attrs\":{\"base\":\"漢字\",\"annotation\":\"よみ\",\"baseAuthorship\":null},\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "test/model-a": 2
+        }
+      }
+    },
+    {
+      "name": "ruby-kept-mixed",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"ruby\",\"attrs\":{\"base\":\"霧島\",\"annotation\":\"よみ\",\"baseAuthorship\":[{\"length\":1,\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}},{\"length\":1,\"attrs\":null}]},\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {
+          "test/model-a": 1
+        }
+      }
+    },
+    {
+      "name": "ruby-kept-human-and-unmarked",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"ruby\",\"attrs\":{\"base\":\"霧島\",\"annotation\":\"よみ\",\"baseAuthorship\":[{\"length\":1,\"attrs\":null},{\"length\":1,\"attrs\":{\"source\":\"human\"}}]},\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"human\"}}]}]}]}",
+      "expected": {
+        "human": 1,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "ruby-kept-stale-after-override",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"ruby\",\"attrs\":{\"base\":\"霧島\",\"annotation\":\"よみ\",\"baseAuthorship\":[{\"length\":1,\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}},{\"length\":1,\"attrs\":null}]},\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"human\",\"manualOverride\":true}}]}]}]}",
+      "expected": {
+        "human": 2,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "ruby-kept-length-mismatch",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"ruby\",\"attrs\":{\"base\":\"霧島澪\",\"annotation\":\"よみ\",\"baseAuthorship\":[{\"length\":1,\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}},{\"length\":1,\"attrs\":null}]},\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 3,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "test/model-a": 3
+        }
+      }
+    },
+    {
+      "name": "ruby-kept-broken",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"ruby\",\"attrs\":{\"base\":\"霧島\",\"annotation\":\"よみ\",\"baseAuthorship\":[{\"length\":2,\"attrs\":{\"source\":\"x\"}},{\"length\":0,\"attrs\":null}]},\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "test/model-a": 2
+        }
+      }
+    },
+    {
+      "name": "ruby-in-scene-beat",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"sceneBeat\",\"content\":[{\"type\":\"ruby\",\"attrs\":{\"base\":\"漢字\",\"annotation\":\"よみ\",\"baseAuthorship\":null},\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
     }
   ]
 }

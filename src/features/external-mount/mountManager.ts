@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
+import { IpcInvokeError } from "@/lib/tauri";
 import { announce } from "@/lib/a11y/announcer";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { compareInstantValues } from "@/lib/time";
@@ -24,9 +25,10 @@ import { recordChangeEvent } from "@/features/timelapse/recorder";
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { generateNKeysBetween } from "@/features/tree/fractionalIndex";
-import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
+import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { discardBeatEdits } from "@/features/editor/beat/unplacedBeatLoad";
 import {
   reloadLoadedEditorStickies,
   settleEditorStickyMutations,
@@ -36,6 +38,7 @@ import { useTabStore } from "@/features/editor/tabStore";
 import { getPersistedActiveSceneId } from "@/features/editor/tabPersistence";
 import {
   discardRegisteredDocumentDrafts,
+  draftsKeptByFileChoice,
   hasRetainedRecoveryDraftForDocument,
 } from "@/features/editor/editorSaveRegistry";
 import {
@@ -60,13 +63,14 @@ import {
   waitForQuiescenceMutationAdmission,
 } from "@/application/lifecycle/quiescenceLease";
 import {
-  discardAutoSavesForDocument,
+  discardOpenAutoSavesForDocument,
   flushAutoSavesForEntity,
   hasPendingOrFailedAutoSaveForDocument,
 } from "@/hooks/useAutoSave";
 import * as mountApi from "./api";
 import { hasReloadConflict, useExternalRootStore } from "./externalRootStore";
 import { markdownToPmJson, pmJsonToMarkdown } from "./markdownBridge";
+import { isStrictLineBreaks } from "./fileBackedEditorExtensions";
 import { contentHash } from "./contentHash";
 import {
   basename,
@@ -81,20 +85,24 @@ import { EXTERNAL_ROOTS_KEY } from "./types";
 import {
   cancelWriteBack,
   flushWriteBacksForScenes,
+  forgetDiscardedWriteBack,
+  hasDiscardedWriteBack,
   hasPendingWriteBack,
   scheduleWriteBack,
 } from "./writeBack";
-import { createRevision, writeRevision } from "@/features/revision/api";
+import { writeRevision } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   acceptDiskContent,
   beginDiskScan,
   forgetDiskContents,
+  hasDiskContent,
   isKnownDiskContent,
   moveDiskContent,
   rememberDiskContent,
 } from "./diskContentBaseline";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { scheduleBodyMentionScan } from "@/features/editor/persistSceneBody";
 import { publishExternalDocumentReload } from "@/lib/externalDocumentReloadRegistry";
 import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutationRegistry";
@@ -1443,9 +1451,19 @@ async function reconcileRoot(
   batch?: string[],
 ): Promise<void> {
   const replacedTitles = batch ?? [];
+  const createdSceneIds: string[] = [];
   try {
-    await reconcileRootFiles(root, scan, projectId, isCurrent, replacedTitles);
+    await reconcileRootFiles(
+      root,
+      scan,
+      projectId,
+      isCurrent,
+      replacedTitles,
+      createdSceneIds,
+    );
   } finally {
+    // 新しい場面の言及は、照合を終えた後の 1 回の走査で揃える。
+    if (createdSceneIds.length > 0) scheduleMentionBackfill(projectId);
     if (!batch && isCurrent()) announceReplacedScenes(replacedTitles);
   }
 }
@@ -1456,6 +1474,7 @@ async function reconcileRootFiles(
   projectId: string,
   isCurrent: MountAuthorityGuard,
   replacedTitles: string[],
+  createdSceneIds: string[],
 ): Promise<void> {
   const failureRevisionAtStart = fileEventFailureRevision;
   assertMountAuthorityCurrent(isCurrent);
@@ -1654,6 +1673,8 @@ async function reconcileRootFiles(
         projectId,
         isCurrent,
         knownContent,
+        false,
+        existing.sourceMtime,
       );
     } else {
       await upsertSceneFromFile(
@@ -1664,6 +1685,7 @@ async function reconcileRootFiles(
         projectId,
         isCurrent,
         replacedTitles,
+        createdSceneIds,
       );
     }
     assertMountAuthorityCurrent(isCurrent);
@@ -1802,6 +1824,7 @@ async function upsertSceneFromFile(
   projectId: string,
   isCurrent: MountAuthorityGuard,
   replacedTitles: string[],
+  createdSceneIds: string[],
 ): Promise<void> {
   assertMountAuthorityCurrent(isCurrent);
   const uri = buildSourceUri(root.id, file.relPath);
@@ -1821,7 +1844,16 @@ async function upsertSceneFromFile(
       }
       if (unarchived.replaced) replacedTitles.push(existing.title);
     }
-    await syncFileCache(existing.id, uri, file, projectId, isCurrent);
+    await syncFileCache(
+      existing.id,
+      uri,
+      file,
+      projectId,
+      isCurrent,
+      undefined,
+      false,
+      existing.sourceMtime,
+    );
     return;
   }
 
@@ -1851,22 +1883,28 @@ async function upsertSceneFromFile(
       },
     },
   );
+  createdSceneIds.push(node.id);
   rememberDiskContent(node.id, uri, file.content);
   assertMountAuthorityCurrent(isCurrent);
-  scheduleSceneIndex(node.id);
+  scheduleCommittedSceneIndex(node.id);
 }
 
-/** DB に保存し終えていない入力がある。 */
-function hasUnsavedSceneEdit(nodeId: string): boolean {
-  const documentKey: DocumentKey = {
-    kind: "tree",
-    id: nodeId,
-    storage: "file",
-  };
+const fileDocumentKey = (nodeId: string): DocumentKey => ({
+  kind: "tree",
+  id: nodeId,
+  storage: "file",
+});
+
+/** DB に保存し終えていない入力がある。`except` の画面の下書きは数えない。 */
+function hasUnsavedSceneEdit(
+  nodeId: string,
+  except?: ReadonlySet<string>,
+): boolean {
+  const documentKey = fileDocumentKey(nodeId);
   return (
     useEditorSessionStore.getState().isDocumentDirty(documentKey) ||
-    hasPendingOrFailedAutoSaveForDocument(documentKey) ||
-    hasRetainedRecoveryDraftForDocument(documentKey)
+    hasPendingOrFailedAutoSaveForDocument(documentKey, false, except) ||
+    hasRetainedRecoveryDraftForDocument(documentKey, except)
   );
 }
 
@@ -1876,16 +1914,37 @@ function hasLocalSceneDraft(nodeId: string): boolean {
 }
 
 /**
+ * ファイルの変更を取り込む前に、どちらにするか選んでもらう入力がある。作者がファイルの
+ * 内容を選んだ時に持っていた下書きは数えない（次に開いた時に選べるように、持ったままにする）。
+ */
+function hasEditAgainstFile(nodeId: string): boolean {
+  return (
+    hasUnsavedSceneEdit(
+      nodeId,
+      draftsKeptByFileChoice(fileDocumentKey(nodeId)),
+    ) || hasPendingWriteBack(nodeId)
+  );
+}
+
+/**
  * ディスクの Markdown が DB の本文と同じか。DB の本文を Markdown に往復させた
  * 形でも比べる（末尾の空の段落などは往復で落ちる）。
  */
-export function isSameBody(persisted: string, markdown: string): boolean {
+export function isSameBody(
+  persisted: string,
+  markdown: string,
+  strictLineBreaks = isStrictLineBreaks(),
+): boolean {
   const normalized = (md: string) =>
-    normalizePmJsonForComparison(JSON.stringify(markdownToPmJson(md)));
+    normalizePmJsonForComparison(
+      JSON.stringify(markdownToPmJson(md, strictLineBreaks)),
+    );
   const incoming = normalized(markdown);
   if (normalizePmJsonForComparison(persisted) === incoming) return true;
   try {
-    return normalized(pmJsonToMarkdown(persisted)) === incoming;
+    return (
+      normalized(pmJsonToMarkdown(persisted, strictLineBreaks)) === incoming
+    );
   } catch {
     return false;
   }
@@ -1914,10 +1973,22 @@ function importUnlessLocalDraft(
       // signal that automatic IN must yield to a conflict.
       await awaitPendingSceneContentWrite(nodeId);
       assertMountAuthorityCurrent(isCurrent);
-      if (hasLocalSceneDraft(nodeId)) return false;
+      if (hasEditAgainstFile(nodeId)) return false;
       const incoming = await load();
       assertMountAuthorityCurrent(isCurrent);
       if (!incoming) return false;
+      // 「破棄」で捨てた書き戻しの後は、DB の本文と違う file を取り込まず、競合にする。
+      // 本文を読む await の間に入った下書きも、取り込む前にもう一度確かめる。
+      if (hasDiscardedWriteBack(nodeId)) {
+        const persisted = await loadSceneContent(nodeId);
+        assertMountAuthorityCurrent(isCurrent);
+        if (
+          hasEditAgainstFile(nodeId) ||
+          !isSameBody(persisted, incoming.content)
+        ) {
+          return false;
+        }
+      }
       await applyExternalContent(
         nodeId,
         rootId,
@@ -1989,7 +2060,7 @@ async function unarchiveSceneForFile(
   const persisted = knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
   if (!isSameBody(persisted, file.content)) {
-    if (hasReloadConflict(nodeId) || hasLocalSceneDraft(nodeId)) return false;
+    if (hasReloadConflict(nodeId) || hasEditAgainstFile(nodeId)) return false;
     if (persisted !== "{}") {
       const incoming = JSON.stringify(markdownToPmJson(file.content));
       if (!(await keepArchivedBody(nodeId, persisted, incoming, projectId)))
@@ -2007,7 +2078,7 @@ async function unarchiveSceneForFile(
     );
   }
   // 本文が同じ時も含めて、待っている間に出た入力や競合があれば保管のままにする。
-  if (hasReloadConflict(nodeId) || hasLocalSceneDraft(nodeId)) return false;
+  if (hasReloadConflict(nodeId) || hasEditAgainstFile(nodeId)) return false;
   await updateNode(nodeId, { archivedAt: null, sourceMtime: file.mtime });
   assertMountAuthorityCurrent(isCurrent);
   const replaced = pendingReplacements.get(nodeId) === uri;
@@ -2036,39 +2107,68 @@ async function syncFileCache(
   isCurrent: MountAuthorityGuard = () => true,
   knownPersistedContent?: string,
   replaceBody = false,
+  syncedMtime: string | null = null,
 ): Promise<void> {
   // 前に取り込んだか書いた内容のままの時と、競合に答える前は、DB に何も書かない。
   // 保管中の本文と違う file は、前の内容のままでも取り込む。
   if (hasReloadConflict(nodeId)) return;
-  if (!replaceBody && isKnownDiskContent(nodeId, uri, file.content)) return;
+  // 「破棄」で捨てた書き戻しの後は、前に読んだ内容と同じでも、DB の本文を置き換えず競合にする。
+  const discarded = hasDiscardedWriteBack(nodeId);
+  if (
+    !replaceBody &&
+    !discarded &&
+    isKnownDiskContent(nodeId, uri, file.content)
+  )
+    return;
+  // 控えの無い最初の照合で、file が前に合わせた時のままか。
+  const fileUnchanged =
+    !replaceBody && !hasDiskContent(nodeId, uri) && syncedMtime === file.mtime;
   assertMountAuthorityCurrent(isCurrent);
   const persistedContent =
     knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
   const bodyChanged = !isSameBody(persistedContent, file.content);
+  if (discarded && !bodyChanged) forgetDiscardedWriteBack(nodeId);
+  const databaseBodyDiffers = bodyChanged && persistedContent !== "{}";
+  // file が前のままなら、本文の違いは DB の側の変更。ただし、改行の設定のもう一方の読み方で
+  // 同じなら、設定が替わっただけなので、今の設定で取り込み直す。
+  const onlyDatabaseChanged =
+    fileUnchanged &&
+    databaseBodyDiffers &&
+    !isSameBody(persistedContent, file.content, !isStrictLineBreaks());
+  // 破棄した印があって本文が違う時と、DB の側だけが変わった時は、取り込まず競合にする
+  // （下の判定を排他の後に読む形は変えない）。
+  let keepsDatabaseBody = (discarded && bodyChanged) || onlyDatabaseChanged;
   const markReplacement = () => {
     if (replaceBody && persistedContent !== "{}" && isCurrent()) {
       pendingReplacements.set(nodeId, uri);
     }
   };
-  // 置き換える前の本文を版の履歴に残す（強制終了の後の起動でも取り出せる）。
-  if (bodyChanged && persistedContent !== "{}") {
-    await createRevision({
-      scope: captureWorkspaceWriteScope(projectId),
-      entityType: "scene",
-      entityId: nodeId,
-      content: persistedContent,
-      snapshotType: "auto",
-    }).catch((error: unknown) => {
+  // 置き換える前の本文を版の履歴に残す（強制終了の後の起動でも取り出せる）。残せない時は
+  // 取り込まない。保管中の本文は keepArchivedBody が先に残している。
+  if (databaseBodyDiffers && !replaceBody) {
+    const kept = await writeRevision(
+      captureWorkspaceWriteScope(projectId),
+      "revision_create",
+      {
+        entityType: "scene",
+        entityId: nodeId,
+        content: persistedContent,
+        snapshotType: "auto",
+      },
+    ).catch((error: unknown) => {
       debugLog.warn("ExternalMount", "revision failed", errorDetail(error));
+      return undefined;
     });
     assertMountAuthorityCurrent(isCurrent);
+    if (!kept) keepsDatabaseBody = true;
   }
   const parsed = parseSourceUri(uri);
   if (
     bodyChanged &&
     parsed &&
-    !hasLocalSceneDraft(nodeId) &&
+    !keepsDatabaseBody &&
+    !hasEditAgainstFile(nodeId) &&
     canScheduleQuiescenceMutation()
   ) {
     const { rootId, relPath } = parsed;
@@ -2092,7 +2192,13 @@ async function syncFileCache(
     if (imported) return;
   }
   // 排他の中で見つかった下書きも、本文や控えを書き換える前に確認する。
-  if (bodyChanged && hasLocalSceneDraft(nodeId)) {
+  // 破棄は読みの await の間に起きうるので、印は確認の時にも読み直す（迷ったら競合にする）。
+  if (
+    bodyChanged &&
+    (keepsDatabaseBody ||
+      hasDiscardedWriteBack(nodeId) ||
+      hasEditAgainstFile(nodeId))
+  ) {
     if (!replaceBody && parsed) {
       assertMountAuthorityCurrent(isCurrent);
       useExternalRootStore.getState().enqueueConflict({
@@ -2120,6 +2226,7 @@ async function syncFileCache(
       },
     });
     assertMountAuthorityCurrent(isCurrent);
+    scheduleCommittedSceneIndex(nodeId);
     markReplacement();
   }
   await updateNode(nodeId, {
@@ -2135,7 +2242,7 @@ async function syncFileCache(
     assertMountAuthorityCurrent(isCurrent);
   }
   rememberDiskContent(nodeId, uri, file.content);
-  scheduleSceneIndex(nodeId);
+  if (!bodyChanged) scheduleCommittedSceneIndex(nodeId);
 }
 
 function normalizePmJsonForComparison(content: string): string | null {
@@ -2448,7 +2555,7 @@ async function handleFileChanged(
   // watcher callback must not start a new import behind it.
   if (
     hasReloadConflict(node.id) ||
-    hasLocalSceneDraft(node.id) ||
+    hasEditAgainstFile(node.id) ||
     !canScheduleQuiescenceMutation({
       preexistingDraft: isQuiescenceMutationPermitted(),
     })
@@ -2498,6 +2605,9 @@ async function applyExternalContent(
       storage: "file",
     },
   });
+  // DB の本文が file の内容になったので、破棄で覚えた違いはもう無い。
+  forgetDiscardedWriteBack(nodeId);
+  if (isCurrent()) scheduleCommittedSceneIndex(nodeId);
   // Publish the authoritative DB replacement before any fallible metadata,
   // timelapse, tree, mention, or chat side effect. Mounted editors subscribe
   // to this exact file-backed document nonce and will reload the canonical DB
@@ -2512,7 +2622,7 @@ async function applyExternalContent(
     }),
   );
   assertMountAuthorityCurrent(isCurrent);
-  await updateNode(nodeId, {
+  const touched = await updateNode(nodeId, {
     sourceMtime: sourceMtime ?? new Date().toISOString(),
   });
   assertMountAuthorityCurrent(isCurrent);
@@ -2542,7 +2652,6 @@ async function applyExternalContent(
     assertMountAuthorityCurrent(isCurrent);
   }
   assertMountAuthorityCurrent(isCurrent);
-  scheduleSceneIndex(nodeId);
   useTreeStore.getState().setCharCount(nodeId, charCount);
   await useTreeStore.getState().loadTree(projectId, workspaceOpenRevision);
   assertMountAuthorityCurrent(isCurrent);
@@ -2566,7 +2675,8 @@ async function applyExternalContent(
     sceneId: nodeId,
     docJsonStr: pmJson,
     sceneVersion: contentVersion,
-    sceneUpdatedAt: contentUpdatedAt,
+    // ファイルの時刻の書込みで進んだ後の値。走査はこの版のままの時だけ書く。
+    sceneUpdatedAt: touched?.updatedAt ?? contentUpdatedAt,
   });
   const chatState = useChatStore.getState();
   if (chatState.activeSceneId === nodeId) {
@@ -2897,6 +3007,12 @@ async function findNodeByUri(
 /** @internal Exported for unit tests. */
 export { applyExternalContent, confirmedAbsent };
 
+/** 開いている画面の入力を捨てる。閉じた画面の下書きは、次に開いた時に選べるように持つ。 */
+function discardOpenEdits(documentKey: DocumentKey): void {
+  const kept = discardRegisteredDocumentDrafts(documentKey);
+  discardOpenAutoSavesForDocument(documentKey, kept);
+}
+
 export async function resolveReloadConflict(
   choice: "keep-local" | "reload",
 ): Promise<void> {
@@ -2945,6 +3061,7 @@ export async function resolveReloadConflict(
           ? await loadSceneContent(sceneId)
           : undefined;
         let latest: string;
+        let writtenMtime: string | undefined;
         let written = false;
         try {
           await cancelWriteBack(sceneId);
@@ -2955,9 +3072,22 @@ export async function resolveReloadConflict(
           latest = await mountApi.readExternalFile(rootId, relPath);
           if (latest === incomingContent) {
             useExternalRootStore.getState().mutePath(rootId, relPath);
-            await mountApi.writeExternalFile(rootId, relPath, incomingContent);
+            writtenMtime = await mountApi.writeExternalFile(
+              rootId,
+              relPath,
+              incomingContent,
+              latest,
+            );
             written = true;
           }
+        } catch (error) {
+          if (
+            error instanceof IpcInvokeError &&
+            error.code === "EXTERNAL_MOUNT_WRITE_CONFLICT"
+          ) {
+            toast.error(i18next.t("externalMount.toast.writeConflict"));
+          }
+          throw error;
         } finally {
           if (!written && pendingContent !== undefined) {
             scheduleWriteBack(sceneId, uri, pendingContent);
@@ -2972,26 +3102,26 @@ export async function resolveReloadConflict(
             rootId,
             relPath,
             incomingContent,
-            conflict.incomingMtime,
+            writtenMtime,
             getCurrentProjectId(),
             () => true,
             undefined,
             () => {
               databaseReplaced = true;
               markAuthoritativeMutation();
+              // file を選んだので、ビートの未保存の編集も本文と一緒に捨てる。
+              discardBeatEdits(sceneId);
             },
           );
         } catch (error) {
           if (databaseReplaced) {
-            discardAutoSavesForDocument(documentKey);
-            discardRegisteredDocumentDrafts(documentKey);
+            discardOpenEdits(documentKey);
           } else if (pendingContent !== undefined) {
             scheduleWriteBack(sceneId, uri, pendingContent);
           }
           throw error;
         }
-        discardAutoSavesForDocument(documentKey);
-        discardRegisteredDocumentDrafts(documentKey);
+        discardOpenEdits(documentKey);
       },
       { didMutate: () => false },
     );

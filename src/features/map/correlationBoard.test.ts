@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import i18next from "@/lib/i18n";
 import type { CodexEntry } from "@/features/codex/api";
 import type { CrossReferenceEntry } from "@/features/codex/crossReference";
 import type { CodexRelationRow } from "@/features/codex/codexRelationApi";
@@ -174,6 +175,118 @@ describe("generateCorrelationBoard", () => {
     expect(captured.payload?.frames).toEqual([
       expect.objectContaining({ title: "組織A" }),
     ]);
+  });
+
+  it("rejects without saving if one target is unavailable", async () => {
+    listCodexEntriesMock.mockResolvedValue([character("c0"), character("c1")]);
+    buildReportMock.mockResolvedValue([
+      refEntry("c0", ["s1"]),
+      { ...refEntry("c1", []), unavailable: true },
+    ]);
+
+    await expect(
+      generateCorrelationBoard("p1", {
+        minSharedScenes: 1,
+        includeParentFrames: false,
+        engine: new SyncForceLayoutEngine(),
+      }),
+    ).rejects.toThrow(
+      i18next.t("map.correlation.unreadableAliases", { items: "c1" }),
+    );
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "map_write_bundle",
+      expect.anything(),
+    );
+  });
+
+  it.each([
+    { scope: "all characters", characterIds: null, third: refEntry("c2", []) },
+    {
+      scope: "selection narrowed to readable entries",
+      characterIds: ["c0", "c1"],
+      third: refEntry("c2", []),
+    },
+  ])(
+    "saves co-occurrences when $scope are readable",
+    async ({ characterIds, third }) => {
+      listCodexEntriesMock.mockResolvedValue([
+        character("c0"),
+        character("c1"),
+        character("c2"),
+      ]);
+      buildReportMock.mockResolvedValue([
+        refEntry("c0", ["s1"]),
+        refEntry("c1", ["s1"]),
+        third,
+      ]);
+
+      await generateCorrelationBoard("p1", {
+        characterIds,
+        minSharedScenes: 1,
+        includeParentFrames: false,
+        engine: new SyncForceLayoutEngine(),
+      });
+
+      expect(captured.payload?.positions).toHaveLength(
+        characterIds?.length ?? 3,
+      );
+      expect(captured.payload?.edges).toHaveLength(1);
+    },
+  );
+
+  it("rejects when an unselected entry has unavailable aliases", async () => {
+    listCodexEntriesMock.mockResolvedValue([
+      character("c0"),
+      character("c1"),
+      character("c2"),
+    ]);
+    buildReportMock.mockResolvedValue([
+      refEntry("c0", ["s1"]),
+      refEntry("c1", ["s1"]),
+      { ...refEntry("c2", []), unavailable: true },
+    ]);
+
+    await expect(
+      generateCorrelationBoard("p1", {
+        characterIds: ["c0", "c1"],
+        minSharedScenes: 1,
+        includeParentFrames: false,
+        engine: new SyncForceLayoutEngine(),
+      }),
+    ).rejects.toThrow(
+      i18next.t("map.correlation.unreadableAliases", { items: "c2" }),
+    );
+    expect(captured.payload).toBeNull();
+  });
+
+  it("abbreviates the unreadable item names after five", async () => {
+    const sep = i18next.language === "ja" ? "、" : ", ";
+    const ids = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
+    listCodexEntriesMock.mockResolvedValue(ids.map((id) => character(id)));
+    buildReportMock.mockResolvedValue(
+      ids.map((id, i) =>
+        i === 0
+          ? refEntry(id, ["s1"])
+          : { ...refEntry(id, []), unavailable: true },
+      ),
+    );
+
+    await expect(
+      generateCorrelationBoard("p1", {
+        characterIds: null,
+        minSharedScenes: 1,
+        includeParentFrames: false,
+        engine: new SyncForceLayoutEngine(),
+      }),
+    ).rejects.toThrow(
+      i18next.t("map.correlation.unreadableAliases", {
+        items:
+          ["c1", "c2", "c3", "c4", "c5"].join(sep) +
+          sep +
+          i18next.t("common.more", { count: 2 }),
+      }),
+    );
+    expect(captured.payload).toBeNull();
   });
 
   it("throws when there are no target characters", async () => {

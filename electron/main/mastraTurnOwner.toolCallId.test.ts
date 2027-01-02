@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { TOOL_INPUT_NOT_OBJECT_MESSAGE } from "../shared/agentToolFailure.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import {
   parseMastraAgentTurnStartResult,
@@ -138,6 +139,7 @@ function fixture(calls: Call[], options: FixtureOptions = {}) {
           },
         ],
       }),
+    abortChatStream: async () => true,
     sendAgentMessage: async (args: AgentWireArgs) => {
       const turn: readonly AgentWireToolUse[] = options.responses
         ? (options.responses[sends.length] ?? [])
@@ -555,6 +557,21 @@ it("sends started and finished with the provider ID for each read after a write"
   expect(loop.toolCallRecords.map((r) => r.name)).toEqual([write, read, read]);
   expectHistory(h.sends, calls, [receipts[0], [], []]);
 });
+
+it.each(["ask_user", "apply_ai_tree_plan"] as const)(
+  "%s：引数を読めなかった呼び出しは、画面に何も出さずに断る",
+  async (name) => {
+    const unreadable = { id, name, input: {}, inputUnreadable: true };
+    const h = fixture([unreadable]);
+    const loop = await h.run();
+    expect(h.sendQuestion).not.toHaveBeenCalled();
+    expect(loop.toolCallRecords).toMatchObject([
+      { name, resultSummary: TOOL_INPUT_NOT_OBJECT_MESSAGE },
+    ]);
+    expect(h.sends).toHaveLength(2);
+    expect(JSON.stringify(h.sends)).not.toContain("inputUnreadable");
+  },
+);
 
 it.each(["ask_user", "apply_ai_tree_plan"] as const)(
   "%s: the renderer responds to separate UUIDs with the same provider ID",

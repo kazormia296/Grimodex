@@ -472,9 +472,12 @@ describe("再生成は元の user 行を使い続ける", () => {
     await vi.waitFor(() => expect(llm.calls).toHaveLength(2), WAIT);
     f.chat().stopGeneration("author_stop", "author_button");
     await running;
-    await f.waitDb(["user:依頼文A", "assistant:途中まで"]);
+    // 途中で止めた再生成は元の返答を置き換えず、両方の返答を残す。
+    const expected = ["user:依頼文A", "assistant:返答1", "assistant:途中まで"];
+    await f.waitDb(expected);
     expect(await f.userRows()).toEqual([original]);
-    expect(f.viewText()).toEqual(["user:依頼文A", "assistant:途中まで"]);
+    expect(JSON.parse((await f.rows()).at(-1).metadata).stopped).toBe(true);
+    expect(f.viewText()).toEqual(expected);
   });
 
   it("送る前に止めても元の user 行は一覧に残る", async () => {

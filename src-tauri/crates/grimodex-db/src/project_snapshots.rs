@@ -5,7 +5,7 @@
 //! trusted live references. Only an exact normalized plan is accepted, then
 //! wipe, insert, audit, and Change Feed append commit in one transaction.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
@@ -17,6 +17,7 @@ use crate::change_events::AppendChangeEvent;
 use crate::idempotency::{
     insert_idempotent_response, load_idempotent_response, payload_fingerprint, IdempotencyRequest,
 };
+use crate::migrate::{legacy_semantic_key_columns, LEGACY_DUPLICATE_TAG};
 use crate::narrative_extraction::change_feed::{
     append_snapshot_restore_in_tx, narrative_snapshot_digest,
     AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
@@ -114,6 +115,7 @@ pub enum SnapshotRestoreTable {
     SceneBeatPovCache,
     PlotThreads,
     PlotThreadSceneLinks,
+    PlotThreadPlans,
     PlotThreadBranches,
     Events,
     SceneEvents,
@@ -165,6 +167,7 @@ impl SnapshotRestoreTable {
             Self::SceneBeatPovCache => "scene_beat_pov_cache",
             Self::PlotThreads => "plot_threads",
             Self::PlotThreadSceneLinks => "plot_thread_scene_links",
+            Self::PlotThreadPlans => "plot_thread_plans",
             Self::PlotThreadBranches => "plot_thread_branches",
             Self::Events => "events",
             Self::SceneEvents => "scene_events",
@@ -216,6 +219,7 @@ impl SnapshotRestoreTable {
             | Self::SceneBeatPovCache
             | Self::PlotThreads
             | Self::PlotThreadSceneLinks
+            | Self::PlotThreadPlans
             | Self::PlotThreadBranches
             | Self::Events
             | Self::SceneEvents
@@ -358,6 +362,7 @@ const AUX_SPECS: &[AuxSpec] = &[
     AuxSpec { scope: "scene_beat_pov_cache", owner: RestoreScope::Body, table: "scene_beat_pov_cache", predicate: "scene_id IN (SELECT id FROM tree_nodes WHERE project_id = ?)", binds: 1 },
     AuxSpec { scope: "plot_threads", owner: RestoreScope::Body, table: "plot_threads", predicate: "project_id = ?", binds: 1 },
     AuxSpec { scope: "plot_thread_scene_links", owner: RestoreScope::Body, table: "plot_thread_scene_links", predicate: "thread_id IN (SELECT id FROM plot_threads WHERE project_id = ?)", binds: 1 },
+    AuxSpec { scope: "plot_thread_plans", owner: RestoreScope::Body, table: "plot_thread_plans", predicate: "thread_id IN (SELECT id FROM plot_threads WHERE project_id = ?)", binds: 1 },
     AuxSpec { scope: "plot_thread_branches", owner: RestoreScope::Body, table: "plot_thread_branches", predicate: "project_id = ?", binds: 1 },
     AuxSpec { scope: "events", owner: RestoreScope::Body, table: "events", predicate: "project_id = ?", binds: 1 },
     AuxSpec { scope: "event_relations", owner: RestoreScope::Body, table: "event_relations", predicate: "project_id = ?", binds: 1 },
@@ -660,6 +665,7 @@ fn snapshot_feed_object_keys(
             }),
             false,
         ),
+        SnapshotRestoreTable::PlotThreadPlans => Ok(Vec::new()),
         SnapshotRestoreTable::PlotThreadSceneLinks => one(
             snapshot_component(
                 "plot_thread_marker",
@@ -829,6 +835,7 @@ fn snapshot_table_has_canonical_narrative_root(table: SnapshotRestoreTable) -> b
             | SnapshotRestoreTable::SceneCodexPins
             | SnapshotRestoreTable::SceneCodexMentions
             | SnapshotRestoreTable::SceneBeatPovCache
+            | SnapshotRestoreTable::PlotThreadPlans
             | SnapshotRestoreTable::CodexQuickPins
             | SnapshotRestoreTable::CodexDismissedRelations
             | SnapshotRestoreTable::EditorStickies
@@ -1273,9 +1280,14 @@ fn push_canonical_rows(
         return Ok(());
     }
     let primary_keys = table_primary_key_columns(conn, table.as_str())?;
-    rows.sort_by_cached_key(|row| {
-        row_primary_key(row, &primary_keys, table.as_str()).unwrap_or_default()
-    });
+    // 移行時の rowid 順に相当するのは、主キー順ではなく補助行の保存順。
+    let keep_snapshot_order = legacy_semantic_key_columns(table.as_str()).is_some()
+        && rows.iter().any(|row| !row.contains_key("semantic_key"));
+    if !keep_snapshot_order {
+        rows.sort_by_cached_key(|row| {
+            row_primary_key(row, &primary_keys, table.as_str()).unwrap_or_default()
+        });
+    }
     for row in rows {
         inserts.push(SnapshotInsertPlan { table, row, mode });
     }
@@ -1508,6 +1520,8 @@ fn push_aux_scope(
 pub(crate) struct CanonicalRestorePlan {
     pub(crate) inserts: Vec<SnapshotInsertPlan>,
     pub(crate) dropped: BTreeMap<&'static str, i64>,
+    // プロンプトを renderer から送り返さず、計画照合後に採取済みの行だけを使う。
+    generation_logs: Vec<RawRow>,
 }
 
 pub(crate) fn build_canonical_restore_plan(
@@ -1666,6 +1680,14 @@ pub(crate) fn build_canonical_restore_plan(
                 SnapshotInsertMode::Insert,
             )?;
         }
+
+        push_aux_scope(
+            conn,
+            &mut inserts,
+            &mut aux_rows,
+            "plot_thread_plans",
+            SnapshotInsertMode::Replace,
+        )?;
 
         let event_rows = take_aux_rows(&mut aux_rows, "events")
             .into_iter()
@@ -1985,7 +2007,74 @@ pub(crate) fn build_canonical_restore_plan(
         )?;
     }
 
-    Ok(CanonicalRestorePlan { inserts, dropped })
+    Ok(CanonicalRestorePlan {
+        inserts,
+        dropped,
+        generation_logs: take_aux_rows(&mut aux_rows, "generation_logs"),
+    })
+}
+
+/// 確認と適用で、Native が補う行と復元できない参照の数を揃える。
+fn resolve_native_rows(
+    conn: &Connection,
+    shape: &restore_links::RestoreShape<'_>,
+    inserts: &mut Vec<SnapshotInsertPlan>,
+    generation_logs: Vec<RawRow>,
+) -> anyhow::Result<Vec<LossNotice>> {
+    let mut notices = entity_settings::resolve(
+        conn,
+        shape.project_id,
+        shape.snapshot_id,
+        shape.scopes,
+        inserts,
+    )?;
+    if generation_logs.is_empty() {
+        return Ok(notices);
+    }
+
+    // 版の中の親（シーン・ノート・フォルダ）。生成ログは、シーンにもノートにも付くので、
+    // 種類を問わず本文の項目を親として認める。
+    let parents: HashSet<&str> = inserts
+        .iter()
+        .filter(|insert| insert.table == SnapshotRestoreTable::TreeNodes)
+        .filter_map(|insert| insert.row.get("id").and_then(Value::as_str))
+        .collect();
+    // 今ある行と ID・trace_id が衝突する物は入れられない（INSERT が復元全体を止めるため）。
+    // この作品の場面付きの行は、本文の削除で一緒に消えるので、衝突の相手にしない。
+    let mut collides = conn.prepare(
+        "SELECT 1 FROM generation_logs
+          WHERE (id = ?1 OR trace_id = ?2)
+            AND NOT (project_id = ?3 AND scene_node_id IS NOT NULL)
+          LIMIT 1",
+    )?;
+    let table = SnapshotRestoreTable::GenerationLogs;
+    let mut rows = Vec::new();
+    let mut dropped = 0;
+    for row in generation_logs {
+        let Some(scene_id) = nullable_row_id(&row, "scene_node_id", table.as_str())? else {
+            continue;
+        };
+        validate_insert_project(shape.project_id, table, &row)?;
+        let Some(id) = nullable_row_id(&row, "id", table.as_str())? else {
+            dropped += 1;
+            continue;
+        };
+        let trace_id = required_snapshot_row_id(&row, "trace_id", table)?;
+        let taken = collides.exists(params![id, trace_id, shape.project_id])?;
+        if !parents.contains(scene_id.as_str()) || taken {
+            dropped += 1;
+        } else {
+            rows.push(row);
+        }
+    }
+    push_canonical_rows(conn, inserts, table, rows, SnapshotInsertMode::Insert)?;
+    if dropped > 0 {
+        notices.push(LossNotice {
+            kind: "scene_generation_links".into(),
+            count: dropped,
+        });
+    }
+    Ok(notices)
 }
 
 /// Keep JSON values equivalent across SQLite -> N-API -> JavaScript roundtrips.
@@ -2080,6 +2169,8 @@ fn ensure_restore_plan_is_snapshot_derived(
             "owned project snapshot contains duplicate canonical rows"
         );
     }
+    // 予定は確認画面に渡さず、照合後も Native の正本だけを復元に使う。
+    expected.retain(|(table, _), _| *table != SnapshotRestoreTable::PlotThreadPlans);
     let mut incoming = HashMap::<(SnapshotRestoreTable, String), Value>::new();
     for insert in inserts {
         let (key, value) = normalized_insert(conn, cache, insert)?;
@@ -2600,7 +2691,7 @@ pub fn project_snapshot_restore_context(
             conn,
             "SELECT scope, payload_json
                FROM project_snapshot_aux
-              WHERE snapshot_id = ?1
+              WHERE snapshot_id = ?1 AND scope <> 'plot_thread_plans'
               ORDER BY scope",
             &snapshot_param,
         )?
@@ -2677,12 +2768,11 @@ pub fn project_snapshot_restore_context(
         )?;
         let mut approval_loss_count = 0;
         let loss_notices = if structural && !requested_scopes.is_empty() {
-            let CanonicalRestorePlan { inserts, dropped } = build_canonical_restore_plan(
-                conn,
-                &project_id,
-                &snapshot_id,
-                &requested_scopes,
-            )?;
+            let CanonicalRestorePlan {
+                inserts,
+                dropped,
+                generation_logs,
+            } = build_canonical_restore_plan(conn, &project_id, &snapshot_id, &requested_scopes)?;
             let plan = restore_links::reshape_authorship_inserts(
                 conn,
                 &snapshot_id,
@@ -2706,16 +2796,11 @@ pub fn project_snapshot_restore_context(
             let resolved =
                 restore_missing_parents::resolve_with_dropped(conn, &shape, plan, dropped)?;
             let mut resolved_plan = resolved.plan;
-            let setting_notices = entity_settings::resolve(
-                conn,
-                &project_id,
-                &snapshot_id,
-                &requested_scopes,
-                &mut resolved_plan,
-            )?;
+            let native_notices =
+                resolve_native_rows(conn, &shape, &mut resolved_plan, generation_logs)?;
             let mut notices =
                 restore_links::count_losses(conn, &shape, &resolved_plan, &resolved.dropped)?;
-            notices.extend(setting_notices);
+            notices.extend(native_notices);
             notices
         } else {
             Vec::new()
@@ -3198,6 +3283,83 @@ fn prepare_restore_versions<'a>(
     Ok(versions)
 }
 
+// 予定の replace は SQLite の OR REPLACE ではない。他作品の同じ ID は更新せず拒否する。
+fn restore_plot_plan(
+    conn: &Connection,
+    cache: &mut RestoreTableCache,
+    shape: &restore_links::RestoreShape<'_>,
+    row: &mut RawRow,
+) -> anyhow::Result<()> {
+    let table = SnapshotRestoreTable::PlotThreadPlans;
+    let id = required_snapshot_row_id(row, "id", table)?.to_owned();
+    if let Some(scene) = nullable_row_id(row, "after_node_id", table.as_str())? {
+        if !conn
+            .prepare_cached(
+                "SELECT 1 FROM tree_nodes WHERE id=?1 AND project_id=?2 AND node_type='scene'",
+            )?
+            .exists(params![scene, shape.project_id])?
+        {
+            row.insert("after_node_id".into(), Value::Null);
+        }
+    }
+    let window = crate::change_events::ParkWindow::for_snapshot(shape.snapshot_id);
+    let mut current = query_rows(
+        conn,
+        "SELECT * FROM plot_thread_plans WHERE id=?",
+        &[SqlValue::Text(id.clone())],
+    )?;
+    let captured = restore_row_version(row)?;
+    let Some(mut parked) = current.pop() else {
+        row.insert(
+            "version".into(),
+            Value::from(next_restore_version(captured)?),
+        );
+        return insert_record_cached(conn, cache, table.as_str(), row, false);
+    };
+    for field in ["thread_id", "after_node_id"] {
+        if let Some(value) = nullable_row_id(&parked, field, table.as_str())? {
+            let original = value
+                .strip_prefix(&window.prefix)
+                .ok_or_else(|| anyhow::anyhow!("plot plan was not parked for this project"))?;
+            parked.insert(field.into(), Value::from(original));
+        }
+    }
+    // 直前の復元で進んだ版だけなら、同じ内容を戻しても再度進めない。
+    let version = restore_row_version(&parked)?;
+    row.insert("version".into(), Value::from(version));
+    if parked != *row || captured > version {
+        row.insert(
+            "version".into(),
+            Value::from(next_restore_version(version.max(captured))?),
+        );
+    }
+    let field = |key: &str| {
+        sql_value(
+            row.get(key)
+                .ok_or_else(|| anyhow::anyhow!("missing plot plan {key}"))?,
+            key,
+        )
+    };
+    let updated = conn
+        .prepare_cached(
+            "UPDATE plot_thread_plans SET thread_id=?2, note=?3, phase_type=?4, after_node_id=?5,
+         sort_order=?6, version=?7, created_at=?8, updated_at=?9 WHERE id=?1",
+        )?
+        .execute(params![
+            id,
+            field("thread_id")?,
+            field("note")?,
+            field("phase_type")?,
+            field("after_node_id")?,
+            field("sort_order")?,
+            field("version")?,
+            field("created_at")?,
+            field("updated_at")?
+        ])?;
+    anyhow::ensure!(updated == 1, "missing parked plot plan");
+    Ok(())
+}
+
 fn delete_for_project(
     transaction: &Transaction<'_>,
     table: &str,
@@ -3226,6 +3388,96 @@ fn validate_insert_project(
     Ok(())
 }
 
+/// 列の無い古い形の関係は、復元で semantic_key が空のまま入り、次に開くまで空が残る。
+/// 開き直しの移行（migrate_codex_relations_v7）と同じ式で、空か欠けの行だけを埋める。
+/// 値のある行は変えず、同じ key の行も消さず、まとめない（移行と同じ扱い）。
+/// project_id は復元先の作品のものを使う。
+fn fill_codex_relation_semantic_keys(
+    project_id: &str,
+    inserts: &mut [SnapshotInsertPlan],
+) -> anyhow::Result<()> {
+    for insert in inserts
+        .iter_mut()
+        .filter(|insert| insert.table == SnapshotRestoreTable::CodexRelations)
+    {
+        let missing = match insert.row.get("semantic_key") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(key)) => key.is_empty(),
+            Some(_) => false,
+        };
+        if !missing {
+            continue;
+        }
+        let row = &insert.row;
+        let text = |column: &str| -> anyhow::Result<&str> {
+            row.get(column)
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("invalid snapshot codex relation column '{column}'"))
+        };
+        let from_id = text("from_codex_id")?;
+        let to_id = text("to_codex_id")?;
+        let relation_type = text("relation_type")?;
+        // 列の無い古い版のスナップショットは directionality を持たない。移行の既定値に揃える。
+        let directionality = row
+            .get("directionality")
+            .and_then(Value::as_str)
+            .unwrap_or("directed");
+        let label = row.get("label").and_then(Value::as_str).unwrap_or("");
+        let inverse_label = row.get("inverse_label").and_then(Value::as_str);
+        let key = crate::codex_relation_keys::build_codex_relation_semantic_key(
+            project_id,
+            from_id,
+            to_id,
+            relation_type,
+            directionality,
+            label,
+            inverse_label,
+        );
+        insert.row.insert("semantic_key".into(), Value::String(key));
+    }
+    Ok(())
+}
+
+fn fill_legacy_semantic_keys(inserts: &mut [SnapshotInsertPlan]) -> anyhow::Result<()> {
+    for group in inserts.chunk_by_mut(|a, b| a.table == b.table) {
+        let table = group[0].table;
+        let Some(columns) = legacy_semantic_key_columns(table.as_str()) else {
+            continue;
+        };
+        if group.iter().all(|i| i.row.contains_key("semantic_key")) {
+            continue;
+        }
+        // キーを持つ行は、空文字や重複用の接尾辞も含めてそのまま戻す。
+        let mut used = group
+            .iter()
+            .filter_map(|i| i.row.get("semantic_key")?.as_str().map(str::to_owned))
+            .collect::<HashSet<_>>();
+        for insert in group {
+            let row = &mut insert.row;
+            if row.contains_key("semantic_key") {
+                continue;
+            }
+            let mut key = String::new();
+            for (index, &column) in columns.iter().enumerate() {
+                if index != 0 {
+                    key.push('|');
+                }
+                match row.get(column) {
+                    Some(Value::String(s)) => key.push_str(s),
+                    Some(Value::Number(n)) if n.is_i64() => key.push_str(&n.to_string()),
+                    _ => anyhow::bail!("invalid snapshot key column '{}.{column}'", table.as_str()),
+                }
+            }
+            if !used.insert(key.clone()) {
+                key.push_str(LEGACY_DUPLICATE_TAG);
+                key.push_str(required_snapshot_row_id(row, "id", table)?);
+            }
+            row.insert("semantic_key".into(), Value::String(key));
+        }
+    }
+    Ok(())
+}
+
 fn assign_tree_orders(inserts: &[SnapshotInsertPlan]) -> anyhow::Result<BTreeMap<String, String>> {
     // 再表示したときも兄弟と鍵が重ならないよう、アーカイブ済みの行も位置を確保する。
     // 同じ鍵は配列の先頭が保持する。正本の取得順（ORDER BY node_id）をここでも保つ。
@@ -3246,6 +3498,22 @@ fn assign_tree_orders(inserts: &[SnapshotInsertPlan]) -> anyhow::Result<BTreeMap
         .collect::<anyhow::Result<Vec<_>>>()?;
     // Body 復元は挿入前に対象作品の tree_nodes を全削除するので、既存の兄弟は空として計画する。
     crate::domain_writes::adjusted_tree_orders(&targets, |_| Ok(HashSet::new()))
+}
+
+fn bodies_with_foreshadow_marks(
+    conn: &Connection,
+    project_id: &str,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut statement = conn.prepare(
+        "SELECT id, content FROM tree_nodes
+          WHERE project_id = ?1 AND instr(content, 'foreshadow') > 0",
+    )?;
+    let bodies = statement
+        .query_map(params![project_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(bodies)
 }
 
 pub fn apply_project_snapshot_restore(
@@ -3296,6 +3564,9 @@ pub fn apply_project_snapshot_restore(
                 insert.table.as_str()
             );
         }
+        if insert.table == SnapshotRestoreTable::PlotThreadPlans {
+            anyhow::bail!("plot plans are restored by Native only");
+        }
         if insert.mode == SnapshotInsertMode::Replace
             && insert.table != SnapshotRestoreTable::CodexTypes
         {
@@ -3321,6 +3592,7 @@ pub fn apply_project_snapshot_restore(
         let CanonicalRestorePlan {
             inserts: canonical_inserts,
             dropped: plan_dropped,
+            generation_logs,
         } = ensure_restore_plan_is_snapshot_derived(
             &transaction,
             &payload.project_id,
@@ -3362,12 +3634,13 @@ pub fn apply_project_snapshot_restore(
             canonical_inserts,
             plan_dropped,
         )?;
-        let setting_notices = entity_settings::resolve(
+        fill_legacy_semantic_keys(&mut canonical_inserts)?;
+        fill_codex_relation_semantic_keys(&payload.project_id, &mut canonical_inserts)?;
+        let native_notices = resolve_native_rows(
             &transaction,
-            &payload.project_id,
-            &payload.snapshot_id,
-            &scopes,
+            &link_shape,
             &mut canonical_inserts,
+            generation_logs,
         )?;
         if scopes.contains(&RestoreScope::Codex) {
             let target_entry_types = canonical_inserts
@@ -3445,6 +3718,15 @@ pub fn apply_project_snapshot_restore(
             anyhow::ensure!(updated == 1, "restore reference target changed");
         }
 
+        // Foreshadows outside the selected scopes keep their rows. They follow
+        // their marks into the restored bodies.
+        let follow_marks =
+            scopes.contains(&RestoreScope::Body) && !scopes.contains(&RestoreScope::Foreshadow);
+        let marked_before = if follow_marks {
+            bodies_with_foreshadow_marks(&transaction, &payload.project_id)?
+        } else {
+            BTreeMap::new()
+        };
         let mut event_ids_before = None;
         if scopes.contains(&RestoreScope::Body) {
             delete_for_project(
@@ -3499,6 +3781,13 @@ pub fn apply_project_snapshot_restore(
             ] {
                 delete_for_project(&transaction, table, sql, &payload.project_id)?;
             }
+        }
+        // 言及の行は本文の範囲が持ち、項目の行を消した時にも消える。
+        if scopes.contains(&RestoreScope::Body) || scopes.contains(&RestoreScope::Codex) {
+            grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(
+                &transaction,
+                &payload.project_id,
+            )?;
         }
         if scopes.contains(&RestoreScope::Snippet) {
             delete_for_project(
@@ -3598,13 +3887,17 @@ pub fn apply_project_snapshot_restore(
                     Value::from(uuid::Uuid::new_v4().to_string()),
                 );
             }
-            insert_record_cached(
-                &transaction,
-                &mut table_cache,
-                insert.table.as_str(),
-                &row,
-                insert.mode == SnapshotInsertMode::Replace,
-            )?;
+            if insert.table == SnapshotRestoreTable::PlotThreadPlans {
+                restore_plot_plan(&transaction, &mut table_cache, &link_shape, &mut row)?;
+            } else {
+                insert_record_cached(
+                    &transaction,
+                    &mut table_cache,
+                    insert.table.as_str(),
+                    &row,
+                    insert.mode == SnapshotInsertMode::Replace,
+                )?;
+            }
             applied_inserts.push(SnapshotInsertPlan {
                 table: insert.table,
                 row,
@@ -3698,8 +3991,34 @@ pub fn apply_project_snapshot_restore(
         }
         let link_dropped = restore_links::restore(&transaction, &link_shape, &parked_links)?;
         restore_links::ensure_nothing_left_parked(&transaction, &link_shape, &parked_links)?;
+        if follow_marks {
+            let marked_after = bodies_with_foreshadow_marks(&transaction, &payload.project_id)?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut realign = crate::scene_body::ForeshadowRealign::default();
+            let scene_ids: BTreeSet<_> = marked_before.keys().chain(marked_after.keys()).collect();
+            for scene_id in scene_ids {
+                let body = |bodies: &BTreeMap<String, String>| {
+                    bodies.get(scene_id).cloned().unwrap_or_default()
+                };
+                let (before, after) = (body(&marked_before), body(&marked_after));
+                // An unchanged body adds nothing to the restore marker, so its
+                // rows must not move without being announced.
+                if before != after {
+                    realign.scene(
+                        &transaction,
+                        &payload.project_id,
+                        scene_id,
+                        &before,
+                        &after,
+                        now_ms,
+                    )?;
+                }
+            }
+            // The restore marker starts a new epoch for every object.
+            realign.finish(&transaction, &payload.project_id, now_ms)?;
+        }
         let mut dropped = restore_links::merge_dropped(link_dropped.clone(), &plan_dropped);
-        dropped.extend(setting_notices);
+        dropped.extend(native_notices);
 
         let feed_after = capture_snapshot_feed_state(
             &transaction,
@@ -5585,8 +5904,11 @@ mod tests {
         let selected = scopes.iter().copied().collect::<HashSet<_>>();
         let inserts = db
             .with_conn(|conn| {
-                build_canonical_restore_plan(conn, "p1", snapshot_id, &selected)
-                    .map(|plan| plan.inserts)
+                build_canonical_restore_plan(conn, "p1", snapshot_id, &selected).map(|mut plan| {
+                    plan.inserts
+                        .retain(|i| i.table != SnapshotRestoreTable::PlotThreadPlans);
+                    plan.inserts
+                })
             })
             .expect("build canonical test restore plan");
         ApplyProjectSnapshotRestorePayload {
@@ -6535,6 +6857,99 @@ mod tests {
     }
 
     #[test]
+    fn legacy_codex_relation_restore_fills_keys_like_reopen_migration() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO codex_entries (id, project_id, name) VALUES ('c1','p1','Character'), ('c2','p1','Peer'), ('c3','p1','Third');
+                 INSERT INTO codex_relations
+                    (id, project_id, from_codex_id, to_codex_id, label, directionality, inverse_label, semantic_key)
+                 VALUES
+                    ('r1','p1','c1','c2','友人','directed',NULL,'k-old'),
+                    ('r2','p1','c2','c3','仲間','symmetric','仲間','k-old'),
+                    ('r3','p1','c1','c3',NULL,'directed','師','k-old'),
+                    ('r4','p1','c1','c2','友人','directed',NULL,'k-old');",
+            )?;
+            Ok(())
+        })?;
+        let mut snapshot = character_snapshot("old");
+        for (entry, name) in [("c2", "Peer"), ("c3", "Third")] {
+            let mut row = snapshot.codex_rows[0].clone();
+            row.insert("entry_id".into(), json!(entry));
+            row.insert("name".into(), json!(name));
+            snapshot.codex_rows.push(row);
+        }
+        create_project_snapshot(&db, snapshot)?;
+        db.with_conn(|conn| {
+            let text: String = conn.query_row(
+                "SELECT payload_json FROM project_snapshot_aux WHERE snapshot_id='old' AND scope='codex_relations'",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut payload: Value = serde_json::from_str(&text)?;
+            for row in payload["rows"].as_array_mut().expect("rows") {
+                let object = row.as_object_mut().expect("row object");
+                if object["id"] == json!("r3") {
+                    object.insert("semantic_key".into(), json!("k-keep"));
+                } else {
+                    object.remove("semantic_key");
+                }
+                if object["id"] != json!("r2") {
+                    // 列の無い古い版の形：directed の行は directionality を持たない。
+                    object.remove("directionality");
+                }
+            }
+            conn.execute(
+                "UPDATE project_snapshot_aux SET payload_json = ?1 WHERE snapshot_id='old' AND scope='codex_relations'",
+                [serde_json::to_string(&payload)?],
+            )?;
+            conn.execute("DELETE FROM codex_relations", [])?;
+            Ok(())
+        })?;
+        let payload = canonical_restore_payload(&db, "old", "old", vec![RestoreScope::Codex]);
+        apply_project_snapshot_restore(&db, payload)?;
+        let restored = db.execute(
+            "SELECT id, semantic_key FROM codex_relations ORDER BY id",
+            &[],
+            "all",
+        )?;
+        let keys_after_restore: Vec<(String, String)> = restored
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().unwrap_or_default().to_owned(),
+                    row["semantic_key"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(keys_after_restore.len(), 4, "all four relations come back");
+        assert_eq!(keys_after_restore[2], ("r3".to_owned(), "k-keep".to_owned()));
+        assert!(keys_after_restore.iter().all(|(id, key)| id == "r3" || !key.is_empty()));
+        assert_eq!(keys_after_restore[0].1, keys_after_restore[3].1, "duplicate pair keeps one key");
+        db.with_conn(|conn| {
+            conn.execute("UPDATE codex_relations SET semantic_key = '' WHERE id != 'r3'", [])?;
+            Database::migrate_codex_relations_v7(conn)?;
+            Ok(())
+        })?;
+        let reopened = db.execute(
+            "SELECT id, semantic_key FROM codex_relations ORDER BY id",
+            &[],
+            "all",
+        )?;
+        let keys_after_reopen: Vec<(String, String)> = reopened
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().unwrap_or_default().to_owned(),
+                    row["semantic_key"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(keys_after_restore, keys_after_reopen, "restore key equals the reopen migration key");
+        Ok(())
+    }
+
+    #[test]
     fn codex_restore_preserves_relation_category_and_accepts_legacy_rows() -> anyhow::Result<()> {
         let db = fixture();
         db.with_conn(|conn| {
@@ -6585,6 +7000,111 @@ mod tests {
             assert_eq!(rows[0]["category"], name, "{id}");
             assert_eq!(rows[0]["category_source"], source, "{id}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn body_restore_fills_only_missing_marker_keys_after_plan_validation() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO plot_threads (id, project_id, name, sort_order) VALUES ('t','p1','T','a')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("markers"))?;
+        let aux = json!({"rows": [
+            {"id":"z", "thread_id":"t", "node_id":"t1", "phase_type":"turn"},
+            {"id":"a", "thread_id":"t", "node_id":"t1", "phase_type":"turn"},
+            {"id":"b", "thread_id":"t", "node_id":"t1", "phase_type":"resolve", "semantic_key":""},
+            {"id":"c", "thread_id":"t", "node_id":"t1", "phase_type":"develop", "semantic_key":"t|t1|develop#dup:c"}
+        ]});
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE project_snapshot_aux SET payload_json=?
+                 WHERE snapshot_id='markers' AND scope='plot_thread_scene_links'",
+                [aux.to_string()],
+            )?;
+            Ok(())
+        })?;
+        let mut request =
+            canonical_restore_payload(&db, "body", "markers", vec![RestoreScope::Body]);
+        request.inserts.reverse(); // 呼び出し側の並び順で重複の先頭は変わらない。
+        let mut forged = request.clone();
+        let marker = forged
+            .inserts
+            .iter_mut()
+            .find(|i| i.row.get("id").and_then(Value::as_str) == Some("z"))
+            .expect("legacy marker");
+        marker.row.insert("semantic_key".into(), json!("t|t1|turn"));
+        assert!(apply_project_snapshot_restore(&db, forged)
+            .unwrap_err()
+            .to_string()
+            .contains("does not match the owned snapshot"));
+        apply_project_snapshot_restore(&db, request)?;
+        db.with_conn(|conn| {
+            assert_eq!(
+                query_strings(
+                    conn,
+                    "SELECT semantic_key FROM plot_thread_scene_links ORDER BY id",
+                    &[],
+                )?,
+                ["t|t1|turn#dup:a", "", "t|t1|develop#dup:c", "t|t1|turn"]
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn missing_semantic_keys_of_branches_and_setups_follow_the_migration_columns(
+    ) -> anyhow::Result<()> {
+        let plan = |table: SnapshotRestoreTable, row: Value| SnapshotInsertPlan {
+            table,
+            row: row.as_object().expect("row").clone(),
+            mode: SnapshotInsertMode::Insert,
+        };
+        let branch = |id: &str, kind: &str| {
+            json!({"id": id, "from_thread_id": "t1", "to_thread_id": "t2",
+                   "at_node_id": "n", "kind": kind})
+        };
+        let setup = |id: &str, from: i64| {
+            json!({"id": id, "foreshadow_id": "f", "scene_id": "s",
+                   "from_pos": from, "to_pos": 9})
+        };
+        let mut inserts = vec![
+            plan(
+                SnapshotRestoreTable::PlotThreadBranches,
+                branch("z", "split"),
+            ),
+            plan(
+                SnapshotRestoreTable::PlotThreadBranches,
+                branch("a", "split"),
+            ),
+            plan(
+                SnapshotRestoreTable::PlotThreadBranches,
+                branch("b", "merge"),
+            ),
+            plan(SnapshotRestoreTable::ForeshadowSetups, setup("z", 3)),
+            plan(SnapshotRestoreTable::ForeshadowSetups, setup("a", 3)),
+            plan(SnapshotRestoreTable::ForeshadowSetups, setup("b", 4)),
+        ];
+        fill_legacy_semantic_keys(&mut inserts)?;
+        let keys = inserts
+            .iter()
+            .map(|insert| insert.row["semantic_key"].as_str().expect("key"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "t1|t2|n|split",
+                "t1|t2|n|split#dup:a",
+                "t1|t2|n|merge",
+                "f|s|3|9",
+                "f|s|3|9#dup:a",
+                "f|s|4|9",
+            ]
+        );
         Ok(())
     }
 
@@ -6676,6 +7196,178 @@ mod tests {
         create_project_snapshot(&db, later)
     }
 
+    fn private_plan_snapshot() -> anyhow::Result<Database> {
+        // 場面の宣言を消すイベントが混ざらないよう、筋と予定だけの作品にする。
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id) VALUES ('p1');
+                 INSERT INTO plot_threads (id,project_id,name,sort_order) VALUES ('saved','p1','Saved','a');
+                 INSERT INTO plot_thread_plans (id,thread_id,note,phase_type,sort_order)
+                 VALUES ('private-id','saved','private-note','turn','private-order');",
+            )?;
+            Ok(())
+        })?;
+        let mut snapshot = empty_snapshot("private");
+        snapshot.tree_rows.clear();
+        create_project_snapshot(&db, snapshot)?;
+        Ok(db)
+    }
+
+    #[test]
+    fn plot_thread_plan_snapshot_aux_reads_do_not_publish_plans() -> anyhow::Result<()> {
+        use crate::execute::SqlOrigin;
+        let db = private_plan_snapshot()?;
+        let sql = "SELECT payload_json, json_extract(payload_json, '$.rows[0].note') AS note
+                   FROM main.project_snapshot_aux WHERE scope='plot_thread_plans'";
+        for rows in [
+            db.execute_renderer_profile_egress(sql, &[], "all")?,
+            db.execute_renderer(sql, &[], "all")?,
+            db.execute_untrusted(SqlOrigin::McpGeneric, sql, &[], "all")?,
+        ] {
+            assert!(!json!(rows).to_string().contains("private-"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plot_thread_plan_snapshot_preview_omits_plans() -> anyhow::Result<()> {
+        let db = private_plan_snapshot()?;
+        let context = project_snapshot_restore_context(
+            &db,
+            "p1".into(),
+            "private".into(),
+            vec![RestoreScope::Body],
+        )?;
+        assert!(context.aux_rows.iter().any(|r| r.scope == "plot_threads"));
+        assert!(!serde_json::to_string(&context)?.contains("private-"));
+        Ok(())
+    }
+
+    #[test]
+    fn plot_thread_plan_snapshot_native_restore_emits_only_project_marker() -> anyhow::Result<()> {
+        let db = private_plan_snapshot()?;
+        let unchanged =
+            canonical_restore_payload(&db, "unchanged", "private", vec![RestoreScope::Body]);
+        assert!(apply_project_snapshot_restore(&db, unchanged)?.no_op);
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM plot_thread_plans", [])?;
+            Ok(())
+        })?;
+        let request =
+            canonical_restore_payload(&db, "restore", "private", vec![RestoreScope::Body]);
+        assert!(!apply_project_snapshot_restore(&db, request)?.no_op);
+        assert_eq!(
+            db.execute(
+                "SELECT note, phase_type, sort_order FROM plot_thread_plans",
+                &[],
+                "all"
+            )?,
+            [raw(
+                json!({"note":"private-note", "phase_type":"turn", "sort_order":"private-order"})
+            )]
+        );
+        let events = db.execute("SELECT * FROM narrative_change_events", &[], "all")?;
+        assert_eq!(events.len(), 1);
+        let impact = events[0]["structural_impact_json"]
+            .as_str()
+            .expect("structural marker");
+        assert_eq!(
+            serde_json::from_str::<Value>(impact)?,
+            json!({"event":"project-restored","requiresFullRebuild":true})
+        );
+        let canonical = db.execute("SELECT payload FROM change_events", &[], "all")?;
+        assert_eq!(canonical.len(), 1);
+        let serialized = json!([events, canonical]).to_string();
+        for field in ["private-", "turn", "phase_type", "sort_order"] {
+            assert!(!serialized.contains(field));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plot_thread_plan_restore_updates_parked_rows_and_keeps_later_additions() -> anyhow::Result<()>
+    {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO plot_threads (id, project_id, name, sort_order)
+                 VALUES ('saved', 'p1', 'Saved', 'a'), ('foreign', 'p2', 'Other', 'b');
+                 INSERT INTO plot_thread_plans (id, thread_id, note, phase_type, sort_order, after_node_id)
+                 VALUES ('a','saved','original','turn','a0','t1'), ('b','saved','deleted',NULL,'a1',NULL),
+                        ('other','foreign','other',NULL,'a0',NULL);",
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("with-plans"))?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE plot_thread_plans SET note='edited', phase_type=NULL, sort_order='z', version=4 WHERE id='a';
+                 DELETE FROM plot_thread_plans WHERE id='b';
+                 INSERT INTO plot_thread_plans (id,thread_id,note,sort_order) VALUES ('c','saved','later','a2');
+                 CREATE TRIGGER keep_parked BEFORE INSERT ON plot_thread_plans WHEN NEW.id='a'
+                 BEGIN SELECT RAISE(ABORT, 'replaced physical row'); END;",
+            )?;
+            Ok(())
+        })?;
+        let request =
+            || canonical_restore_payload(&db, "restore", "with-plans", vec![RestoreScope::Body]);
+        let payload = request();
+        let mut missing = request();
+        missing
+            .inserts
+            .retain(|i| i.table.as_str() != "plot_threads");
+        assert!(apply_project_snapshot_restore(&db, missing)
+            .unwrap_err()
+            .to_string()
+            .contains("omits owned snapshot rows"));
+        let mut forged = request();
+        forged.inserts.push(SnapshotInsertPlan {
+            table: SnapshotRestoreTable::PlotThreadPlans,
+            mode: SnapshotInsertMode::Replace,
+            row: raw(json!({"id":"a", "note":"changed"})),
+        });
+        assert!(apply_project_snapshot_restore(&db, forged).is_err());
+        assert!(!apply_project_snapshot_restore(&db, payload)?.no_op);
+        assert_eq!(json!(db.execute(
+            "SELECT id, note, phase_type, sort_order, after_node_id FROM plot_thread_plans ORDER BY id", &[], "all",
+        )?), json!([
+            {"id":"a","note":"original","phase_type":"turn","sort_order":"a0","after_node_id":"t1"},
+            {"id":"b","note":"deleted","phase_type":null,"sort_order":"a1","after_node_id":null},
+            {"id":"c","note":"later","phase_type":null,"sort_order":"a2","after_node_id":null},
+            {"id":"other","note":"other","phase_type":null,"sort_order":"a0","after_node_id":null}
+        ]));
+        Ok(())
+    }
+
+    #[test]
+    fn plot_thread_plan_restore_refuses_an_id_now_owned_by_another_project() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO plot_threads (id, project_id, name, sort_order)
+                 VALUES ('saved','p1','Saved','a'), ('foreign','p2','Other','b');
+                 INSERT INTO plot_thread_plans (id,thread_id,sort_order) VALUES ('a','saved','a0');",
+            )?;
+            Ok(())
+        })?;
+        create_project_snapshot(&db, empty_snapshot("collision"))?;
+        db.with_conn(|conn| {
+            conn.execute("UPDATE plot_thread_plans SET thread_id='foreign'", [])?;
+            Ok(())
+        })?;
+        let request = canonical_restore_payload(&db, "restore", "collision", vec![RestoreScope::Body]);
+        assert!(apply_project_snapshot_restore(&db, request)
+            .unwrap_err()
+            .to_string()
+            .contains("not parked for this project"));
+        assert_eq!(
+            db.execute("SELECT thread_id FROM plot_thread_plans", &[], "all")?,
+            [raw(json!({"thread_id":"foreign"}))]
+        );
+        Ok(())
+    }
+
     fn restore_with_plot_thread_plan(
         scope: RestoreScope,
         plan: Option<(&str, &str)>,
@@ -6693,7 +7385,8 @@ mod tests {
         create_project_snapshot(&db, empty_snapshot("before-plan"))?;
         db.with_conn(|conn| {
             conn.execute_batch(
-                "INSERT INTO plot_threads (id, project_id, name, sort_order)
+                "DELETE FROM project_snapshot_aux WHERE snapshot_id='before-plan' AND scope='plot_thread_plans';
+                 INSERT INTO plot_threads (id, project_id, name, sort_order)
                  VALUES ('later', 'p1', 'Later', 'b');
                  INSERT INTO tree_nodes (id, project_id, node_type, sort_order)
                  VALUES ('later-scene', 'p1', 'scene', 'b');

@@ -2,10 +2,16 @@ import {
   M4_READ_TOOL_NAMES,
   type M4ReadToolName,
 } from "../shared/agentReadToolDefinitions.js";
+import {
+  observeEventReads,
+  type AgentToolLoop,
+  type EventVersionRow,
+} from "../shared/agentEventReads.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type { MastraAgentTurnStartRequest } from "../shared/mastraAgentTurnWire.js";
 import type { CoreTokenizer } from "../shared/mastraRead/tokenizer.js";
 import type { CoreCodexEntryContext } from "../shared/mastraRead/ports.js";
+import { readAiVisibleForeshadowIds } from "../shared/readDomain/core/foreshadowTools.js";
 import { createCoreReadDb } from "../shared/readDomain/core/readDb.js";
 import { createDbSceneBodyReader } from "../shared/readDomain/core/sceneBody.js";
 import {
@@ -87,9 +93,18 @@ function createTurnReader({
   return { db, countTokens, readContext };
 }
 
-export async function canResolveCodexEntry(
+export async function canResolveForeshadow(
   options: TurnReadContext,
   id: string,
+) {
+  const { db } = createTurnReader(options);
+  return (await readAiVisibleForeshadowIds(db, options.projectId, id)).has(id);
+}
+
+/** 全部の ID が作品に在り、AI に隠していない時だけ true。 */
+export async function canResolveCodexEntries(
+  options: TurnReadContext,
+  ids: readonly string[],
   turnEntry?: CoreCodexEntryContext,
 ) {
   const { codexEntry } = await createTurnReader(options).readContext();
@@ -99,9 +114,9 @@ export async function canResolveCodexEntry(
     const hidden = await listHiddenCodexIds(ctx, {
       projectId,
       sceneId: activeSceneId,
-      entryIds: [id],
+      entryIds: ids,
     });
-    if (hidden.has(id)) return false;
+    if (ids.some((id) => hidden.has(id))) return false;
   }
   return true;
 }
@@ -112,14 +127,23 @@ export async function createTurnReadBindings(
     readonly toolDefinitions: readonly ReadToolDefinition[];
     /** loop の道具の結果の上限。年表の一覧が超える時の選び方に使う。 */
     readonly resultTokenCap: number;
+    /** AI に渡した出来事の版の記録。 */
+    readonly eventReads: Pick<AgentToolLoop, "observe" | "deliver">;
   },
 ): Promise<{
   readonly bindings: MastraAgentToolBinding[];
   readonly codexEntry?: CoreCodexEntryContext;
   readonly clear: () => void;
 }> {
-  const { backend, identity, hooks, request, toolDefinitions, resultTokenCap } =
-    options;
+  const {
+    backend,
+    identity,
+    hooks,
+    request,
+    toolDefinitions,
+    resultTokenCap,
+    eventReads,
+  } = options;
   const definitions = new Map(toolDefinitions.map((tool) => [tool.name, tool]));
   const { db, countTokens, readContext } = createTurnReader(options);
   // 更新前の二重照合にだけ開始時の記録を残す。
@@ -128,13 +152,24 @@ export async function createTurnReadBindings(
   const body = createDbSceneBodyReader(() => db);
   const cache = createMainChronicleReadCache(db);
 
-  async function readExecutor(name: M4ReadToolName) {
+  async function readExecutor(
+    name: M4ReadToolName,
+    onEvents: (events: readonly EventVersionRow[]) => void,
+  ) {
     // 並行する呼出しの途中で、別の呼出しの木や Phase 判定に切り替わらないようにする。
     const { turn, codexEntry } = await readContext();
     const { ctx } = createMainChronicleReadContext(
       { db, turn, countTokens, getUiLanguage: () => request.loop.language },
       cache,
     );
+    const chronicle = {
+      ...ctx.chronicle,
+      getEvents: async (projectId: string) => {
+        const events = await ctx.chronicle.getEvents(projectId);
+        onEvents(events);
+        return events;
+      },
+    };
     const executors: Readonly<Record<M4ReadToolName, CoreReadExecutor>> = {
       ...createReadExecutors({
         visibleCodexNames: async (projectId, ids) => {
@@ -172,6 +207,7 @@ export async function createTurnReadBindings(
       ...createCodexEntryExecutors(codexEntry),
       ...createChronicleReadExecutors({
         ...ctx,
+        chronicle,
         resultTokenCap,
         listAuthorOrders: (projectId) =>
           readMainAuthorOrders(backend, hooks, projectId),
@@ -192,7 +228,10 @@ export async function createTurnReadBindings(
       description: definition.description,
       readOnly: true,
       async execute(args, context) {
-        const execute = await readExecutor(name);
+        let events: readonly EventVersionRow[] = [];
+        const execute = await readExecutor(name, (rows) => {
+          events = rows;
+        });
         if (
           name === "get_codex_entry" &&
           typeof args === "object" &&
@@ -207,11 +246,13 @@ export async function createTurnReadBindings(
               text,
               tokensUsed: countTokens(text),
               summary: ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
+              ...(context.includeSourceBasis ? { exposure: [] } : {}),
             };
           }
         }
         const result = await execute(
           args as Record<string, unknown>,
+          context?.includeSourceBasis,
           context?.includeSourceBasis,
         );
         if (
@@ -221,14 +262,21 @@ export async function createTurnReadBindings(
         ) {
           throw new Error(String(result.error));
         }
+        const readsEvents = events.length > 0;
+        if (readsEvents)
+          observeEventReads(eventReads, name, events, result.content);
         return {
           text:
             result.content == null
               ? result.summary || "No result (not found)."
               : JSON.stringify(result.content)!,
           ...(result.sourceBasis ? { sourceBasis: result.sourceBasis } : {}),
+          ...(result.exposure ? { exposure: result.exposure } : {}),
           tokensUsed: result.tokensUsed,
           summary: result.summary,
+          ...(readsEvents
+            ? { onDelivered: (content: string) => eventReads.deliver(content) }
+            : {}),
         };
       },
     };

@@ -21,6 +21,10 @@ mod note_save_tests;
 #[path = "scene_body/foreshadow_mark_tests.rs"]
 mod foreshadow_mark_tests;
 
+#[cfg(test)]
+#[path = "scene_body/foreshadow_realign_tests.rs"]
+mod foreshadow_realign_tests;
+
 use crate::{
     change_events::AppendChangeEvent,
     foreshadow::{
@@ -95,23 +99,23 @@ fn had_payoff_mark(content_json: &str, foreshadow_id: &str) -> bool {
     serde_json::from_str::<Value>(content_json).is_ok_and(|doc| walk(&doc, foreshadow_id))
 }
 
-/// Foreshadow ids whose payoff mark the stored body carries.
-fn payoff_mark_ids(content_json: &str) -> HashSet<String> {
-    fn walk(node: &Value, ids: &mut HashSet<String>) {
+/// The `id_attr` of every mark of one kind that the stored body carries.
+fn mark_ids(content_json: &str, mark_type: &str, id_attr: &str) -> HashSet<String> {
+    fn walk(node: &Value, mark_type: &str, id_attr: &str, ids: &mut HashSet<String>) {
         for mark in node["marks"].as_array().into_iter().flatten() {
-            if mark["type"] == "foreshadowPayoff" {
-                if let Some(id) = mark["attrs"]["foreshadowId"].as_str() {
+            if mark["type"] == mark_type {
+                if let Some(id) = mark["attrs"][id_attr].as_str() {
                     ids.insert(id.to_string());
                 }
             }
         }
         for child in node["content"].as_array().into_iter().flatten() {
-            walk(child, ids);
+            walk(child, mark_type, id_attr, ids);
         }
     }
     let mut ids = HashSet::new();
     if let Ok(doc) = serde_json::from_str::<Value>(content_json) {
-        walk(&doc, &mut ids);
+        walk(&doc, mark_type, id_attr, &mut ids);
     }
     ids
 }
@@ -156,6 +160,363 @@ pub struct SceneAuthorshipSpanInput {
     pub trace_id: Option<String>,
 }
 
+pub(crate) enum SceneWrite<'a> {
+    Create,
+    Restore,
+    Edit(&'a str),
+}
+
+fn authorship_mark(node: &Value) -> Option<&Value> {
+    node["marks"]
+        .as_array()?
+        .iter()
+        .find(|m| m["type"] == "authorship")
+}
+
+fn has_authorship(node: &Value) -> bool {
+    authorship_mark(node).is_some()
+        || node["content"]
+            .as_array()
+            .is_some_and(|children| children.iter().any(has_authorship))
+}
+
+fn scene_doc(content: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(content)
+        .ok()
+        .filter(|doc| doc["type"] == "doc")
+}
+
+// ProseMirror の descendants と同じく、doc 自身の開始・終了は数えない。
+fn collect_scene_spans(
+    node: &Value,
+    mut pos: i64,
+    now: &str,
+    spans: &mut Vec<SceneAuthorshipSpanInput>,
+) -> i64 {
+    let Some(children) = node["content"].as_array() else {
+        return pos;
+    };
+    for child in children {
+        match child["type"].as_str() {
+            Some("text") => {
+                let from_pos = pos;
+                pos += grimodex_core::pm_text::utf16_text_len(
+                    child["text"].as_str().unwrap_or_default(),
+                );
+                if let Some(mark) = authorship_mark(child) {
+                    let attrs = &mark["attrs"];
+                    spans.push(SceneAuthorshipSpanInput {
+                        from_pos,
+                        to_pos: pos,
+                        source: attrs["source"].as_str().unwrap_or("human").into(),
+                        model: attrs["model"].as_str().map(str::to_owned),
+                        timestamp: Some(attrs["timestamp"].as_str().unwrap_or(now).into()),
+                        chat_msg_id: attrs["chatMessageId"].as_str().map(str::to_owned),
+                        trace_id: attrs["traceId"].as_str().map(str::to_owned),
+                    });
+                }
+            }
+            Some("hardBreak" | "ruby" | "mention" | "sceneBreak" | "horizontalRule" | "image") => {
+                pos += 1
+            }
+            _ => pos = collect_scene_spans(child, pos + 1, now, spans) + 1,
+        }
+    }
+    pos
+}
+
+pub(crate) fn rebuild_scene_authorship_in_tx(
+    conn: &rusqlite::Connection,
+    node_id: &str,
+    content: &str,
+    now: &str,
+    write: SceneWrite<'_>,
+) -> anyhow::Result<()> {
+    let doc = scene_doc(content);
+    let after_has = doc.as_ref().is_some_and(has_authorship);
+    // 改名・本文 patch は前後とも印がないとき、復元は版に印がないときだけ行を残す。
+    let keep_rows = match write {
+        SceneWrite::Create => false,
+        SceneWrite::Restore => !after_has,
+        SceneWrite::Edit(before) => {
+            !after_has && !scene_doc(before).as_ref().is_some_and(has_authorship)
+        }
+    };
+    if keep_rows {
+        return Ok(());
+    }
+    let mut spans = Vec::new();
+    if let Some(doc) = doc {
+        collect_scene_spans(&doc, 0, now, &mut spans);
+    }
+    write_scene_spans(conn, node_id, &spans, !matches!(write, SceneWrite::Create))
+}
+
+type MarkSpans = BTreeMap<String, (i64, i64)>;
+
+/// Where the text of each setup (by setup id) and payoff (by foreshadow id) sits.
+/// A mark split by other formatting counts as one span. Of separate pieces the
+/// last one counts, as in an editor save.
+fn collect_foreshadow_spans(
+    node: &Value,
+    mut pos: i64,
+    setups: &mut MarkSpans,
+    payoffs: &mut MarkSpans,
+) -> i64 {
+    for child in node["content"].as_array().into_iter().flatten() {
+        match child["type"].as_str() {
+            Some("text") => {
+                let from = pos;
+                pos += grimodex_core::pm_text::utf16_text_len(
+                    child["text"].as_str().unwrap_or_default(),
+                );
+                for mark in child["marks"].as_array().into_iter().flatten() {
+                    let (spans, id) = match mark["type"].as_str() {
+                        Some("foreshadowSetup") => (&mut *setups, &mark["attrs"]["setupId"]),
+                        Some("foreshadowPayoff") => (&mut *payoffs, &mark["attrs"]["foreshadowId"]),
+                        _ => continue,
+                    };
+                    if let Some(id) = id.as_str() {
+                        let span = spans.entry(id.to_owned()).or_insert((from, from));
+                        if span.1 != from {
+                            span.0 = from;
+                        }
+                        span.1 = pos;
+                    }
+                }
+            }
+            Some("hardBreak" | "ruby" | "mention" | "sceneBreak" | "horizontalRule" | "image") => {
+                pos += 1
+            }
+            _ => pos = collect_foreshadow_spans(child, pos + 1, setups, payoffs) + 1,
+        }
+    }
+    pos
+}
+
+/// Keeps the foreshadow rows of scenes on their marks when a writer other than
+/// the editor replaces the body. One version step and one announced change per
+/// foreshadow, however many scenes moved.
+#[derive(Default)]
+pub(crate) struct ForeshadowRealign {
+    before: BTreeMap<String, Value>,
+}
+
+impl ForeshadowRealign {
+    pub(crate) fn scene(
+        &mut self,
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        scene_id: &str,
+        before: &str,
+        after: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<()> {
+        if !before.contains("foreshadow") && !after.contains("foreshadow") {
+            return Ok(());
+        }
+        let (mut setups, mut payoffs) = (MarkSpans::new(), MarkSpans::new());
+        match scene_doc(after) {
+            Some(doc) => {
+                collect_foreshadow_spans(&doc, 0, &mut setups, &mut payoffs);
+            }
+            // An unreadable body does not say that its marks are gone.
+            None if !after.is_empty() => return Ok(()),
+            None => {}
+        }
+        // As in an editor save, a mark that lost its text has no position.
+        let old_setups = mark_ids(before, "foreshadowSetup", "setupId");
+        let old_payoffs = mark_ids(before, "foreshadowPayoff", "foreshadowId");
+
+        let mut statement = conn.prepare(
+            "SELECT setup.id, setup.foreshadow_id, setup.semantic_key,
+                    setup.from_pos, setup.to_pos, setup.is_orphan
+               FROM foreshadow_setups setup
+               JOIN foreshadows root ON root.id = setup.foreshadow_id
+              WHERE setup.scene_id = ?1 AND root.project_id = ?2
+              ORDER BY setup.id",
+        )?;
+        let rows = statement
+            .query_map(params![scene_id, project_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for (id, foreshadow_id, key, from, to, is_orphan) in rows {
+            if let Some(&(new_from, new_to)) = setups.get(&id) {
+                if (from, to, is_orphan) == (new_from, new_to, 0) {
+                    continue;
+                }
+                self.remember(conn, project_id, &foreshadow_id)?;
+                let semantic_key = free_setup_key(
+                    conn,
+                    &id,
+                    &foreshadow_id,
+                    scene_id,
+                    new_from,
+                    new_to,
+                    Some(&key),
+                )?;
+                conn.execute(
+                    "UPDATE foreshadow_setups
+                        SET from_pos = ?1, to_pos = ?2, semantic_key = ?3,
+                            is_orphan = 0, updated_at = ?4
+                      WHERE id = ?5",
+                    params![new_from, new_to, semantic_key, now_ms, id],
+                )?;
+            } else if is_orphan == 0 && old_setups.contains(&id) {
+                self.remember(conn, project_id, &foreshadow_id)?;
+                conn.execute(
+                    "UPDATE foreshadow_setups SET is_orphan = 1, updated_at = ?1 WHERE id = ?2",
+                    params![now_ms, id],
+                )?;
+            }
+        }
+
+        let mut statement = conn.prepare(
+            "SELECT id, payoff_from_pos, payoff_to_pos FROM foreshadows
+              WHERE payoff_scene_id = ?1 AND project_id = ?2
+              ORDER BY id",
+        )?;
+        let rows = statement
+            .query_map(params![scene_id, project_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?
+                        .zip(row.get::<_, Option<i64>>(2)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for (id, current) in rows {
+            let next = match payoffs.get(&id) {
+                Some(span) => Some(*span),
+                None if old_payoffs.contains(&id) => None,
+                None => continue,
+            };
+            if current == next {
+                continue;
+            }
+            self.remember(conn, project_id, &id)?;
+            conn.execute(
+                "UPDATE foreshadows SET payoff_from_pos = ?1, payoff_to_pos = ?2 WHERE id = ?3",
+                params![next.map(|span| span.0), next.map(|span| span.1), id],
+            )?;
+            crate::foreshadow::drop_legacy_payoff_row(conn, &id)?;
+        }
+        Ok(())
+    }
+
+    fn remember(
+        &mut self,
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        foreshadow_id: &str,
+    ) -> anyhow::Result<()> {
+        if !self.before.contains_key(foreshadow_id) {
+            let snapshot = foreshadow_feed_snapshot(conn, project_id, foreshadow_id)?
+                .ok_or_else(|| anyhow::anyhow!("foreshadow '{foreshadow_id}' disappeared"))?;
+            self.before.insert(foreshadow_id.to_owned(), snapshot);
+        }
+        Ok(())
+    }
+
+    /// The changes to announce with the body, and the new foreshadow rows.
+    pub(crate) fn finish(
+        self,
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<(Vec<NarrativeChangeEventInput>, Vec<Value>)> {
+        let mut events = Vec::new();
+        let mut rows = Vec::new();
+        for (id, before) in self.before {
+            rows.push(finish_foreshadow_child_write(
+                conn, &id, true, None, now_ms,
+            )?);
+            let after = foreshadow_feed_snapshot(conn, project_id, &id)?
+                .ok_or_else(|| anyhow::anyhow!("foreshadow '{id}' disappeared"))?;
+            events.push(feed_event(
+                json!({ "kind": "foreshadow", "foreshadowId": id }),
+                "association",
+                "update",
+                Some(&before),
+                Some(&after),
+                vec!["/payoffs".to_string(), "/setups".to_string()],
+            )?);
+        }
+        Ok((events, rows))
+    }
+}
+
+/// The semantic key of a setup at a position. Another row can still hold the
+/// position (an orphaned setup, or a neighbour that has not moved yet).
+fn free_setup_key(
+    conn: &rusqlite::Connection,
+    setup_id: &str,
+    foreshadow_id: &str,
+    scene_id: &str,
+    from_pos: i64,
+    to_pos: i64,
+    existing_key: Option<&str>,
+) -> anyhow::Result<String> {
+    let key = setup_semantic_key_for_upsert(
+        setup_id,
+        foreshadow_id,
+        scene_id,
+        from_pos,
+        to_pos,
+        existing_key,
+    );
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM foreshadow_setups WHERE semantic_key = ?1 AND id <> ?2)",
+        params![key, setup_id],
+        |row| row.get(0),
+    )?;
+    Ok(if taken {
+        format!("{key}#dup:{setup_id}")
+    } else {
+        key
+    })
+}
+
+fn write_scene_spans(
+    conn: &rusqlite::Connection,
+    node_id: &str,
+    spans: &[SceneAuthorshipSpanInput],
+    replace: bool,
+) -> anyhow::Result<()> {
+    if replace {
+        conn.execute("DELETE FROM authorship_spans WHERE node_id = ?1", [node_id])?;
+    }
+    for span in spans {
+        conn.execute(
+            "INSERT INTO authorship_spans
+                (id, node_id, from_pos, to_pos, source, model, timestamp, chat_msg_id, trace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                node_id,
+                span.from_pos,
+                span.to_pos,
+                span.source,
+                span.model,
+                span.timestamp,
+                span.chat_msg_id,
+                span.trace_id,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SceneForeshadowSetupInput {
@@ -192,6 +553,19 @@ pub struct SceneBeatMentionInput {
     pub role: String,
 }
 
+/// Foreshadow marks the author took off in the editor that sends the save: they
+/// were on the text it last loaded or saved, and are on none of it now.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemovedForeshadowMarks {
+    pub setup_ids: Vec<String>,
+    /// Foreshadows whose payoff mark was taken off.
+    pub foreshadow_ids: Vec<String>,
+}
+
+const MAX_REMOVED_FORESHADOW_MARKS: usize = 10_000;
+const MAX_REMOVED_FORESHADOW_ID_LENGTH: usize = 512;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SaveSceneBodyBundlePayload {
@@ -225,6 +599,10 @@ pub struct SaveSceneBodyBundlePayload {
     pub beat_mentions: Vec<SceneBeatMentionInput>,
     pub beat_pov_overrides: Vec<String>,
     pub doc_content_size: i64,
+    /// Absent from saves that do not know what the author removed. Skipped when
+    /// absent, so the request fingerprint of those saves stays the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_foreshadow_marks: Option<RemovedForeshadowMarks>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -246,6 +624,48 @@ struct SceneBodyIdempotencyReceipt {
     foreshadow_ids: Vec<String>,
 }
 
+fn foreshadow_rows_by_id(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    ids: Vec<String>,
+) -> anyhow::Result<Vec<Value>> {
+    let mut foreshadow_rows = Vec::new();
+    for id in ids {
+        let rows = Database::execute_with_conn(
+            conn,
+            "SELECT * FROM foreshadows WHERE id = ? AND project_id = ?",
+            &[Value::String(id), Value::String(project_id.to_owned())],
+            "get",
+        )?;
+        foreshadow_rows.extend(rows.into_iter().next().map(Value::Object));
+    }
+    Ok(foreshadow_rows)
+}
+
+/// What the replay record of a body write keeps of its response: the ids of the
+/// foreshadow rows, without the author's text in them.
+pub(crate) fn foreshadow_receipt(mut response: Value) -> Value {
+    if let Some(rows) = response["foreshadowRows"].as_array_mut() {
+        for row in rows {
+            *row = row["id"].take();
+        }
+    }
+    response
+}
+
+/// Puts the current foreshadow rows back into a response kept by
+/// [`foreshadow_receipt`]. Older records have none.
+pub(crate) fn replay_foreshadow_receipt(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    mut response: Value,
+) -> anyhow::Result<Value> {
+    let ids = serde_json::from_value::<Option<_>>(response["foreshadowRows"].take())?;
+    response["foreshadowRows"] =
+        foreshadow_rows_by_id(conn, project_id, ids.unwrap_or_default())?.into();
+    Ok(response)
+}
+
 fn replay_scene_body_bundle_result(
     conn: &rusqlite::Connection,
     payload: &SaveSceneBodyBundlePayload,
@@ -259,21 +679,7 @@ fn replay_scene_body_bundle_result(
             params![payload.scene_id, payload.project_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
-    let mut foreshadow_rows = Vec::new();
-    for foreshadow_id in receipt.foreshadow_ids {
-        let rows = Database::execute_with_conn(
-            conn,
-            "SELECT * FROM foreshadows WHERE id = ? AND project_id = ?",
-            &[
-                Value::String(foreshadow_id),
-                Value::String(payload.project_id.clone()),
-            ],
-            "get",
-        )?;
-        if let Some(row) = rows.into_iter().next() {
-            foreshadow_rows.push(Value::Object(row));
-        }
-    }
+    let foreshadow_rows = foreshadow_rows_by_id(conn, &payload.project_id, receipt.foreshadow_ids)?;
     Ok(SaveSceneBodyBundleResult {
         placed_beat_preview,
         unplaced_beat_preview,
@@ -353,6 +759,21 @@ fn validate_payload(payload: &SaveSceneBodyBundlePayload) -> anyhow::Result<()> 
     {
         anyhow::bail!("invalid beat POV override");
     }
+    if let Some(removed) = &payload.removed_foreshadow_marks {
+        anyhow::ensure!(
+            payload.origin == NarrativeChangeOrigin::Human,
+            "removedForeshadowMarks is only for the author's own saves"
+        );
+        for ids in [&removed.setup_ids, &removed.foreshadow_ids] {
+            anyhow::ensure!(
+                ids.len() <= MAX_REMOVED_FORESHADOW_MARKS
+                    && ids.iter().all(|id| {
+                        !id.is_empty() && id.chars().count() <= MAX_REMOVED_FORESHADOW_ID_LENGTH
+                    }),
+                "invalid removedForeshadowMarks"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -413,6 +834,10 @@ fn validate_foreshadow_payload<'a>(
         {
             anyhow::bail!("invalid foreshadow setup anchor");
         }
+        // As with a payoff below, the last piece of a split mark wins.
+        anchors.setups.retain(|earlier| {
+            (&earlier.id, &earlier.foreshadow_id) != (&setup.id, &setup.foreshadow_id)
+        });
         anchors.setups.push(setup);
     }
     for payoff in &payload.foreshadow_payoffs {
@@ -509,6 +934,10 @@ fn write_scene_body_bundle(
     stage_step: ProseStageStep,
 ) -> anyhow::Result<SaveSceneBodyBundleResult> {
     validate_payload(&payload)?;
+    anyhow::ensure!(
+        payload.removed_foreshadow_marks.is_none() || matches!(stage_step, ProseStageStep::None),
+        "removedForeshadowMarks is only for the author's own saves"
+    );
     // A recorder session and caller-proposed canonical event UID are transport
     // metadata, not the durable identity of a domain request. A renderer may
     // restart between an ambiguous commit and its retry; replay the receipt in
@@ -655,19 +1084,46 @@ fn write_scene_body_bundle(
                 )
                 .optional()?
                 .flatten();
+            // 読めない列は本文と一緒に更新しない。旧画面は読込み失敗時にも既定の [] を送る。
+            let stored_beats = before_scene["unplacedBeatsDoc"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing stored unplaced beats"))?;
+            // JSON.stringify がエスケープした単独サロゲートも配列として判定し、値は展開しない。
+            let is_array = |doc: &str| -> rusqlite::Result<bool> {
+                if doc == "[]" {
+                    return Ok(true);
+                }
+                conn.query_row(
+                    "SELECT CASE WHEN instr(?1, char(0)) > 0 OR NOT json_valid(?1) THEN 0
+                                 ELSE json_type(?1) = 'array' END",
+                    [doc],
+                    |row| row.get(0),
+                )
+            };
+            let write_beats = is_array(stored_beats)?;
+            anyhow::ensure!(
+                payload.unplaced_beats_doc == stored_beats
+                    || payload.unplaced_beats_doc == "[]"
+                    || (write_beats && is_array(&payload.unplaced_beats_doc)?),
+                "scene content conflict: unreadable unplaced beats"
+            );
+            let update = if write_beats {
+                "UPDATE tree_nodes
+                    SET content = ?1, unplaced_beats_doc = ?2, char_count = ?3,
+                        placed_beat_preview = ?4, unplaced_beat_preview = ?5,
+                        version = version + 1, updated_at = ?6
+                  WHERE id = ?7 AND project_id = ?8 AND (?9 IS NULL OR version = ?9)
+              RETURNING version, updated_at, unplaced_beat_preview"
+            } else {
+                "UPDATE tree_nodes
+                    SET content = ?1, char_count = ?3, placed_beat_preview = ?4,
+                        version = version + 1, updated_at = ?6
+                  WHERE id = ?7 AND project_id = ?8 AND (?9 IS NULL OR version = ?9)
+              RETURNING version, updated_at, unplaced_beat_preview"
+            };
             let updated = conn
                 .query_row(
-                    "UPDATE tree_nodes
-                        SET content = ?1,
-                            unplaced_beats_doc = ?2,
-                            char_count = ?3,
-                            placed_beat_preview = ?4,
-                            unplaced_beat_preview = ?5,
-                            version = version + 1,
-                            updated_at = ?6
-                      WHERE id = ?7 AND project_id = ?8
-                        AND (?9 IS NULL OR version = ?9)
-                  RETURNING version, updated_at",
+                    update,
                     params![
                         payload.content_json,
                         payload.unplaced_beats_doc,
@@ -679,7 +1135,7 @@ fn write_scene_body_bundle(
                         payload.project_id,
                         payload.base_version,
                     ],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get(2)?)),
                 )
                 .optional()?
                 .ok_or_else(|| {
@@ -700,29 +1156,7 @@ fn write_scene_body_bundle(
             let append_body_snapshot = true;
 
             if payload.include_sidecars {
-                conn.execute(
-                    "DELETE FROM authorship_spans WHERE node_id = ?1",
-                    params![payload.scene_id],
-                )?;
-                for span in &payload.authorship_spans {
-                    conn.execute(
-                        "INSERT INTO authorship_spans
-                            (id, node_id, from_pos, to_pos, source, model, timestamp,
-                             chat_msg_id, trace_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                        params![
-                            uuid::Uuid::new_v4().to_string(),
-                            payload.scene_id,
-                            span.from_pos,
-                            span.to_pos,
-                            span.source,
-                            span.model,
-                            span.timestamp,
-                            span.chat_msg_id,
-                            span.trace_id,
-                        ],
-                    )?;
-                }
+                write_scene_spans(conn, &payload.scene_id, &payload.authorship_spans, true)?;
             }
 
             if write_foreshadows {
@@ -761,25 +1195,15 @@ fn write_scene_body_bundle(
                             continue;
                         }
                     }
-                    let mut semantic_key = setup_semantic_key_for_upsert(
+                    let semantic_key = free_setup_key(
+                        conn,
                         &setup.id,
                         &setup.foreshadow_id,
                         &payload.scene_id,
                         setup.from_pos,
                         setup.to_pos,
                         existing.as_ref().map(|(_, _, key, ..)| key.as_str()),
-                    );
-                    // Another row can still hold this position (an orphaned
-                    // setup, or a neighbour that has not moved yet).
-                    let key_taken: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM foreshadow_setups
-                          WHERE semantic_key = ?1 AND id <> ?2)",
-                        params![semantic_key, setup.id],
-                        |row| row.get(0),
                     )?;
-                    if key_taken {
-                        semantic_key = format!("{semantic_key}#dup:{}", setup.id);
-                    }
                     let changed = existing.as_ref().is_none_or(
                         |(_, _, existing_key, existing_from, existing_to, existing_orphan)| {
                             existing_key != &semantic_key
@@ -884,6 +1308,7 @@ fn write_scene_body_bundle(
                             payoff.foreshadow_id,
                             current_version
                         );
+                        crate::foreshadow::drop_legacy_payoff_row(conn, &payoff.foreshadow_id)?;
                         changed_roots.insert(payoff.foreshadow_id.clone());
                     }
                     touched_roots.insert(payoff.foreshadow_id.clone());
@@ -891,11 +1316,15 @@ fn write_scene_body_bundle(
                 // The payoff mark left the body: keep where the payoff lives and
                 // empty only its text position, so a reopened scene does not put
                 // the mark on whatever text now sits at the old range.
-                for foreshadow_id in stored_content
+                let removed_marks = payload.removed_foreshadow_marks.as_ref();
+                let mut removed_payoffs = stored_content
                     .as_deref()
-                    .map(payoff_mark_ids)
-                    .unwrap_or_default()
-                {
+                    .map(|content| mark_ids(content, "foreshadowPayoff", "foreshadowId"))
+                    .unwrap_or_default();
+                if let Some(removed) = removed_marks {
+                    removed_payoffs.extend(removed.foreshadow_ids.iter().cloned());
+                }
+                for foreshadow_id in removed_payoffs {
                     if marked_payoffs.contains(&foreshadow_id) {
                         continue;
                     }
@@ -909,12 +1338,28 @@ fn write_scene_body_bundle(
                         params![foreshadow_id, payload.project_id, payload.scene_id],
                     )?;
                     if cleared == 1 {
+                        crate::foreshadow::drop_legacy_payoff_row(conn, &foreshadow_id)?;
                         changed_roots.insert(foreshadow_id.clone());
                         touched_roots.insert(foreshadow_id);
                     }
                 }
-                // A deleted setup cannot make a non-empty document authoritative for orphaning.
-                if !valid_setup_ids.is_empty() || payload.doc_content_size <= 2 {
+                // A body that has text but no setup mark at all may never have
+                // received its marks, so it only speaks for the setups whose mark
+                // the stored body carried: this save removed those. An editor that
+                // lists what it removed speaks for those too, and never for a
+                // setup whose mark it did not show. Ids of other scenes match no
+                // row below.
+                let speaks_for_all = payload.doc_content_size <= 2
+                    || (removed_marks.is_none() && !valid_setup_ids.is_empty());
+                let mut removed_setups = stored_content
+                    .as_deref()
+                    .filter(|content| !speaks_for_all && content.contains("foreshadowSetup"))
+                    .map(|content| mark_ids(content, "foreshadowSetup", "setupId"))
+                    .unwrap_or_default();
+                if let Some(removed) = removed_marks {
+                    removed_setups.extend(removed.setup_ids.iter().cloned());
+                }
+                if speaks_for_all || !removed_setups.is_empty() {
                     let valid: HashSet<&str> = valid_setup_ids
                         .iter()
                         .map(String::as_str)
@@ -935,7 +1380,10 @@ fn write_scene_body_bundle(
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     drop(statement);
                     for (id, foreshadow_id, is_orphan) in existing {
-                        if !valid.contains(id.as_str()) && is_orphan != 1 {
+                        if !valid.contains(id.as_str())
+                            && is_orphan != 1
+                            && (speaks_for_all || removed_setups.contains(&id))
+                        {
                             let changed = conn.execute(
                                 "UPDATE foreshadow_setups
                                     SET is_orphan = 1, updated_at = ?1
@@ -1079,20 +1527,23 @@ fn write_scene_body_bundle(
             }
 
             if !is_note {
+                let mut fields = vec![
+                    "/content",
+                    "/authorshipSpans",
+                    "/foreshadowSetups",
+                    "/foreshadowPayoffs",
+                    "/beatMentions",
+                    "/beatPovOverrides",
+                ];
+                if write_beats {
+                    fields.push("/unplacedBeatsDoc");
+                }
                 crate::narrative_extraction::record_human_field_write(
                     conn,
                     &payload.project_id,
                     "scene",
                     &payload.scene_id,
-                    &[
-                        "/content",
-                        "/unplacedBeatsDoc",
-                        "/authorshipSpans",
-                        "/foreshadowSetups",
-                        "/foreshadowPayoffs",
-                        "/beatMentions",
-                        "/beatPovOverrides",
-                    ],
+                    &fields,
                     &updated.1,
                 )?;
                 let source_key = format!("project:scene:{}", payload.scene_id);
@@ -1124,9 +1575,11 @@ fn write_scene_body_bundle(
                 "/charCount".to_string(),
                 "/content".to_string(),
                 "/placedBeatPreview".to_string(),
-                "/unplacedBeatPreview".to_string(),
-                "/unplacedBeatsDoc".to_string(),
             ];
+            if write_beats {
+                scene_paths.push("/unplacedBeatPreview".to_string());
+                scene_paths.push("/unplacedBeatsDoc".to_string());
+            }
             if payload.include_sidecars {
                 scene_paths.extend(
                     [
@@ -1266,7 +1719,7 @@ fn write_scene_body_bundle(
 
             let response = SaveSceneBodyBundleResult {
                 placed_beat_preview: payload.placed_beat_preview.clone(),
-                unplaced_beat_preview: payload.unplaced_beat_preview.clone(),
+                unplaced_beat_preview: updated.2,
                 content_version: updated.0,
                 content_updated_at: updated.1,
                 foreshadow_rows: authoritative_foreshadows,
@@ -1314,6 +1767,100 @@ fn write_scene_body_bundle(
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn scene_authorship_uses_text_positions_and_write_time() -> anyhow::Result<()> {
+        let marked = json!({"type":"text", "text":"🙂e\u{301}", "marks":[
+            {"type":"bold"}, {"type":"authorship", "attrs":{"source":"ai", "model":"m",
+             "chatMessageId":"chat", "traceId":"trace"}}
+        ]});
+        let doc = json!({"type":"doc", "content":[
+            {"type":"paragraph", "content":[{"type":"ruby"}, {"type":"mention"},
+                {"type":"hardBreak"}, marked]},
+            {"type":"paragraph"},
+            {"type":"bulletList", "content":[{"type":"listItem", "content":[
+                {"type":"paragraph", "content":[marked]}]}]},
+            {"type":"blockquote", "content":[{"type":"paragraph", "content":[marked]}]}
+        ]})
+        .to_string();
+        let db = test_db();
+        db.with_conn(|conn| {
+            rebuild_scene_authorship_in_tx(conn, "s1", &doc, "now", SceneWrite::Restore)?;
+            let mut stmt = conn.prepare(
+                "SELECT from_pos, to_pos FROM authorship_spans WHERE node_id = 's1'
+                 AND source = 'ai' AND model = 'm' AND chat_msg_id = 'chat'
+                 AND trace_id = 'trace' AND timestamp = 'now' ORDER BY from_pos",
+            )?;
+            let ranges = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(ranges, [(4, 8), (14, 18), (23, 27)]);
+            for body in ["{", r#"{"type":"paragraph"}"#] {
+                rebuild_scene_authorship_in_tx(conn, "s1", &doc, "now", SceneWrite::Restore)?;
+                rebuild_scene_authorship_in_tx(conn, "s1", body, "now", SceneWrite::Edit(&doc))?;
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM authorship_spans WHERE node_id = 's1'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )?,
+                    0
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn scene_authorship_rows(
+        conn: &rusqlite::Connection,
+    ) -> anyhow::Result<Vec<(String, i64, i64, String)>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, from_pos, to_pos, source FROM authorship_spans
+             WHERE node_id = 's1' ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    #[test]
+    fn scene_authorship_edit_from_unreadable_body_keeps_rows_when_result_is_unmarked(
+    ) -> anyhow::Result<()> {
+        let marked = json!({"type":"doc", "content":[{"type":"paragraph", "content":[
+            {"type":"text", "text":"甲", "marks":[
+                {"type":"authorship", "attrs":{"source":"ai", "model":"m"}}
+            ]}
+        ]}]})
+        .to_string();
+        let unmarked = json!({"type":"doc", "content":[{"type":"paragraph", "content":[
+            {"type":"text", "text":"甲乙"}
+        ]}]})
+        .to_string();
+        let db = test_db();
+        db.with_conn(|conn| {
+            rebuild_scene_authorship_in_tx(conn, "s1", &marked, "now", SceneWrite::Restore)?;
+            let before = scene_authorship_rows(conn)?;
+            assert_eq!(before.len(), 1);
+            // 編集の前の本文は doc として読めない。後の本文に印が無いので、行は残る。
+            rebuild_scene_authorship_in_tx(
+                conn,
+                "s1",
+                &unmarked,
+                "later",
+                SceneWrite::Edit("読めない本文"),
+            )?;
+            assert_eq!(scene_authorship_rows(conn)?, before);
+            Ok(())
+        })
+    }
 
     pub(super) fn test_db() -> Database {
         let db = crate::test_support::current_schema_memory().expect("current schema fixture");
@@ -1441,6 +1988,7 @@ mod tests {
                 role: "actor".into(),
             }],
             beat_pov_overrides: vec!["c1".into()],
+            removed_foreshadow_marks: None,
             doc_content_size: 20,
         }
     }
@@ -2012,6 +2560,80 @@ mod tests {
         assert_eq!(restored["payoff_scene_id"], "s1");
         assert_eq!(restored["payoff_from_pos"], 6);
         assert_eq!(restored["payoff_to_pos"], 9);
+    }
+
+    fn insert_legacy_payoff_row(
+        db: &Database,
+        foreshadow_id: &str,
+        scene_id: &str,
+        from: i64,
+        to: i64,
+    ) {
+        db.execute(
+            "INSERT INTO foreshadow_payoffs (id, foreshadow_id, scene_id, from_pos, to_pos, role,
+                confirmed, is_primary, attribution, is_orphan, semantic_key, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'unspecified', 0, 1, 'human', 0, ?, 0, 0)",
+            &[
+                Value::String(format!("legacy-payoff:{foreshadow_id}")),
+                Value::String(foreshadow_id.to_string()),
+                Value::String(scene_id.to_string()),
+                Value::Number(from.into()),
+                Value::Number(to.into()),
+                Value::String(format!("{foreshadow_id}|{scene_id}|{from}|{to}")),
+            ],
+            "insert a migrated legacy payoff row",
+        )
+        .expect("insert a migrated legacy payoff row");
+    }
+
+    fn legacy_payoff_row_exists(db: &Database, foreshadow_id: &str) -> bool {
+        !db.execute(
+            "SELECT id FROM foreshadow_payoffs WHERE id = ?",
+            &[Value::String(format!("legacy-payoff:{foreshadow_id}"))],
+            "load the legacy payoff row",
+        )
+        .expect("load the legacy payoff row")
+        .is_empty()
+    }
+
+    #[test]
+    fn moving_the_payoff_in_the_body_drops_its_legacy_row() {
+        let db = test_db();
+        place_payoff_here(&db);
+        store_body_with_payoff_mark(&db, "f2");
+        insert_legacy_payoff_row(&db, "f2", "s1", 6, 9);
+
+        let mut moved = payload();
+        moved.foreshadow_payoffs = vec![SceneForeshadowPayoffInput {
+            foreshadow_id: "f2".into(),
+            base_version: Some(0),
+            from_pos: 7,
+            to_pos: 10,
+        }];
+        save_scene_body_bundle(&db, moved).expect("save the moved payoff");
+        let row = payoff_row(&db);
+        assert_eq!(row["payoff_from_pos"], 7);
+        assert!(
+            !legacy_payoff_row_exists(&db, "f2"),
+            "the moved payoff drops its legacy row"
+        );
+    }
+
+    #[test]
+    fn clearing_the_payoff_mark_drops_its_legacy_row() {
+        let db = test_db();
+        place_payoff_here(&db);
+        store_body_with_payoff_mark(&db, "f2");
+        insert_legacy_payoff_row(&db, "f2", "s1", 6, 9);
+
+        let mut without_mark = payload();
+        without_mark.foreshadow_payoffs.clear();
+        save_scene_body_bundle(&db, without_mark).expect("save without the mark");
+        assert!(payoff_row(&db)["payoff_from_pos"].is_null());
+        assert!(
+            !legacy_payoff_row_exists(&db, "f2"),
+            "the cleared payoff drops its legacy row"
+        );
     }
 
     #[test]

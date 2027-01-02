@@ -11,10 +11,12 @@ import {
 } from "@/application/lifecycle/quiescenceLease";
 
 import { semanticCancelBackground } from "./api";
+import { resetSceneIndexGuardForLifecycle } from "./autoIndex";
 import { cancelAllScheduledSemanticIndexes } from "./scheduler";
 
 export async function cancelSemanticBackgroundForLifecycle(): Promise<void> {
   cancelAllScheduledSemanticIndexes();
+  resetSceneIndexGuardForLifecycle();
   try {
     await semanticCancelBackground();
   } catch (error) {

@@ -1,5 +1,8 @@
 import { Editor } from "@tiptap/core";
-import { renderPmDocToMarkdown } from "@/features/export/exportEngine";
+import {
+  renderPmDocToArchiveMarkdown,
+  renderPmDocToMarkdown,
+} from "@/features/export/exportEngine";
 import {
   getFileBackedEditorExtensions,
   isStrictLineBreaks,
@@ -15,17 +18,45 @@ import {
  */
 export function pmJsonToMarkdown(
   content: string | Record<string, unknown>,
+  strictLineBreaks = isStrictLineBreaks(),
 ): string {
   const json = typeof content === "string" ? content : JSON.stringify(content);
-  return renderPmDocToMarkdown(json, {
+  return renderPmDocToMarkdown(json, { strictLineBreaks });
+}
+
+/**
+ * 外部ファイルへの書き込み用の変換。描画できる本文は {@link pmJsonToMarkdown} と同じ文字を返し、
+ * 描画できない本文（doc でない JSON を含む）は投げる（空の行や段落の形で書き込まない）。
+ * 空の本文（"" と "{}"）は従来どおり空の行を返す。
+ */
+export function pmJsonToMarkdownForWrite(
+  content: string | Record<string, unknown>,
+): string {
+  const json = typeof content === "string" ? content : JSON.stringify(content);
+  if (json !== "" && json !== "{}" && !isDocJson(json)) {
+    throw new Error("scene body is not a ProseMirror doc");
+  }
+  return renderPmDocToArchiveMarkdown(json, {
     strictLineBreaks: isStrictLineBreaks(),
   });
 }
 
+function isDocJson(json: string): boolean {
+  const value: unknown = JSON.parse(json);
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { type?: unknown }).type === "doc"
+  );
+}
+
 /** GFM markdown → ProseMirror JSON object (requires DOM — use in browser/tests). */
-export function markdownToPmJson(markdown: string): Record<string, unknown> {
+export function markdownToPmJson(
+  markdown: string,
+  strictLineBreaks = isStrictLineBreaks(),
+): Record<string, unknown> {
   const editor = new Editor({
-    extensions: getFileBackedEditorExtensions(),
+    extensions: getFileBackedEditorExtensions(strictLineBreaks),
     content: normalizeImportedMarkdown(markdown),
   });
   try {

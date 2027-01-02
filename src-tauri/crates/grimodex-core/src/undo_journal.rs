@@ -512,6 +512,7 @@ fn insert_codex_from_snap(
         "codex entry '{}' was not restored",
         entity_id
     );
+    crate::body_mention_index::renew_body_mention_generation_in_tx(conn, project_id)?;
     restore_codex_authorship_spans(conn, entity_id, snap, restore_sequence)?;
     Ok(())
 }

@@ -4,7 +4,19 @@ import { useAnnotationStore } from "./annotationStore";
 import { updateAnnotationStatus } from "./api";
 import { applyAnnotationsToEditor } from "./applyAnnotationsToEditor";
 import { parseAnnotationMeta } from "./annotationMeta";
-import { resolveAnnotationRange } from "./resolveAnnotationRange";
+import {
+  allAnnotationOccurrences,
+  beatOverlap,
+  resolveAnnotationRange,
+  type ResolvedRange,
+} from "./resolveAnnotationRange";
+import {
+  appliedSpanFor,
+  markSpansOf,
+  matchingSavedSpan,
+  skipsSceneBeats,
+} from "./annotationSpans";
+import type { PostEffectAnnotation } from "./types";
 import { useTreeStore } from "@/features/tree/treeStore";
 
 /**
@@ -15,6 +27,11 @@ import { useTreeStore } from "@/features/tree/treeStore";
  * 2 つの条件を AND で要求するのは、別ルール (e.g. halfwidth-fullwidth-mix) が
  * AI typo annotation の範囲内で偶然 Fix を出した場合に、別指摘 (e.g. 助詞欠落)
  * を巻き込んで誤クローズするのを防ぐため。
+ *
+ * 位置の正本は本文の注釈の印 (peAnnotation)。印が一つならその区間を、適用と同じ規則
+ * （appliedSpanFor）で決めて重なるかを見る。印が無い・二つの注釈は、同じ引用が本文に
+ * 一か所だけのときに限り、保存位置と探索で見る。二か所以上のときは、どれを直したかを
+ * 取り違えるので自動では閉じない（作者が閉じる）。
  *
  * 「Fix 前の doc 位置」を使う必要があるため、必ず `editor.chain().run()` の
  * **前** に候補 ID を集めること (Fix 適用後は textSnapshot がドキュメントから
@@ -43,17 +60,38 @@ export function collectTypoAnnotationsResolvedByFix(
     if (parsed.kind !== "typo" || !parsed.typo) continue;
     if (strongNormalize(parsed.typo.suggestion) !== replaceN) continue;
 
-    const resolved = resolveAnnotationRange(preDoc, {
-      rangeStart: ann.rangeStart,
-      rangeEnd: ann.rangeEnd,
-      textSnapshot: ann.textSnapshot,
-    });
-    if (!resolved) continue;
-    // overlap: [resolved.from, resolved.to) ∩ [fixFrom, fixTo)
-    if (resolved.to <= fixFrom || resolved.from >= fixTo) continue;
+    const span = closureSpanOf(preDoc, ann);
+    // overlap: [span.from, span.to) ∩ [fixFrom, fixTo)
+    if (!span || span.to <= fixFrom || span.from >= fixTo) continue;
     matches.push(ann.id);
   }
   return matches;
+}
+
+/**
+ * 注釈が直した範囲に当たるかを見る区間。null なら、自動では閉じない。
+ * 印が一つなら、適用と同じ規則（appliedSpanFor）で区間を決める（打ち直しで一字短い印も、
+ * 引用の一致に戻す）。印が無い・二つのときは、同じ引用が本文に一か所だけの時に限り、
+ * 保存位置と探索で見る。二か所以上は取り違えるので、閉じない。
+ */
+function closureSpanOf(
+  preDoc: ProseMirrorNode,
+  ann: PostEffectAnnotation,
+): ResolvedRange | null {
+  const skipBeats = skipsSceneBeats(ann.category);
+  const spans = markSpansOf(preDoc, ann.id);
+  if (spans.length === 1) {
+    return appliedSpanFor(preDoc, ann.id, ann.textSnapshot, skipBeats);
+  }
+  const saved = spans.length === 0 && matchingSavedSpan(preDoc, ann);
+  const legacy =
+    saved && beatOverlap(preDoc, saved.from, saved.to) === "inside";
+  const quote = ann.textSnapshot ?? "";
+  if (
+    allAnnotationOccurrences(preDoc, quote, skipBeats && !legacy).length !== 1
+  )
+    return null;
+  return resolveAnnotationRange(preDoc, ann, skipBeats && !legacy);
 }
 
 /**

@@ -19,10 +19,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::search::dot_product;
+use crate::search::{current_top_hits, dot_product};
 use grimodex_db::Database;
 
 /// in-memory に保持される 1 event のベクトル + 表示メタ。
@@ -360,18 +360,23 @@ pub fn run_events_search(
         scored.push((score, chunk));
     }
 
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(limit);
-
-    Ok(scored
-        .into_iter()
-        .map(|(score, chunk)| EventSearchHit {
-            event_id: chunk.event_id.clone(),
-            title: chunk.title.clone(),
-            kind: chunk.kind.clone(),
-            score,
+    // 改題後の再索引を待たずに検索できるので、索引と cache は順位付けにだけ使う。
+    current_top_hits(scored, limit, |score, chunk| {
+        db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT title, kind FROM events WHERE id = ? AND project_id = ?")?;
+            Ok(stmt
+                .query_row(params![chunk.event_id, project_id], |row| {
+                    Ok(EventSearchHit {
+                        event_id: chunk.event_id.clone(),
+                        title: row.get(0)?,
+                        kind: row.get(1)?,
+                        score,
+                    })
+                })
+                .optional()?)
         })
-        .collect())
+    })
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
 //!   chunker_version)。
 //! - `load_chat_chunk_from_db`: `chat_message_chunks` の 1 行を読む。text / signal /
 //!   session/role は全て同表に非正規化済みなので JOIN 不要。
-//! - `run_chat_search`: pure logic。**生 cosine と signal 列をそのまま返す**。
+//! - `run_chat_search`: 本文を照合し、生 cosine と最新の signal を返す。
 //!   「効いた発話」の重み付け (signals × cosine) と gate/floor は JS 側 chatRecall に
 //!   寄せ、閾値ロジックを 1 箇所に集約する (scene/codex の選別と同じ哲学)。
 //! - スコアは `crate::search::dot_product` を流用 (正規化済み → cosine)。
@@ -21,7 +21,8 @@ use anyhow::{anyhow, Result};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
-use crate::search::dot_product;
+use crate::chat_index::read_chat_message_for_index;
+use crate::search::{current_top_hits, dot_product};
 use grimodex_db::Database;
 
 /// in-memory に保持される 1 メッセージのベクトル + 表示メタ + 効果信号。
@@ -42,6 +43,7 @@ pub struct ChatCachedChunk {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSearchHit {
+    pub content_hash: String,
     pub message_id: String,
     pub session_id: String,
     pub role: String,
@@ -266,14 +268,8 @@ pub fn load_chat_chunk_from_db(
             return Ok(None);
         };
 
-        let expected = embedding_dim * 4;
-        if bytes.len() != expected {
-            return Err(anyhow!(
-                "message_id={message_id} embedding bytes {} != dim {} * 4 = {}",
-                bytes.len(),
-                embedding_dim,
-                expected
-            ));
+        if bytes.len() != embedding_dim * 4 {
+            return Ok(None);
         }
         let mut embedding = Vec::with_capacity(embedding_dim);
         for i in 0..embedding_dim {
@@ -372,27 +368,40 @@ pub fn run_chat_search(
         scored.push((score, chunk));
     }
 
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(limit);
-
-    Ok(scored
-        .into_iter()
-        .map(|(score, chunk)| ChatSearchHit {
+    current_top_hits(scored, limit, |score, chunk| {
+        let Some(current) = read_chat_message_for_index(db, &chunk.message_id)? else {
+            cache.invalidate(&chunk.message_id)?;
+            return Ok(None);
+        };
+        if !crate::chat_index::chat_matches(
+            (
+                &current.project_id,
+                &current.session_id,
+                &current.role,
+                &current.text,
+            ),
+            (project_id, &chunk.session_id, &chunk.role, &chunk.text),
+        ) {
+            cache.invalidate(&chunk.message_id)?;
+            return Ok(None);
+        }
+        Ok(Some(ChatSearchHit {
+            content_hash: current.hash,
             message_id: chunk.message_id.clone(),
-            session_id: chunk.session_id.clone(),
-            role: chunk.role.clone(),
-            text: chunk.text.clone(),
-            inserted_to_editor: chunk.inserted_to_editor,
-            extracted_count: chunk.extracted_count,
+            session_id: current.session_id,
+            role: current.role,
+            text: current.text,
+            inserted_to_editor: current.inserted_to_editor,
+            extracted_count: current.extracted_count,
             score,
-        })
-        .collect())
+        }))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_index::{read_chat_message_for_index, upsert_chat_chunk};
+    use crate::chat_index::upsert_chat_chunk;
 
     const MODEL_ID: &str = "test/model";
     const VER: &str = "test-chunker-v1";
@@ -491,6 +500,159 @@ mod tests {
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].message_id, "m1");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn freshness_chat_skips_a_broken_vector_and_backfills_only_its_message() -> Result<()> {
+        let db = mem_db();
+        for id in ["m1", "m2"] {
+            seed_message(&db, "p1", "s1", id, "user", id, None);
+            index_message(&db, id, 2, &[1.0, 0.0], MODEL_ID, VER);
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE chat_message_chunks SET embedding = x'ff' WHERE message_id = 'm1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let hits = run_chat_search(
+            &db,
+            &ChatSearchCache::new(),
+            &[1.0, 0.0],
+            "p1",
+            2,
+            MODEL_ID,
+            2,
+            VER,
+        )?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, "m2");
+        let (status, pending) = crate::chat_index::chat_inventory(&db, "p1", MODEL_ID, 2, VER)?;
+        assert_eq!(status.indexed_message_count, 1);
+        assert_eq!(pending, ["m1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_chat_reopens_an_edited_message_even_with_equal_counts() -> Result<()> {
+        let db = mem_db();
+        let cache = ChatSearchCache::new();
+        seed_message(&db, "p1", "s1", "m1", "user", "Before", None);
+        index_message(&db, "m1", 2, &[1.0, 0.0], MODEL_ID, VER);
+        let search = || run_chat_search(&db, &cache, &[1.0, 0.0], "p1", 1, MODEL_ID, 2, VER);
+        assert_eq!(search()?[0].text, "Before");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE chat_messages SET content = 'After' WHERE id = 'm1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert!(search()?.is_empty());
+        let status = || crate::chat_index::collect_chat_index_status(&db, "p1", MODEL_ID, 2, VER);
+        assert_eq!(status()?.indexed_message_count, 0);
+        assert_eq!(status()?.total_message_count, 1);
+        index_message(&db, "m1", 2, &[1.0, 0.0], MODEL_ID, VER);
+        assert_eq!(status()?.indexed_message_count, 1);
+        assert_eq!(search()?[0].text, "After");
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_moved_chat_cannot_fill_a_different_projects_gap() -> Result<()> {
+        let db = mem_db();
+        let cache = ChatSearchCache::new();
+        seed_message(&db, "p1", "s1", "m1", "user", "Moved", None);
+        seed_message(&db, "p1", "s1", "m2", "user", "Missing", None);
+        seed_message(&db, "p2", "s2", "m3", "user", "Other", None);
+        index_message(&db, "m1", 2, &[1.0, 0.0], MODEL_ID, VER);
+        let search = || run_chat_search(&db, &cache, &[1.0, 0.0], "p1", 1, MODEL_ID, 2, VER);
+        assert_eq!(search()?[0].text, "Moved");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE chat_messages SET session_id = 's2' WHERE id = 'm1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert!(search()?.is_empty());
+        let status = crate::chat_index::collect_chat_index_status(&db, "p1", MODEL_ID, 2, VER)?;
+        assert_eq!(
+            (status.indexed_message_count, status.total_message_count),
+            (0, 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reindex_search_skips_edited_chat_messages_before_limiting() -> Result<()> {
+        let db = mem_db();
+        let cache = ChatSearchCache::new();
+        seed_message(&db, "p1", "s1", "m1", "user", "Before", None);
+        seed_message(&db, "p1", "s1", "m2", "assistant", "Current", None);
+        index_message(&db, "m1", 2, &[1.0, 0.0], MODEL_ID, VER);
+        index_message(&db, "m2", 2, &[0.0, 1.0], MODEL_ID, VER);
+        let search = || run_chat_search(&db, &cache, &[1.0, 0.0], "p1", 1, MODEL_ID, 2, VER);
+        assert_eq!(search()?[0].text, "Before");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE chat_messages SET content = 'After' WHERE id = 'm1'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(search()?[0].text, "Current");
+        cache.clear()?;
+        assert_eq!(search()?[0].text, "Current");
+        Ok(())
+    }
+
+    #[test]
+    fn reindex_late_cache_put_drops_old_chat_identity_and_reads_live_signals() -> Result<()> {
+        let db = mem_db();
+        let cache = ChatSearchCache::new();
+        seed_message(&db, "p1", "s1", "m1", "user", "First", None);
+        seed_message(&db, "p1", "s2", "m2", "assistant", "Next", None);
+        index_message(&db, "m1", 2, &[1.0, 0.0], MODEL_ID, VER);
+        index_message(&db, "m2", 2, &[0.0, 1.0], MODEL_ID, VER);
+        let search = || run_chat_search(&db, &cache, &[1.0, 0.0], "p1", 1, MODEL_ID, 2, VER);
+        assert_eq!(search()?[0].message_id, "m1");
+        for (session, role) in [("s2", "user"), ("s2", "assistant")] {
+            let old = cache.get("m1", MODEL_ID, 2, VER)?.unwrap();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE chat_messages SET session_id = ?, role = ? WHERE id = 'm1'",
+                    params![session, role],
+                )?;
+                Ok(())
+            })?;
+            index_message(&db, "m1", 2, &[1.0, 0.0], MODEL_ID, VER);
+            cache.invalidate("m1")?;
+            cache.put("m1".into(), MODEL_ID.into(), 2, VER.into(), old)?;
+            assert_eq!(search()?[0].message_id, "m2");
+            assert!(cache.get("m1", MODEL_ID, 2, VER)?.is_none());
+            let hit = &search()?[0];
+            assert_eq!(hit.message_id, "m1");
+            assert_eq!(hit.session_id, session);
+            assert_eq!(hit.role, role);
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE chat_messages SET metadata = ? WHERE id = 'm1'",
+                [r#"{"insertedToEditor":true,"extractedCodex":["a","b"]}"#],
+            )?;
+            Ok(())
+        })?;
+        let hit = &search()?[0];
+        assert!(hit.inserted_to_editor);
+        assert_eq!(hit.extracted_count, 2);
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM chat_messages WHERE id = 'm1'", [])?;
+            Ok(())
+        })?;
+        assert_eq!(search()?[0].message_id, "m2");
+        Ok(())
     }
 
     #[test]

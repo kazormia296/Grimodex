@@ -12473,7 +12473,7 @@ export async function createBrowserMock(
 
   async function handleEntityTagsSet(
     args: Record<string, unknown>,
-  ): Promise<void> {
+  ): Promise<number | null> {
     const command = "entity_tags_set";
     const payload = browserCommandPayload(command, args);
     const identity = browserCanonicalWriteIdentity(payload, command);
@@ -12525,7 +12525,7 @@ export async function createBrowserMock(
     );
     const conflictMarker = "ENTITY_TAGS_REQUEST_CONFLICT";
 
-    await withAppendLedgerLock(async () => {
+    return withAppendLedgerLock(async () => {
       if (
         loadBrowserTrackedWriteReplay({
           domain: command,
@@ -12535,7 +12535,7 @@ export async function createBrowserMock(
           conflictMarker,
         })
       ) {
-        return;
+        return null;
       }
       const occurredAt = updatedAt ?? new Date().toISOString();
       const parsedTimestamp = Date.parse(occurredAt);
@@ -12565,7 +12565,7 @@ export async function createBrowserMock(
           })
         ) {
           db.run("COMMIT");
-          return;
+          return null;
         }
         const owned = queryOne(
           `SELECT project_id FROM ${entityTable} WHERE id = ? AND project_id = ?`,
@@ -12612,10 +12612,15 @@ export async function createBrowserMock(
           );
         }
         if (entityKind === "codex") {
+          const previous = new Set(beforeTagIds);
+          const changed =
+            ["human", "undo", "redo"].includes(identity.origin) &&
+            (previous.size !== tagIds.length ||
+              tagIds.some((id) => !previous.has(id)));
           db.run(
-            `UPDATE codex_entries SET tags_cache = ?, updated_at = ?
+            `UPDATE codex_entries SET tags_cache = ?, updated_at = ?, version = version + ?
               WHERE id = ? AND project_id = ?`,
-            [tagsCache, updatedAt, entityId, projectId],
+            [tagsCache, updatedAt, Number(changed), entityId, projectId],
           );
         } else {
           db.run(
@@ -12685,6 +12690,9 @@ export async function createBrowserMock(
         });
         db.run("COMMIT");
         options.onDatabaseDirty?.();
+        return afterState.version !== beforeState.version
+          ? afterState.version
+          : null;
       } catch (error) {
         try {
           db.run("ROLLBACK");
@@ -22930,7 +22938,12 @@ export async function createBrowserMock(
     const action = requiredBrowserString(command, payload, "action");
     const baseVersion = requiredBrowserBaseVersion(command, payload);
     browserForeshadowMutationIdentity(payload, command);
-    if (action !== "delete" && action !== "reanchor" && action !== "reinsert") {
+    if (
+      action !== "delete" &&
+      action !== "discard" &&
+      action !== "reanchor" &&
+      action !== "reinsert"
+    ) {
       return { setupId: null, foreshadow: null };
     }
     const root = queryOne(
@@ -22938,7 +22951,7 @@ export async function createBrowserMock(
       [setupId],
     );
     const foreshadowId = root ? String(root.foreshadow_id) : null;
-    if (action === "delete") {
+    if (action === "delete" || action === "discard") {
       return runBrowserForeshadowChildWrite<Record<string, unknown>>({
         command,
         operation: "foreshadow.orphan.resolve",
@@ -22948,7 +22961,7 @@ export async function createBrowserMock(
         conflictMarker: "FORESHADOW_ORPHAN_RESOLVE_IDEMPOTENCY_CONFLICT",
         mutate: () => {
           const current = queryOne(
-            "SELECT foreshadow_id FROM foreshadow_setups WHERE id = ?",
+            "SELECT foreshadow_id, is_orphan FROM foreshadow_setups WHERE id = ?",
             [setupId],
           );
           if (!current) {
@@ -22960,6 +22973,11 @@ export async function createBrowserMock(
                 `/setups/${browserForeshadowJsonPointerSegment(setupId)}`,
               ],
             };
+          }
+          if (action === "discard" && Number(current.is_orphan) === 0) {
+            throw new Error(
+              "FORESHADOW_SETUP_NOT_ORPHANED: the setup is in the body",
+            );
           }
           db.run("DELETE FROM foreshadow_setups WHERE id = ?", [setupId]);
           const changed = db.getRowsModified() === 1;
@@ -27548,6 +27566,22 @@ export async function createBrowserMock(
       payload,
       identity.origin,
     );
+    let contextMode: string | null = null;
+    if (Object.hasOwn(payload, "contextMode")) {
+      if (nodeType !== "note" || Object.hasOwn(payload, "restoreState")) {
+        throw new Error(
+          `${command}: contextMode is only accepted for a new note`,
+        );
+      }
+      contextMode = requiredBrowserString(command, payload, "contextMode");
+      if (
+        !["hidden", "suppress", "mentioned", "always"].includes(contextMode)
+      ) {
+        throw new Error(
+          `${command}: contextMode must be hidden, suppress, mentioned, or always`,
+        );
+      }
+    }
     const journalId = identity.undoJournalId ?? identity.requestId;
 
     return withAppendLedgerLock(async () => {
@@ -27625,8 +27659,9 @@ export async function createBrowserMock(
         db.run(
           `INSERT INTO tree_nodes
             (id, project_id, parent_id, node_type, title, sort_order, synopsis,
-             status, source_uri, source_mtime, content, created_at, updated_at, version)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             status, source_uri, source_mtime, content, created_at, updated_at, version,
+             context_mode)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             id,
             identity.projectId,
@@ -27642,6 +27677,7 @@ export async function createBrowserMock(
             now,
             now,
             version,
+            contextMode,
           ],
         );
         if (db.getRowsModified() !== 1) {
@@ -28443,12 +28479,12 @@ export async function createBrowserMock(
       )
     ) {
       throw new Error(
-        `${command}: ${endpoint}Granularity '${granularity}' is invalid`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity '${granularity}' is invalid`,
       );
     }
     if (granularity === "none" && (day !== null || minute !== null)) {
       throw new Error(
-        `${command}: ${endpoint}Granularity none requires no day or minute`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity none requires no day or minute`,
       );
     }
     if (
@@ -28456,7 +28492,7 @@ export async function createBrowserMock(
       (day === null || minute !== null)
     ) {
       throw new Error(
-        `${command}: ${endpoint}Granularity ${granularity} requires a day and no minute`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity ${granularity} requires a day and no minute`,
       );
     }
     if (
@@ -28464,7 +28500,7 @@ export async function createBrowserMock(
       (day === null || minute === null || minute < 0 || minute >= 24 * 60)
     ) {
       throw new Error(
-        `${command}: ${endpoint}Granularity time requires a day and minute in range`,
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: ${endpoint}Granularity time requires a day and minute in range`,
       );
     }
   }
@@ -28578,14 +28614,18 @@ export async function createBrowserMock(
       endGranularity,
     );
     if (endGranularity !== "none" && startGranularity === "none") {
-      throw new Error(`${command}: end endpoint requires a start endpoint`);
+      throw new Error(
+        `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: end endpoint requires a start endpoint`,
+      );
     }
     if (startTime !== null && endTime !== null) {
       const startAbsolute =
         BigInt(startTime) * 1440n + BigInt(startMinute ?? 0);
       const endAbsolute = BigInt(endTime) * 1440n + BigInt(endMinute ?? 0);
       if (endAbsolute < startAbsolute) {
-        throw new Error(`${command}: end timestamp must not precede start`);
+        throw new Error(
+          `NEX_TEMPORAL_CHRONICLE_INVALID: ${command}: end timestamp must not precede start`,
+        );
       }
     }
 
@@ -29431,8 +29471,7 @@ export async function createBrowserMock(
         handleAuthorshipReplaceLane(args);
         return undefined as T;
       case "entity_tags_set":
-        await handleEntityTagsSet(args);
-        return undefined as T;
+        return (await handleEntityTagsSet(args)) as T;
       case "snippet_create":
         return (await handleSnippetWrite(args, "create")) as T;
       case "snippet_update":
@@ -29992,8 +30031,9 @@ export async function createBrowserMock(
       case "external_mount_register":
         return { dirs: [], files: [] } as T;
       case "external_mount_unregister":
-      case "external_mount_write_file":
         return undefined as T;
+      case "external_mount_write_file":
+        return new Date().toISOString() as T;
       case "external_mount_read_file":
         return "" as T;
       case "external_mount_scan":

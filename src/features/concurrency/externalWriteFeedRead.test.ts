@@ -1,15 +1,22 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
 import {
+  createEditorInstanceId,
   detailDraftKey,
   encodeDocumentKey,
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
+import { registerReloadPane } from "@/features/editor/document/reloadGuard";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   processExternalEventsForTest,
   stopExternalWriteFeed,
 } from "./externalWriteFeed";
+import {
+  type ChangeEventRow,
+  notifyEditorDocument,
+  registerDetailTarget,
+} from "./externalWriteFeedRead";
 import {
   registerExternalWriteTarget,
   useExternalWriteStore,
@@ -25,6 +32,25 @@ const event = { kind: "chronicle-event", id: "e" } as const;
 const draft = detailDraftKey({ ...entry, id: "detail-value:c:d" });
 const documents = [scene, entry, phase, snippet, event, draft];
 const close: Array<() => void> = [];
+
+function sceneRow(sequence: number): ChangeEventRow {
+  return {
+    id: sequence,
+    eventUid: `uid-${sequence}`,
+    projectId: "p",
+    sessionId: "other",
+    sequence,
+    domain: "tree",
+    opType: "doc.step",
+    entityType: "scene",
+    entityId: scene.id,
+    sceneId: scene.id,
+    payload: "{}",
+    timestamp: 1,
+    prevHash: "0",
+    hash: "1",
+  };
+}
 
 beforeEach(() => {
   registerExternalWriteProjectors({
@@ -167,6 +193,42 @@ it.each(["detail.definition.update", "detail.definition.delete"])(
   },
 );
 
+it("codex_tags は同じ項目の detail-value と detail-override の下書きに届く", async () => {
+  const compare = vi.fn();
+  for (const [entryId, id] of [
+    [entry.id, "detail-value:c:d"],
+    [entry.id, "detail-override:p:d"],
+    ["cc", "detail-value:cc:d"],
+    ["cc", "detail-override:q:d"],
+  ]) {
+    close.push(
+      registerDetailTarget({
+        key: detailDraftKey({ ...entry, id }),
+        entryId,
+        definitionId: "d",
+        dirty: () => true,
+        compare: () => compare(id),
+      }),
+    );
+  }
+  await deliver("codex", "codex.tags.set", "codex_tags", entry.id);
+  expect(compare.mock.calls).toEqual([
+    ["detail-value:c:d"],
+    ["detail-override:p:d"],
+  ]);
+  expectDelivery([entry], []);
+});
+
+it("別の項目や別の段階を中央で開いていても詳細欄だけの鍵は照合する", async () => {
+  const key = { ...entry, id: "other" };
+  const instance = createEditorInstanceId("detail");
+  close.push(registerExternalWriteTarget(key, undefined, instance));
+  close.push(registerExternalWriteTarget({ ...key, phaseId: "other-phase" }));
+  useEditorSessionStore.getState().setDocumentDirty(key, true, instance);
+  await deliver("codex", "codex.tags.set", "codex_tags", key.id);
+  expectDelivery([key], []);
+});
+
 it("項目の更新はその本文と詳細値の下書きだけに届く", async () => {
   const other = detailDraftKey({ ...entry, id: "detail-value:cc:d" });
   const dirty = detailDraftKey({ ...entry, id: "detail-value:c:d2" });
@@ -175,4 +237,46 @@ it("項目の更新はその本文と詳細値の下書きだけに届く", asyn
   close.push(registerExternalWriteTarget(dirty, () => true));
   await deliver("codex", "entry.update", "codex_entry", entry.id);
   expectDelivery([entry, draft], [dirty]);
+});
+
+it("同じ読み取りで読み直した文書は、後の行の時点で編集中なら帯で作者に選ばせる", () => {
+  const reloaded = new Map<string, "reload" | "compare">();
+  notifyEditorDocument(scene, sceneRow(1), false, reloaded);
+  expect(reloaded.get(encodeDocumentKey(scene))).toBe("reload");
+  useEditorSessionStore.getState().setDocumentDirty(scene, true);
+  notifyEditorDocument(scene, sceneRow(2), false, reloaded);
+  expect(
+    useExternalWriteStore.getState().conflicts.map((c) => c.documentKey),
+  ).toEqual([scene]);
+});
+
+it("読み直しを止めた後に編集が増えていたら、読み直さず帯で作者に選ばせる", () => {
+  const log: boolean[] = [];
+  let edited = false;
+  const editor = { state: { doc: {} }, isDestroyed: false };
+  const pane = {
+    gate: { captureSave: () => ({ editGeneration: 0 }) },
+    editor: () => editor,
+    composing: () => false,
+    setLoading: (loading: boolean) => {
+      log.push(loading);
+      if (loading) edited = true;
+    },
+    dirty: () => edited,
+    sameBody: () => true,
+    captureBeats: () => () => false,
+  };
+  close.push(
+    registerReloadPane(
+      scene,
+      createEditorInstanceId(),
+      pane as unknown as Parameters<typeof registerReloadPane>[2],
+    ),
+  );
+  notifyEditorDocument(scene, sceneRow(1), false);
+  expect(log).toEqual([true, false]);
+  expect(
+    useExternalWriteStore.getState().conflicts.map((c) => c.documentKey),
+  ).toEqual([scene]);
+  expect(useExternalWriteStore.getState().reloadNonce).toEqual({});
 });

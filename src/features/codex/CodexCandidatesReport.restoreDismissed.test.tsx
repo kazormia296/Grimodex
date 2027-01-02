@@ -79,6 +79,7 @@ function candidate(surface: string) {
     count: 3,
     firstSceneId: "s1",
     context: "",
+    forAi: { surface, lemma: surface, count: 3, context: "" },
   };
 }
 

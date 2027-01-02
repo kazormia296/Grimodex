@@ -390,12 +390,15 @@ describe("MapCanvas sticky history guard routing", () => {
       const id = operation === "stickyDelete" ? "sa" : "sticky-new";
       const stickyRow = sticky("board-a", id, "STICKY");
       const stickyPosition = position("board-a", "sticky", id);
-      h.createSticky.mockResolvedValue({
+      h.createSticky.mockClear().mockResolvedValue({
         sticky: stickyRow,
         position: stickyPosition,
       });
       h.getSticky.mockResolvedValue(stickyRow);
-      h.deleteSticky.mockClear().mockResolvedValue(undefined);
+      const deletion = { undo: vi.fn(), redo: vi.fn() };
+      h.deleteSticky.mockClear().mockResolvedValue(deletion);
+      if (outcome === "refused")
+        deletion.redo.mockRejectedValue(new Error("version conflict"));
       const edge = {
         id: "edge-new",
         fromPositionId: "pos-sa",
@@ -524,15 +527,18 @@ describe("MapCanvas sticky history guard routing", () => {
         expect(h.eraseAiBranchSnapshot).toHaveBeenCalledTimes(
           operation === "aiBranchBulkDelete" ? 1 : 0,
         );
+      } else if (operation === "stickyDelete") {
+        expect(deletion.undo).toHaveBeenCalledTimes(1);
+        expect(deletion.redo).toHaveBeenCalledTimes(1);
+        expect(h.createSticky).not.toHaveBeenCalled();
+        expect(h.deleteStickyForHistory).not.toHaveBeenCalled();
       } else {
         expect(h.deleteStickyForHistory).toHaveBeenCalledExactlyOnceWith(
           stickyRow,
           notice,
           ...(operation === "branchStickyCreate" ? [edge] : []),
         );
-        expect(h.deleteSticky).toHaveBeenCalledTimes(
-          operation === "stickyDelete" ? 1 : 0,
-        );
+        expect(h.deleteSticky).not.toHaveBeenCalled();
       }
     },
   );
@@ -731,7 +737,7 @@ it.each(branchRestoreEntries)(
   },
 );
 
-it("付箋を元に戻した後で枝を元に戻すと、新しい付箋の配置だけを使う", async () => {
+it("付箋を元に戻した後で枝を元に戻しても、付箋の元の配置が重複しない", async () => {
   const nodes = vi.spyOn(mapNodes, "useMapNodes");
   const boardId = "board-a";
   const result = newBranchResult(boardId);
@@ -745,12 +751,7 @@ it("付箋を元に戻した後で枝を元に戻すと、新しい付箋の配�
     edges: [],
     spans: [],
   };
-  const recreatedPosition = {
-    ...stickyPosition,
-    id: "pos-recreated",
-    x: 300,
-    y: 450,
-  };
+  const recreatedPosition = { ...stickyPosition };
   const receipt = { maintenanceTransactionId: "tx", undoJournalId: "journal" };
   const canvasStickyPositions = () =>
     nodes.mock.lastCall![0].positions.filter((p) => p.stickyId === orphan.id);
@@ -761,10 +762,12 @@ it("付箋を元に戻した後で枝を元に戻すと、新しい付箋の配�
   h.deleteAiBranch.mockResolvedValue(receipt);
   h.restoreAiBranchSnapshot.mockResolvedValue(receipt);
   h.getSticky.mockResolvedValue(orphan);
-  h.deleteSticky.mockResolvedValue(undefined);
-  h.createSticky.mockResolvedValue({
-    sticky: orphan,
-    position: recreatedPosition,
+  h.deleteSticky.mockResolvedValue({
+    undo: async () => {
+      h.positions.set(boardId, [recreatedPosition]);
+      h.stickies.set(boardId, [orphan]);
+    },
+    redo: vi.fn(),
   });
 
   const user = await renderOnBoardA();

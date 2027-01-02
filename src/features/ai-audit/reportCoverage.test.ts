@@ -40,6 +40,38 @@ function stored(
 }
 
 describe("AI audit report coverage", () => {
+  it("counts interrupted post-effect requests once, without a response", () => {
+    const unknown = {
+      clientDispatchAttempted: true,
+      modelDispatched: null,
+      providerReceiptObserved: null,
+    };
+    const report = calculateAiAuditCoverage([
+      stored(1, "stop", "execution.started"),
+      stored(2, "stop", "request.prepared"),
+      stored(3, "stop", "request.dispatched"),
+      stored(4, "stop", "execution.cancelled", "complete", {
+        ...unknown,
+        phase: "cancelled_after_dispatch_outcome_unknown",
+      }),
+      stored(5, "deadline", "execution.started"),
+      stored(6, "deadline", "request.prepared"),
+      stored(7, "deadline", "request.dispatched"),
+      stored(8, "deadline", "execution.failed", "complete", {
+        ...unknown,
+        phase: "deadline_after_dispatch_outcome_unknown",
+      }),
+    ]);
+    expect(report.applicationDispatchExecutionCount).toBe(2);
+    expect(report.ambiguousExecutionCount).toBe(0);
+    expect(report.multipleTerminalExecutionCount).toBe(0);
+    expect(report.terminalExecutions).toMatchObject({
+      "execution.failed": 1,
+      "execution.cancelled": 1,
+      "execution.succeeded": 0,
+    });
+  });
+
   it("treats succeeded/failed/cancelled/skipped/cache_hit as single terminals and start-only as ambiguous", () => {
     const report = calculateAiAuditCoverage([
       stored(1, "success", "execution.started"),

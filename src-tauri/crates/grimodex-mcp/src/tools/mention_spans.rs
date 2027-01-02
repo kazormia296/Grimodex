@@ -242,6 +242,26 @@ fn has_mention_mark(fragment: &str) -> bool {
         })
 }
 
+/// 読める span の開始タグに言及の印があるか。言及として扱えない書き方も含む。
+pub(crate) fn has_mention_span(html: &str) -> bool {
+    let mut i = 0;
+    while let Some(n) = html[i..].find('<') {
+        let at = i + n;
+        i = at + 1;
+        if !opens_span(&html[at..]) {
+            continue;
+        }
+        if let Some(tag) = read_tag(html, at) {
+            if has_mention_mark(&html[at..=tag.end]) {
+                return true;
+            }
+            // 属性の中も調べ終えたので、同じ範囲を読み直さない。
+            i = tag.end + 1;
+        }
+    }
+    false
+}
+
 /// 引用符の外か中かを追う。引用符は `=` の後ろだけで開く。
 #[derive(Default)]
 struct Quote {
@@ -448,9 +468,18 @@ impl MentionEnds<'_> {
     }
 }
 
-/// 言及を丸ごと除く。MCP は名前を解決しないので、後には何も置かない。
+/// 言及の span の今の名前を引く関数。`(id, 場面か)` を受け、見せてよい今の名前を返す（None は空）。
+pub(crate) type MentionLookup<'a> = &'a dyn Fn(&str, bool) -> Option<String>;
+
+/// 言及を丸ごと除く。名前を引かない呼び出し（検索の照合）で使い、後には何も置かない。
 /// 閉じた場面の言及は残し、中の言及を除く。
 pub(crate) fn strip_mentions(html: &str) -> Stripped {
+    strip_mentions_with(html, None)
+}
+
+/// `lookup` がある時は、言及の span を「@今の名前」に替える（無い時は空）。
+/// 検索の照合など、名前を使わない呼び出しは `strip_mentions` を使う。
+pub(crate) fn strip_mentions_with(html: &str, lookup: Option<MentionLookup<'_>>) -> Stripped {
     let mut ends = MentionEnds {
         html,
         found: HashMap::new(),
@@ -503,6 +532,19 @@ pub(crate) fn strip_mentions(html: &str) -> Stripped {
         }
         let body = tag.end + 1;
         let (cut, end) = ends.find(body);
+        if let Some(lookup) = lookup {
+            // 名前を引く版：場面も項目も、見せてよい今の名前に替える。替えられない物は空にする。
+            let scene = tag.attr("data-kind") == Some("scene");
+            let id = tag.attr("data-id").unwrap_or_default();
+            text.push_str(&html[from..at]);
+            if let Some(name) = lookup(id, scene) {
+                text.push('@');
+                text.push_str(&name);
+            }
+            from = end;
+            i = end;
+            continue;
+        }
         // 閉じた言及だけは `end` が `cut` より後になる。
         if end > cut && tag.attr("data-kind") == Some("scene") {
             // 場面名は伏せる対象でない。中へ進み、中の言及も同じ規則で除く。

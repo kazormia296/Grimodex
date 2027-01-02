@@ -578,6 +578,7 @@ export function useBeatGeneration(
             setState(INITIAL_STATE);
             // N4: Beat 生成の usage を台帳に記録する。
             void recordAiUsage({
+              projectId: auditAuthority.projectId,
               surface: "beat",
               model: resolvedModel ?? DEFAULT_MODEL,
               tokensIn: info.inputTokens,

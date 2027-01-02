@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   IterationCompleteContext,
   MastraDBMessage,
@@ -6,6 +7,7 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   createRecordingAudit,
   loadMastraForTest,
+  summaryMemoryFixture,
   type NetworkGuard,
 } from "./agentModel.testSupport.js";
 import { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
@@ -32,6 +34,12 @@ afterAll(() => {
     guard.restore();
   }
 });
+
+function savedArgs(id: string) {
+  return {
+    digest: createHash("sha256").update(JSON.stringify({ id })).digest("hex"),
+  };
+}
 
 function toolCall(id: string, scene: string) {
   return {
@@ -69,7 +77,32 @@ function durableTurnFixture({
       total: history.length,
     }),
   );
+  const audit = createRecordingAudit({
+    expectedWorkspacePath: "/fixture",
+    projectId: "project",
+    operationId: "turn",
+    parentExecutionId: null,
+    pathId: "step",
+  });
+  const route = {
+    provider: "anthropic" as const,
+    model: "fixture",
+    apiVariant: null,
+    endpointId: null,
+    expectedOllamaEndpoint: null,
+    thinking: null,
+    effort: null,
+    reasoningEnabled: null,
+    reasoningEffort: null,
+    webSearch: null,
+  };
+  // 保存した行を送るのは、要約が働く回。
+  const { summary, backend: observations } = summaryMemoryFixture({
+    route,
+    audit,
+  });
   const owner = new MemoryRuntimeOwner({
+    ...observations,
     memoryStepOpen,
     memoryStepFill,
     memoryStepClose,
@@ -90,14 +123,14 @@ function durableTurnFixture({
   }));
   const controller = new AbortController();
   const observeResponse = vi.fn();
-  const audit = createRecordingAudit({
-    expectedWorkspacePath: "/fixture",
-    projectId: "project",
-    operationId: "turn",
-    parentExecutionId: null,
-    pathId: "step",
-  });
-  const run = (send: AgentSend) =>
+  const onToolResult = vi.fn();
+  const run = (
+    send: AgentSend,
+    bindings: MastraAgentToolBinding[] = [
+      { name: "get_scene", description: "read scene", execute },
+    ],
+    isTurnStopped?: () => boolean,
+  ) =>
     owner.withTurn(
       () => {},
       (backend) =>
@@ -113,19 +146,9 @@ function durableTurnFixture({
                   assistantMessageId: "assistant",
                 }
               : undefined,
+            summary: history.length ? summary : undefined,
           },
-          route: {
-            provider: "anthropic",
-            model: "fixture",
-            apiVariant: null,
-            endpointId: null,
-            expectedOllamaEndpoint: null,
-            thinking: null,
-            effort: null,
-            reasoningEnabled: null,
-            reasoningEffort: null,
-            webSearch: null,
-          },
+          route,
           instructions: "system",
           messages: [{ role: "user", content: "read the scene" }],
           systemCacheSegments: null,
@@ -134,18 +157,18 @@ function durableTurnFixture({
           audit,
           send,
           observeResponse,
-          bindings: [{ name: "get_scene", description: "read scene", execute }],
-          toolDefinitions: [
-            {
-              name: "get_scene",
-              description: "read scene",
-              inputSchema: {
-                type: "object",
-                properties: { id: { type: "string" } },
-                required: ["id"],
-              },
+          onToolResult,
+          isTurnStopped,
+          bindings,
+          toolDefinitions: bindings.map(({ name, description }) => ({
+            name,
+            description,
+            inputSchema: {
+              type: "object",
+              properties: { id: { type: "string" } },
+              required: ["id"],
             },
-          ],
+          })),
           countTokens: (text) => text.length,
           tokenBudget: 1000,
         }),
@@ -161,6 +184,7 @@ function durableTurnFixture({
     execute,
     sourceBasis,
     observeResponse,
+    onToolResult,
     controller,
   };
 }
@@ -185,6 +209,16 @@ function twoCalls(secondId = "X") {
     .mockResolvedValueOnce(response("A"))
     .mockResolvedValueOnce(response("B", secondId))
     .mockResolvedValue(finished);
+}
+type SavedRow = Pick<MastraDBMessage, "id" | "content">;
+/** 要約が働く回は段ごとにも保存する。同じ ID は後の保存が正。 */
+function storedRows(write: {
+  mock: { calls: [{ operation: string; messages: SavedRow[] }][] };
+}) {
+  const rows = new Map<string, SavedRow>();
+  for (const [{ messages }] of write.mock.calls)
+    for (const row of messages) rows.set(row.id, row);
+  return [...rows.values()];
 }
 function pairs(messages: AgentWireMessage[]) {
   return messages.filter(
@@ -260,7 +294,7 @@ it.each([
             {
               toolCallId: "X",
               toolName: "get_scene",
-              args: { id: index ? "B" : "A" },
+              args: savedArgs(index ? "B" : "A"),
             },
           ],
           response: { blocks: [{ type: "tool_use", id: "X" }] },
@@ -377,14 +411,20 @@ it.each([
         step.calls.map((call) => call.toolCallId),
       ),
     ).toEqual(durable ? [["X"]] : []);
-    expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
-    const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
+    const messages = storedRows(memoryMessageWrite);
     expect(
-      JSON.stringify([audit.events, send.mock.calls, messages]),
+      JSON.stringify([
+        audit.events,
+        send.mock.calls,
+        memoryMessageWrite.mock.calls,
+      ]),
     ).not.toContain("u2c_");
     const next = durableTurnFixture({
       durable,
-      history: [...history, ...messages],
+      history: [
+        ...history.filter(({ id }) => !messages.some((row) => row.id === id)),
+        ...messages,
+      ],
     });
     const replay = vi.fn<AgentSend>().mockResolvedValue(finished);
     await next.run(replay);
@@ -422,7 +462,10 @@ it("writes back past and live X unchanged on save, update and byId update", asyn
     });
   try {
     await run(oneCall("B"));
-    const writes = memoryMessageWrite.mock.calls.map(([payload]) => payload);
+    // 差し込んだ最初の保存と、続く 2 回の更新を見る。
+    const writes = memoryMessageWrite.mock.calls
+      .slice(0, 3)
+      .map(([payload]) => payload);
     expect(writes.map(({ operation }) => operation)).toEqual([
       "save",
       "update",
@@ -465,7 +508,7 @@ it("keeps non-overlapping history and live IDs unchanged", async () => {
     { role: "tool_result", toolUseId: "Y", content: "R1", isError: false },
     ...expectedPair("B", "scene text"),
   ]);
-  expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
+  expect(storedRows(memoryMessageWrite)).not.toEqual([]);
   expect(
     JSON.stringify([
       send.mock.calls,
@@ -509,8 +552,7 @@ it.each([false, true])(
     const send = oneCall("new");
     await run(send);
     expect(send).toHaveBeenCalledTimes(2);
-    expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
-    const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
+    const messages = storedRows(memoryMessageWrite);
     const calls = messages.flatMap(({ content }) =>
       content.parts.flatMap((part) =>
         part.type === "tool-invocation" ? [part.toolInvocation] : [],
@@ -546,9 +588,9 @@ it("keeps an unfinished past call separate from a live result even when omitted 
     { id: "new" },
     expect.objectContaining({ toolCallId: "u2c_live" }),
   );
-  expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
-  const [{ messages }] = memoryMessageWrite.mock.calls[0]!;
-  const merged = messages.find(({ id }) => id === past.id)!;
+  const merged = storedRows(memoryMessageWrite).find(
+    ({ id }) => id === past.id,
+  )!;
   const calls = merged.content.parts.flatMap((part) =>
     part.type === "tool-invocation" ? [part.toolInvocation] : [],
   );
@@ -578,9 +620,9 @@ it.each(["past-id", "u2c_l2_0"])(
     execute.mockResolvedValueOnce({ text: "RA", tokensUsed: 2, summary: "" });
     execute.mockResolvedValueOnce({ text: "RB", tokensUsed: 2, summary: "" });
     await run(twoCalls());
-    expect(memoryMessageWrite).toHaveBeenCalledTimes(1);
-    const [payload] = memoryMessageWrite.mock.calls[0]!;
-    const merged = payload.messages.find(({ id }) => id === past.id);
+    const merged = storedRows(memoryMessageWrite).find(
+      ({ id }) => id === past.id,
+    );
     expect(merged).toBeDefined();
     const { parts } = merged!.content;
     expect(parts.slice(0, past.content.parts.length)).toMatchObject(
@@ -595,7 +637,7 @@ it.each(["past-id", "u2c_l2_0"])(
       { toolCallId: "X", args: { id: "A" }, result: "RA" },
       { toolCallId: "X", args: { id: "B" }, result: "RB" },
     ]);
-    expect(JSON.stringify(payload)).not.toContain(
+    expect(JSON.stringify(memoryMessageWrite.mock.calls)).not.toContain(
       pastId === "past-id" ? "u2c_" : "u2c_l2_0_",
     );
   },
@@ -722,6 +764,151 @@ it("keeps two X pairs in one stored assistant row on the next turn", async () =>
     ...expectedPair("A", "R1"),
     ...expectedPair("B", "R2"),
   ]);
+});
+
+it("承認対象だけ引数を残し、読んだ版は結果と同じ段に渡す", async () => {
+  const f = durableTurnFixture();
+  const exposure = [
+    {
+      entryId: "entry",
+      entryVersion: 7,
+      released: true,
+      appliedPhases: [{ phaseId: "phase", phaseVersion: 2 }],
+    },
+  ];
+  f.execute.mockResolvedValueOnce({
+    text: "read",
+    summary: "",
+    tokensUsed: 1,
+    exposure,
+  });
+  const names = ["get_codex_entry", "create_foreshadow", "delete_event"];
+  const send = vi
+    .fn<AgentSend>()
+    .mockResolvedValueOnce({
+      stopReason: "tool_use",
+      blocks: names.map((name) => ({ ...toolCall(name, "private"), name })),
+    })
+    .mockResolvedValue(finished);
+  await f.run(
+    send,
+    names.map((name) => ({ name, description: name, execute: f.execute })),
+  );
+  expect(f.memoryStepOpen.mock.calls[0]![0].calls).toEqual(
+    names.map((name) => ({
+      toolCallId: name,
+      toolName: name,
+      args: name === "delete_event" ? { id: "private" } : savedArgs("private"),
+    })),
+  );
+  expect(f.memoryStepFill.mock.calls[0]![0]).toMatchObject({
+    toolCallId: "get_codex_entry",
+    result: "read",
+    exposure,
+  });
+  expect(f.execute).toHaveBeenCalledTimes(3);
+  expect(JSON.stringify(send.mock.calls)).not.toContain("phaseVersion");
+});
+
+it("版のない読みを保存し、同じ応答と後の段で書込みだけを断る", async () => {
+  const f = durableTurnFixture();
+  const write = vi.fn<MastraAgentToolBinding["execute"]>();
+  const readName = "get_codex_entry";
+  const writeName = "create_foreshadow";
+  const batch = (names: string[]) => ({
+    stopReason: "tool_use",
+    blocks: names.map((name) => ({ ...toolCall(name, "entry"), name })),
+  });
+  const nextRead = vi.fn(async () => ({
+    text: "no entries",
+    summary: "",
+    tokensUsed: 1,
+    exposure: [],
+  }));
+  const send = vi
+    .fn<AgentSend>()
+    .mockResolvedValueOnce(batch([readName, writeName, "get_scene"]))
+    .mockResolvedValueOnce(batch(["search_codex", writeName]))
+    .mockResolvedValue(finished);
+  await f.run(send, [
+    { name: readName, description: "read", readOnly: true, execute: f.execute },
+    {
+      name: "get_scene",
+      description: "read",
+      readOnly: true,
+      execute: f.execute,
+    },
+    {
+      name: "search_codex",
+      description: "read",
+      readOnly: true,
+      execute: nextRead,
+    },
+    { name: writeName, description: "write", execute: write },
+  ]);
+  expect(f.execute).toHaveBeenCalledTimes(2);
+  expect(nextRead).toHaveBeenCalledOnce();
+  expect(write).not.toHaveBeenCalled();
+  const fills = f.memoryStepFill.mock.calls.map(([fill]) => fill);
+  expect(fills[0]).not.toHaveProperty("exposure");
+  expect(fills).toMatchObject([
+    { toolCallId: readName, result: "scene text", sourceBasis: f.sourceBasis },
+    { toolCallId: writeName, result: { type: "error-text" } },
+    { toolCallId: "get_scene", result: "scene text" },
+    { toolCallId: "search_codex", result: "no entries", exposure: [] },
+    { toolCallId: writeName, result: { type: "error-text" } },
+  ]);
+  expect(f.memoryStepClose).toHaveBeenCalledTimes(2);
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(f.memoryMessageWrite).toHaveBeenCalledOnce();
+});
+
+it.each(["保存失敗", "計数失敗"])(
+  "読みの%sで同じ応答の書込みを止める",
+  async (cause) => {
+    const f = durableTurnFixture();
+    const write = vi.fn(async () => ({
+      text: "written",
+      summary: "",
+      tokensUsed: 1,
+    }));
+    const name = "get_scene";
+    if (cause === "計数失敗")
+      f.onToolResult.mockImplementationOnce(() => {
+        throw new Error("MASTRA_AGENT_TOOL_RESULT_TOKENS_INVALID");
+      });
+    if (cause === "保存失敗")
+      f.memoryStepFill.mockRejectedValueOnce(new Error("save failed"));
+    const send = vi
+      .fn<AgentSend>()
+      .mockResolvedValueOnce({
+        stopReason: "tool_use",
+        blocks: [
+          { ...toolCall("r", "entry"), name },
+          { ...toolCall("w", "write"), name: "create_foreshadow" },
+        ],
+      })
+      .mockResolvedValue(finished);
+    await expect(
+      f.run(send, [
+        { name, description: "read", readOnly: true, execute: f.execute },
+        { name: "create_foreshadow", description: "write", execute: write },
+      ]),
+    ).rejects.toThrow();
+    expect(f.execute).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+    expect(f.memoryStepClose).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+  },
+);
+
+it("停止で結果を埋めなかった段を照合失敗と区別する", async () => {
+  const f = durableTurnFixture();
+  await expect(f.run(oneCall("scene"), undefined, () => true)).rejects.toThrow(
+    "MASTRA_MEMORY_STEP_NOT_FILLED_ON_STOP",
+  );
+  expect(f.memoryStepFill).not.toHaveBeenCalled();
+  expect(f.memoryStepClose).not.toHaveBeenCalled();
 });
 
 it.each(["memoryStepOpen", "memoryStepClose"] as const)(
@@ -907,8 +1094,8 @@ it("admits reuse of a call ID in a later provider response", async () => {
       calls: step.calls.map(({ toolCallId, args }) => ({ toolCallId, args })),
     })),
   ).toEqual([
-    { step: 1, calls: [{ toolCallId: "same", args: { id: "first" } }] },
-    { step: 2, calls: [{ toolCallId: "same", args: { id: "second" } }] },
+    { step: 1, calls: [{ toolCallId: "same", args: savedArgs("first") }] },
+    { step: 2, calls: [{ toolCallId: "same", args: savedArgs("second") }] },
   ]);
   expect(memoryStepClose).toHaveBeenCalledOnce();
   expect(memoryMessageWrite).not.toHaveBeenCalled();

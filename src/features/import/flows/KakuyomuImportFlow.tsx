@@ -27,7 +27,14 @@ import {
   useImportBusyChange,
   useImportFailureReset,
 } from "../importShared";
+import {
+  importPrepareFailedMessage,
+  importStoppedMessage,
+  rethrowIfDestinationChanged,
+  type ImportDestination,
+} from "../importDestination";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
+import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import {
   hasAllowedImportExtension,
   importFileLimitViolation,
@@ -57,6 +64,7 @@ export function KakuyomuImportFlow({
   const [parsed, setParsed] = useState<KakuyomuParseResult | null>(null);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
+  const [summary, setSummary] = useState("");
   const [applyMetadata, setApplyMetadata] = useState(true);
   const [outlineMode, setOutlineMode] = useState<
     "overwrite" | "append" | "skip"
@@ -118,15 +126,18 @@ export function KakuyomuImportFlow({
     if (blockIfUnlicensed()) return;
     setPhase("importing");
     setErrors([]);
-    const allErrors = [...parsed.warnings];
+    const allErrors: string[] = [];
 
+    let destination: ImportDestination;
     try {
-      await prepareImportTarget(importTarget, {
+      destination = await prepareImportTarget(importTarget, {
         title: parsed.metadata.title || parsed.projectTitle,
         genre: parsed.metadata.genre,
       });
-    } catch {
-      toast.error(t("project.create.failed"));
+    } catch (error) {
+      if (!(error instanceof ProjectCreateDeclinedError)) {
+        toast.error(importPrepareFailedMessage(t, error));
+      }
       setPhase("preview");
       return;
     }
@@ -136,14 +147,14 @@ export function KakuyomuImportFlow({
         importTarget === "newProject" || applyMetadata;
 
       if (shouldApplyMetadata) {
-        const project = await getProject(getCurrentProjectId());
+        const project = await getProject(destination.projectId);
         const outline = resolveOutline(
           project?.outline,
           parsed.metadata.outline,
           importTarget === "newProject" ? "overwrite" : outlineMode,
         );
         try {
-          await importProjectMetadata({
+          await importProjectMetadata(destination, {
             title:
               importTarget === "newProject" ? undefined : parsed.metadata.title,
             genre:
@@ -151,6 +162,7 @@ export function KakuyomuImportFlow({
             outline,
           });
         } catch (err) {
+          rethrowIfDestinationChanged(destination, err);
           allErrors.push(String(err));
         }
       }
@@ -159,23 +171,28 @@ export function KakuyomuImportFlow({
         imported,
         errors: treeErrors,
         sceneIds,
-      } = await importTree(parsed.tree, setProgress);
+      } = await importTree(destination, parsed.tree, setProgress);
       allErrors.push(...treeErrors);
-      await applyScopeDefaultAfterImport(applyScopeDefault, sceneIds);
+      await applyScopeDefaultAfterImport(
+        destination,
+        applyScopeDefault,
+        sceneIds,
+      );
       setErrors(allErrors);
       await reloadTree(getCurrentProjectId());
+      const message = t("import.kakuyomu.success", {
+        folders: countFoldersInTree(parsed.tree),
+        scenes: countScenesInTree(parsed.tree),
+        imported,
+      });
+      setSummary(message);
       setPhase("done");
-      toast.success(
-        t("import.kakuyomu.success", {
-          folders: countFoldersInTree(parsed.tree),
-          scenes: countScenesInTree(parsed.tree),
-          imported,
-        }),
-      );
+      toast.success(message);
     } catch (error) {
-      setErrors([...allErrors, String(error)]);
+      const stopped = importStoppedMessage(t, error, destination);
+      setErrors([...allErrors, stopped ?? String(error)]);
       setProgress(null);
-      toast.error(t("import.failed"));
+      toast.error(stopped ?? t("import.failed"));
       onFailedChange?.(true);
       setPhase("failed");
     }
@@ -189,6 +206,16 @@ export function KakuyomuImportFlow({
     onFailedChange,
     applyScopeDefault,
   ]);
+
+  const warnings = phase !== "importing" &&
+    parsed &&
+    parsed.warnings.length > 0 && (
+      <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto text-xs text-amber-600 dark:text-amber-400">
+        {parsed.warnings.map((w, i) => (
+          <li key={i}>{w}</li>
+        ))}
+      </ul>
+    );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -223,13 +250,7 @@ export function KakuyomuImportFlow({
                 </li>
               )}
             </ul>
-            {parsed.warnings.length > 0 && (
-              <ul className="mt-2 space-y-1 text-xs text-amber-600 dark:text-amber-400">
-                {parsed.warnings.map((w, i) => (
-                  <li key={i}>{w}</li>
-                ))}
-              </ul>
-            )}
+            {warnings}
           </div>
           {importTarget === "newProject" ? (
             <p className="text-xs text-muted-foreground">
@@ -253,12 +274,15 @@ export function KakuyomuImportFlow({
 
       {phase === "done" && errors.length === 0 && (
         <div className="rounded-md border border-border p-4 text-sm text-muted-foreground">
-          {t("import.doneSuccess")}
+          {warnings ? summary : t("import.doneSuccess")}
         </div>
       )}
 
       {(phase === "done" || phase === "failed") && (
-        <ImportErrorList errors={errors} />
+        <>
+          {warnings}
+          <ImportErrorList errors={errors} />
+        </>
       )}
 
       {phase !== "importing" && (

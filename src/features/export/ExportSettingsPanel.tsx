@@ -125,6 +125,8 @@ function ExportPreview({
           settings,
           tateChuYokoPolicy,
           resolveMentionName: currentCodexMentionResolver(),
+          // 下見は描画できない場面を空の行にして、全体の下見を出し続ける。
+          unrenderableBody: "blank",
         });
         setPreview(full.slice(0, 400));
       } catch {

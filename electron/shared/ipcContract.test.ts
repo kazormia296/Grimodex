@@ -4738,7 +4738,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
 
   it("renderer aggregate writes は typed payload を native へ明示写像する", async () => {
     const authorshipReplaceLane = vi.fn().mockResolvedValue(undefined);
-    const entityTagsSet = vi.fn().mockResolvedValue(undefined);
+    const entityTagsSet = vi.fn().mockResolvedValue(7);
     const codexRenameUndoResult = {
       versions: [
         {
@@ -4925,10 +4925,77 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
                       maintenanceTransactionId: "scan-publish-transaction-1",
                     },
                   }
-                : null,
+                : command === "entity_tags_set"
+                  ? 7
+                  : null,
       });
       expect(method).toHaveBeenCalledExactlyOnceWith(args.payload);
+      if (command === "entity_tags_set") {
+        entityTagsSet.mockResolvedValueOnce(null);
+        await expect(
+          dispatchInvoke(command, args, { backend, shell: noShell }),
+        ).resolves.toEqual({ ok: true, value: null });
+        for (const invalid of [0, -1, 1.5, 2 ** 53, "7", undefined]) {
+          entityTagsSet.mockResolvedValueOnce(invalid);
+          await expect(
+            dispatchInvoke(command, args, { backend, shell: noShell }),
+          ).resolves.toMatchObject({ ok: false });
+        }
+      }
     }
+  });
+
+  it("Map の削除範囲と控えを Native の前で検査する", async () => {
+    const mapWriteBundle = vi.fn().mockResolvedValue("{}");
+    const { backend } = fakeBackend({
+      mapWriteBundle: mapWriteBundle as never,
+    });
+    const dispatch = (fields: object) =>
+      dispatchInvoke(
+        "map_write_bundle",
+        {
+          payload: {
+            requestId: "request",
+            sessionId: "session",
+            eventUid: "event",
+            projectId: "p",
+            boardId: "b",
+            kind: "delete-capture",
+            ...fields,
+          },
+        },
+        { backend, shell: {} },
+      );
+    const selection = {
+      targetType: "selection",
+      stickyIds: ["s"],
+      positionIds: [],
+    };
+    const restore = {
+      kind: "restore-capture",
+      origin: "undo",
+      captured: "opaque",
+      originalTransactionId: "tx",
+      undoJournalId: "journal",
+    };
+    for (const fields of [
+      { ...selection, stickyIds: [] },
+      { ...selection, targetType: "board" },
+      { ...selection, positionIds: [42] },
+      { ...restore, captured: {} },
+      { ...restore, origin: "redo" },
+      { ...selection, unexpected: true },
+    ])
+      expect(await dispatch(fields)).toMatchObject({ ok: false });
+    expect(mapWriteBundle).not.toHaveBeenCalled();
+    for (const fields of [
+      selection,
+      restore,
+      { ...restore, kind: "delete-capture", origin: "redo" },
+    ]) {
+      expect(await dispatch(fields)).toEqual({ ok: true, value: {} });
+    }
+    expect(mapWriteBundle).toHaveBeenCalledTimes(3);
   });
 
   it.each(["undo", "redo"])(
@@ -5443,6 +5510,20 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         },
       ],
     };
+    const privatePlan = await dispatchInvoke(
+      "project_snapshot_apply_restore",
+      {
+        payload: {
+          ...applyPayload,
+          inserts: [
+            { table: "plot_thread_plans", row: { id: "p" }, mode: "replace" },
+          ],
+        },
+      },
+      { backend, shell: noShell },
+    );
+    expect(privatePlan.ok).toBe(false);
+    expect(projectSnapshotApplyRestore).not.toHaveBeenCalled();
     const applied = await dispatchInvoke(
       "project_snapshot_apply_restore",
       { payload: applyPayload },
@@ -5806,6 +5887,123 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         });
       },
     );
+  });
+
+  describe("removedForeshadowMarks", () => {
+    const body = {
+      sceneId: "s1",
+      projectId: "p1",
+      requestId: "removed-request-1",
+      sessionId: "scene-session-1",
+      eventUid: "removed-event-1",
+      origin: "human",
+      includeSidecars: true,
+      updatedAt: "2026-07-28T00:00:00.000Z",
+      baseVersion: 0,
+      contentJson: '{"type":"doc"}',
+      charCount: 0,
+      docContentSize: 0,
+      unplacedBeatsDoc: "[]",
+      placedBeatPreview: null,
+      unplacedBeatPreview: null,
+      authorshipSpans: [],
+      foreshadowSetups: [],
+      foreshadowPayoffs: [],
+      foreshadowBaseVersions: {},
+      annotationAnchors: [],
+      beatMentions: [],
+      beatPovOverrides: [],
+    };
+    const none = { setupIds: [], foreshadowIds: [] };
+    const ids = (count: number) =>
+      Array.from({ length: count }, (_, i) => `${i}`);
+    const save = async (patch: Record<string, unknown>) => {
+      const { backend, calls } = fakeBackend();
+      const payload = { ...body, ...patch };
+      const env = await dispatchInvoke(
+        "save_scene_body_bundle",
+        { payload },
+        { backend, shell: noShell },
+      );
+      return { env, calls, payload };
+    };
+
+    it.each([
+      ["欄が無い", {}],
+      ["空の一覧", { removedForeshadowMarks: none }],
+      [
+        "上限ちょうど",
+        {
+          removedForeshadowMarks: {
+            setupIds: ids(10_000),
+            foreshadowIds: ["x".repeat(512)],
+          },
+        },
+      ],
+    ])("作者の保存は、そのまま native へ渡す：%s", async (_name, patch) => {
+      const { env, calls, payload } = await save(patch);
+      expect(env.ok).toBe(true);
+      expect(calls).toEqual([
+        { method: "saveSceneBodyBundle", args: [payload] },
+      ]);
+    });
+
+    it.each([
+      ["null", { removedForeshadowMarks: null }],
+      ["配列", { removedForeshadowMarks: [] }],
+      ["片方が無い", { removedForeshadowMarks: { setupIds: [] } }],
+      ["知らない欄", { removedForeshadowMarks: { ...none, sceneId: "s2" } }],
+      ["文字列でない", { removedForeshadowMarks: { ...none, setupIds: [1] } }],
+      ["空の文字列", { removedForeshadowMarks: { ...none, setupIds: [""] } }],
+      ["重複", { removedForeshadowMarks: { ...none, setupIds: ["a", "a"] } }],
+      [
+        "件数の上限を超える",
+        { removedForeshadowMarks: { ...none, foreshadowIds: ids(10_001) } },
+      ],
+      [
+        "長さの上限を超える",
+        { removedForeshadowMarks: { ...none, setupIds: ["x".repeat(513)] } },
+      ],
+      ["AI の反映", { origin: "ai-apply", removedForeshadowMarks: none }],
+      [
+        "外部の file の場面",
+        { includeSidecars: false, removedForeshadowMarks: none },
+      ],
+    ])("native の前に断る：%s", async (_name, patch) => {
+      const { env, calls } = await save(patch);
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(
+          /removedForeshadowMarks|foreshadowIds|sceneId/,
+        ),
+      });
+      expect(calls).toEqual([]);
+    });
+
+    it.each([
+      ["agent_apply_prose_stage", "agentApplyProseStage"],
+      ["agent_revert_prose_stage", "agentRevertProseStage"],
+    ])("%s は、作者の反映と取り消しでも受けない", async (command, method) => {
+      const native = vi.fn();
+      const env = await dispatchInvoke(
+        command,
+        {
+          payload: {
+            stagingId: "stage-1",
+            body: { ...body, removedForeshadowMarks: none },
+          },
+        },
+        {
+          backend: { ...fakeBackend().backend, [method]: native },
+          shell: noShell,
+        },
+      );
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("removedForeshadowMarks"),
+      });
+      expect(native).not.toHaveBeenCalled();
+    });
   });
 
   describe("agent_apply_prose_stage", () => {
@@ -7399,6 +7597,54 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     );
   });
 
+  describe("tree_node_create contextMode", () => {
+    const note = {
+      ...mutationIdentity("tree-note-mode"),
+      id: "note-1",
+      nodeType: "note",
+      title: "Note",
+      sortOrder: "a0",
+      content: "{}",
+    };
+    const create = async (payload: Record<string, unknown>) => {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "tree_node_create",
+        { payload },
+        { backend, shell: noShell },
+      );
+      return { ok: env.ok, calls };
+    };
+
+    it.each(["hidden", "suppress", "mentioned", "always"])(
+      "passes %s of a new note to the native writer unchanged",
+      async (contextMode) => {
+        const payload = { ...note, contextMode };
+        const { ok, calls } = await create(payload);
+        expect(ok).toBe(true);
+        expect(calls).toContainEqual({
+          method: "treeNodeCreate",
+          args: [payload],
+        });
+      },
+    );
+
+    it.each([
+      ["a scene", { nodeType: "scene", contextMode: "suppress" }],
+      ["a folder", { nodeType: "folder", contextMode: "suppress" }],
+      ["an unknown mode", { contextMode: "other" }],
+      ["an empty mode", { contextMode: "" }],
+      ["a null mode", { contextMode: null }],
+      ["an undefined mode", { contextMode: undefined }],
+      ["a mode that is not a string", { contextMode: ["suppress"] }],
+    ])("rejects %s before the native writer", async (_label, change) => {
+      expect(await create({ ...note, ...change })).toEqual({
+        ok: false,
+        calls: [],
+      });
+    });
+  });
+
   describe("tree_node_create restoreState (DR-UND-1)", () => {
     const undoIdentity = {
       ...mutationIdentity("tree-undo-create-1"),
@@ -7600,6 +7846,16 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       [
         "a non-object restoreState",
         { ...undoIdentity, ...node, restoreState: "x" },
+      ],
+      [
+        "a contextMode beside restoreState",
+        {
+          ...undoIdentity,
+          ...node,
+          nodeType: "note",
+          contextMode: "hidden",
+          restoreState,
+        },
       ],
       ["an array restoreState", { ...undoIdentity, ...node, restoreState: [] }],
       ["a null restoreState", { ...undoIdentity, ...node, restoreState: null }],
@@ -8543,6 +8799,14 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "plot_thread_list",
       "plot_thread_list_links",
       "plot_thread_move_marker_bundle",
+      "plot_thread_plan_attach",
+      "plot_thread_plan_create",
+      "plot_thread_plan_delete",
+      "plot_thread_plan_delete_snapshot",
+      "plot_thread_plan_detach",
+      "plot_thread_plan_list",
+      "plot_thread_plan_restore_snapshot",
+      "plot_thread_plan_update",
       "plot_thread_restore_snapshot",
       "plot_thread_update",
       "project_calendar_upsert",
@@ -10345,6 +10609,90 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
   });
 
+  it("plot_thread_plan は作者・版・段階・位置と結び先を検査する", async () => {
+    const write = vi.fn(async () => "{}");
+    const { backend } = fakeBackend({
+      plotThreadPlanCreate: write,
+      plotThreadPlanUpdate: write,
+      plotThreadPlanDelete: write,
+      plotThreadPlanAttach: write,
+      plotThreadPlanDetach: write,
+    });
+    const plan = {
+      id: "p",
+      threadId: "t",
+      note: "",
+      phaseType: null,
+      sortOrder: "a0",
+    };
+    const identity = bindCanonicalAuthorityContext(
+      mutationIdentity("plan"),
+      "human-direct",
+    );
+    const send = (command: string, fields: Record<string, unknown>) =>
+      dispatchInvoke(
+        `plot_thread_plan_${command}`,
+        { payload: { ...identity, ...fields } },
+        { backend, shell: noShell },
+      );
+    for (const fields of [
+      { plan, origin: "ai-apply" },
+      { plan, authorityRoute: "history-replay" },
+      { plan, caller: "mcp" },
+      { plan: { ...plan, phaseType: "other" } },
+      { plan: { ...plan, afterNodeId: 1 } },
+      { plan: { ...plan, afterNodeId: "" } },
+      { plan: { ...plan, after_node_id: "s" } },
+    ])
+      expect((await send("create", fields)).ok).toBe(false);
+    expect((await send("update", { plan })).ok).toBe(false);
+    expect((await send("delete", { id: "p", baseVersion: -1 })).ok).toBe(false);
+    const attachment = { plan, baseVersion: 0, nodeId: "s" };
+    for (const op of ["attach", "detach"]) {
+      for (const invalid of [
+        { nodeId: "" },
+        { baseVersion: -1 },
+        { origin: "ai-apply" },
+        { caller: "mcp" },
+      ]) {
+        expect(
+          (await send(op, { ...attachment, attachRequestId: "r", ...invalid }))
+            .ok,
+        ).toBe(false);
+      }
+    }
+    expect((await send("detach", attachment)).ok).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect((await send("create", { plan })).ok).toBe(true);
+    expect(
+      (await send("create", { plan: { ...plan, afterNodeId: "s" } })).ok,
+    ).toBe(true);
+    expect(
+      (
+        await send("update", {
+          plan: { ...plan, afterNodeId: null },
+          baseVersion: 0,
+        })
+      ).ok,
+    ).toBe(true);
+    expect((await send("delete", { id: "p", baseVersion: 1 })).ok).toBe(true);
+    expect((await send("attach", attachment)).ok).toBe(true);
+    expect(
+      (await send("detach", { ...attachment, attachRequestId: "r" })).ok,
+    ).toBe(true);
+    expect(write).toHaveBeenCalledTimes(6);
+    expect(
+      await dispatchInvoke(
+        "plot_thread_plan_list",
+        { projectId: "p1" },
+        { backend: null, shell: noShell },
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} plot_thread_plan_list`,
+    });
+  });
+
   it("plot_thread_branch_create: typed payload を native adapter へ渡し行を parse する", async () => {
     const { backend, calls } = fakeBackend();
     const payload = {
@@ -11649,6 +11997,52 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       },
     });
   });
+
+  it.each(["delete", "discard", "reanchor", "reinsert"])(
+    "foreshadow_resolve_orphan は action %s を native へ渡す",
+    async (action) => {
+      const { backend, calls } = fakeBackend();
+      const payload = {
+        ...mutationIdentity("foreshadow-orphan-action"),
+        setupId: "su1",
+        baseVersion: 0,
+        action,
+      };
+      const env = await dispatchInvoke(
+        "foreshadow_resolve_orphan",
+        { payload },
+        { backend, shell: noShell },
+      );
+      expect(env.ok).toBe(true);
+      expect(calls).toEqual([
+        { method: "foreshadowResolveOrphan", args: [payload] },
+      ]);
+    },
+  );
+
+  it.each([undefined, "", "Discard", "remove"])(
+    "foreshadow_resolve_orphan は知らない action（%s）を断る",
+    async (action) => {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "foreshadow_resolve_orphan",
+        {
+          payload: {
+            ...mutationIdentity("foreshadow-orphan-action"),
+            setupId: "su1",
+            baseVersion: 0,
+            action,
+          },
+        },
+        { backend, shell: noShell },
+      );
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("action"),
+      });
+      expect(calls).toEqual([]);
+    },
+  );
 
   it("foreshadow_save_anchors_for_scene: sceneId+setups+payoffs+docContentSize(number) を写像", async () => {
     const { backend, calls } = fakeBackend();
@@ -14015,6 +14409,45 @@ describe("AI チャットコマンド", () => {
     expect(secrets.resolveApiKeyForRequest).not.toHaveBeenCalled();
     expect(calls.some((call) => call.method === "sendChatMessage")).toBe(false);
   });
+
+  it.each([
+    ["変更なし", "https://example.org/a", true],
+    ["同じ ID の別の URL", "https://example.org/b", false],
+    ["不正な照合値", 123, false],
+  ] as const)(
+    "send_chat_message は題名の接続先をキー解決前に照合する（%s）",
+    async (_, expectedOpenaiCompatibleBaseUrl, allowed) => {
+      const settings = {
+        provider: "openai",
+        openaiCompatibleEndpoints: [
+          { id: "saved", label: "A", baseUrl: "https://example.org/a" },
+        ],
+      };
+      const { backend, calls } = fakeBackend({
+        getAiSettings: vi.fn().mockResolvedValue(JSON.stringify(settings)),
+      });
+      const secrets = fakeSecrets("sk-compat");
+      const result = await dispatchInvoke(
+        "send_chat_message",
+        {
+          messages: [{ role: "user", content: "title" }],
+          provider: "openai-compatible",
+          model: "local-model",
+          endpointId: "saved",
+          expectedOpenaiCompatibleBaseUrl,
+          auditContext: nativeAiAuditContext,
+        },
+        { backend, shell: noShell, secrets },
+      );
+      expect(result.ok).toBe(allowed);
+      expect(secrets.resolveApiKeyForRequest).toHaveBeenCalledTimes(
+        Number(allowed),
+      );
+      expect(calls.filter((c) => c.method === "sendChatMessage")).toHaveLength(
+        Number(allowed),
+      );
+    },
+  );
 
   it("send_chat_message keeps a known explicit endpoint and preserves no-override compatibility", async () => {
     const settings = {

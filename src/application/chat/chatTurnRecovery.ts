@@ -1,4 +1,7 @@
 import { advanceActiveLifecycleTransition } from "@/application/lifecycle/lifecycleTrace";
+import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
+import { CLI_INPUT_RETURNED } from "./chatMessageMetadata";
+import { mentionedScenesMetadata, settleReplyRow } from "./chatTurnUserRow";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
@@ -14,9 +17,11 @@ import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatState } from "./chatStoreTypes";
 import {
   parseMetadataRecord,
+  replacesOriginalReply,
   type AssistantRowReservation,
 } from "./chatAssistantRowReservation";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import type { SessionTitleRoute } from "@/features/chat/chatContentGeneration";
 import type { LayerBreakdown } from "@/features/chat/contextBuilder";
 import type { TurnControl } from "@/features/chat/turn/turnCoordinator";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
@@ -26,9 +31,12 @@ import type {
   InputTokenEstimatorFamily,
   InputTokenRouteSnapshot,
 } from "@/features/ai-usage/inputTokenDrift";
-import { useAiSettingsStore } from "@/features/chat/store";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
-import { isFinalizingWord, terminalWordForStop } from "./agentRunTerminalWord";
+import {
+  failureWord,
+  isFinalizingWord,
+  terminalWordForStop,
+} from "./agentRunTerminalWord";
 import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 import {
   AGENT_RUN_NOTIFY_ENABLED,
@@ -43,6 +51,12 @@ import {
 type ChatApi = typeof import("@/features/chat/chatApi");
 type FinalizingWord = Parameters<AgentRunTurnHooks["finalizing"]>[0];
 type ClosingWord = Parameters<AgentRunTurnHooks["closed"]>[0];
+type FailedTurnResult = "skipped" | "saved" | "pending";
+type FailedAgent = {
+  assistantRow: AssistantRowReservation;
+  model: string;
+  resume?: { hasToolCalls: boolean; onSaved: (reply: ChatMessage) => void };
+};
 type CompletedTurn = {
   retry: () => Promise<void>;
   sessionId: string;
@@ -168,9 +182,11 @@ export function createTurnRecovery(input: {
   isCurrentTurn: () => boolean;
   isAborted: () => boolean;
   transportStarted: () => boolean;
+  control?: TurnControl;
+  regeneration?: { keptCreatedAt: string | null } | null;
   isAgentPath: boolean;
-  mastraTurn?: boolean;
-  viewSwitchedSinceStart?: () => boolean;
+  mastraInBackground?: () => boolean;
+  titleRoute?: SessionTitleRoute | null;
   transport: string | null;
   getSessionId: () => string | null;
   chatScope: ChatState["chatScope"];
@@ -214,6 +230,8 @@ export function createTurnRecovery(input: {
     hasToolCalls?: boolean;
     hasMastraToolCalls?: boolean;
     outputTruncated: boolean;
+    /** 回が最後まで正常に終わった時だけ true。再生成の元の返答を置き換えてよいかの条件。 */
+    completedNormally: boolean;
     terminalWord?: ClosingWord;
     mastraWord?: ClosingWord;
     memorySaved?: boolean;
@@ -246,6 +264,11 @@ export function createTurnRecovery(input: {
     canPersist: () => boolean;
     showReply: (message: ChatMessage) => void;
   }) => Promise<void>;
+  preserveFailedTurn: (
+    error: unknown,
+    failure: string,
+    agent?: FailedAgent,
+  ) => Promise<FailedTurnResult>;
   preserveFailedAnchoredTurn: (
     error: unknown,
     current?: ReturnType<ChatStoreActionPorts["get"]>,
@@ -432,6 +455,154 @@ export function createTurnRecovery(input: {
     );
   };
 
+  const writable = () =>
+    input.isCapturedWorkspaceCurrent() &&
+    input.isCapturedProjectCurrent() &&
+    !input.isAiFeatureBlockedByPolicy("chat") &&
+    !input.isWriteRestrictedByLicense();
+  const canPreserve = () =>
+    input.transportStarted() &&
+    !input.isAborted() &&
+    input.isCurrentTurn() &&
+    writable() &&
+    canScheduleQuiescenceMutation();
+
+  // pending は保存待ちの通知済み。送信失敗の通知と重ねない。
+  const preserveFailedTurn = async (
+    error: unknown,
+    failure: string,
+    agent?: FailedAgent,
+  ): Promise<FailedTurnResult> => {
+    const sessionId = input.getSessionId();
+    const rows = input.control?.rows;
+    if (error instanceof ChatTurnPersistenceError) return "skipped";
+    if (
+      !sessionId ||
+      !canPreserve() ||
+      (agent && failureWord(error) === "abandoned") ||
+      parseMetadataRecord(rows?.user.metadata).runtime_error ===
+        CLI_INPUT_RETURNED
+    ) {
+      // 保存に進まない回も、予約済みの行を確定して閉じる。再開は呼び手が閉じる。
+      if (agent && !agent.resume)
+        await agent.assistantRow.finalizeAfterFailure(
+          error,
+          failure,
+          agent.model,
+          agentRun,
+        );
+      return "skipped";
+    }
+
+    const userMetadata =
+      userMessage.metadata ?? mentionedScenesMetadata(input.options);
+    const reply = rows?.assistant ?? input.assistantMessage;
+    const text = agent ? reply.content : input.getObservedResponseText();
+    const reserved = agent?.assistantRow.reserved;
+    const regeneration = reserved ? null : input.regeneration;
+    const failedAssistant =
+      text || reserved || agent?.resume?.hasToolCalls
+        ? {
+            ...reply,
+            sessionId,
+            content: text,
+            model: agent?.model ?? input.routeModel ?? input.model ?? null,
+            metadata: JSON.stringify({
+              ...parseMetadataRecord(reply.metadata),
+              runtime_error: failure,
+            }),
+            createdAt: regeneration
+              ? (regeneration.keptCreatedAt ?? new Date().toISOString())
+              : reply.createdAt,
+          }
+        : undefined;
+    if (input.control)
+      runtime.coordinator.transition(input.control, "persisting");
+    if (failedAssistant && rows) {
+      rows.assistant = failedAssistant;
+      input.set((state) => {
+        const messages = state.messages.map((row) =>
+          row.id === reply.id ? failedAssistant : row,
+        );
+        return {
+          messages: regeneration
+            ? settleReplyRow(messages, reply.id, failedAssistant.createdAt)
+            : messages,
+        };
+      });
+    }
+    // 登録済みの保存は、完了した回と同じく静止時や設定の変更後にも流す。
+    // 書込み先の作品と作業場は、各行の直前に照合する。
+    const assertSameTarget = () => {
+      if (
+        !input.isCapturedWorkspaceCurrent() ||
+        !input.isCapturedProjectCurrent() ||
+        !canScheduleQuiescenceMutation({ preexistingDraft: true })
+      )
+        throw new Error(
+          input.i18next.t("chat.pendingCompletedTurnPersistence"),
+        );
+    };
+    const retry = createRetryableCompletedTurnPersistence({
+      persistUser: async () => {
+        // 再開は DB の行を確かめ済み。作り直しは chatApi が行の有無を確かめる。
+        if (agent?.resume && input.userMessageAlreadySaved) return;
+        assertSameTarget();
+        await chatApi.addMessage(sessionId, "user", content, {
+          id: userMessage.id,
+          createdAt: userMessage.createdAt,
+          recordTimelapse: false,
+          ...(userMetadata ? { metadata: userMetadata } : {}),
+        });
+      },
+      persistAssistant: async () => {
+        if (!failedAssistant) return;
+        assertSameTarget();
+        const extra = {
+          model: failedAssistant.model || undefined,
+          metadata: failedAssistant.metadata,
+        };
+        if (agent) {
+          // 予約の確定も同じ再試行に含め、書込みの失敗を呼び手へ返す。
+          const saved = await agent.assistantRow.persist(sessionId, text, {
+            ...extra,
+            ...(regeneration ? { settledAt: failedAssistant.createdAt } : {}),
+          });
+          agent.resume?.onSaved(saved);
+        } else {
+          await chatApi.addMessage(sessionId, "assistant", text, {
+            ...extra,
+            id: failedAssistant.id,
+            createdAt: failedAssistant.createdAt,
+            recordTimelapse: false,
+          });
+        }
+      },
+    });
+    try {
+      await persistCompletedTurn({
+        retry,
+        sessionId,
+        ...(userMetadata ? { userMetadata } : {}),
+        ...(failedAssistant ? { assistantMessage: failedAssistant } : {}),
+        ...(text ? {} : { recordAssistantTimelapse: false as const }),
+        // 再開印は、返答の書込みが完了してから閉じる通知で外す。
+        ...(agent ? { closedWord: failureWord(error) } : {}),
+      });
+      return "saved";
+    } catch (persistenceError) {
+      input.debugLog.error(
+        "ChatStore",
+        "preserve failed turn",
+        input.errorDetail(persistenceError),
+      );
+      input.toast.error(
+        input.i18next.t("chat.pendingCompletedTurnPersistence"),
+      );
+      return "pending";
+    }
+  };
+
   const preserveFailedAnchoredTurn = async (
     error: unknown,
     current = get(),
@@ -441,9 +612,6 @@ export function createTurnRecovery(input: {
       input.chatScope === "codex" ||
       input.chatScope === "snippet";
     if (
-      !input.transportStarted() ||
-      input.isAborted() ||
-      !input.isCurrentTurn() ||
       input.isAgentPath ||
       input.transport !== "http" ||
       !input.getSessionId() ||
@@ -453,13 +621,9 @@ export function createTurnRecovery(input: {
       current.scopeAnchorId === null ||
       current.scopeAnchorId === input.scopeAnchorId ||
       current.activeProjectId !== projectId ||
-      !input.isCapturedWorkspaceCurrent() ||
-      !input.isCapturedProjectCurrent() ||
-      input.isAiFeatureBlockedByPolicy("chat") ||
-      input.isWriteRestrictedByLicense()
-    ) {
+      !canPreserve()
+    )
       return false;
-    }
 
     if (error instanceof ChatTurnPersistenceError) {
       input.toast.error(
@@ -467,70 +631,10 @@ export function createTurnRecovery(input: {
       );
       return true;
     }
-
     const { kind, msg, fixed } = input.chatFailure(error);
     const failureMessage = fixed ?? msg;
-    const userMetadata =
-      input.options?.mentionedSceneIds &&
-      input.options.mentionedSceneIds.length > 0
-        ? JSON.stringify({
-            mentioned_scene_ids: input.options.mentionedSceneIds,
-          })
-        : undefined;
-    const failedAssistant = input.getObservedResponseText()
-      ? {
-          ...input.assistantMessage,
-          sessionId: input.getSessionId()!,
-          content: input.getObservedResponseText(),
-          model: input.routeModel ?? input.model ?? null,
-          metadata: JSON.stringify({ runtime_error: failureMessage }),
-        }
-      : undefined;
-    const retry = createRetryableCompletedTurnPersistence({
-      persistUser: async () => {
-        await chatApi.addMessage(input.getSessionId()!, "user", content, {
-          id: userMessage.id,
-          createdAt: userMessage.createdAt,
-          recordTimelapse: false,
-          ...(userMetadata ? { metadata: userMetadata } : {}),
-        });
-      },
-      ...(failedAssistant
-        ? {
-            persistAssistant: async () => {
-              await chatApi.addMessage(
-                input.getSessionId()!,
-                "assistant",
-                failedAssistant.content,
-                {
-                  id: failedAssistant.id,
-                  model: failedAssistant.model ?? undefined,
-                  metadata: failedAssistant.metadata ?? undefined,
-                  createdAt: failedAssistant.createdAt,
-                  recordTimelapse: false,
-                },
-              );
-            },
-          }
-        : {}),
-    });
-    try {
-      await persistCompletedTurn({
-        retry,
-        sessionId: input.getSessionId()!,
-        ...(userMetadata ? { userMetadata } : {}),
-        ...(failedAssistant ? { assistantMessage: failedAssistant } : {}),
-      });
-    } catch (persistenceError) {
-      input.debugLog.error(
-        "ChatStore",
-        "preserve failed anchored turn",
-        input.errorDetail(persistenceError),
-      );
-      input.toast.error(
-        input.i18next.t("chat.pendingCompletedTurnPersistence"),
-      );
-    }
+    if ((await preserveFailedTurn(error, failureMessage)) === "pending")
+      return true;
 
     if (fixed || kind === "context") {
       input.toast.error(failureMessage);
@@ -657,6 +761,17 @@ export function createTurnRecovery(input: {
           }
         : undefined;
     args.turnCoordinator.transition(args.sendControl, "persisting");
+    // 置き換えの判定は replacesOriginalReply（途中切れ・停止・上限で同じ）。
+    // 時刻は保存の再試行で変えないよう、再試行の外で一度だけ決める。
+    const replacesOriginal = replacesOriginalReply({
+      reserved: args.assistantRow.reserved,
+      normalEnd: false,
+      hasBody: Boolean(latestAssistant.content),
+      approvalTimedOut,
+    });
+    const settledAt = replacesOriginal
+      ? undefined
+      : args.assistantRow.keptCreatedAt();
     const retry = createRetryableCompletedTurnPersistence({
       persistUser: async () => {
         if (!sessionId) return;
@@ -695,10 +810,10 @@ export function createTurnRecovery(input: {
                 {
                   model: args.getModel() || undefined,
                   metadata: persistedMetadata,
+                  ...(settledAt ? { settledAt } : {}),
                 },
               );
-              // 満了の理由だけを残すときは元の返答を保つ。
-              if (hasReplacement) await args.commitAssistantReplacement();
+              if (replacesOriginal) await args.commitAssistantReplacement();
             },
           }
         : {}),
@@ -783,16 +898,27 @@ export function createTurnRecovery(input: {
           ),
         }));
       }
-      // 書込みの記録だけで新しく作る行は、再生成前の返答を置き換えない。
-      const replacesAssistant =
-        turn.lastMessage?.content ||
-        turn.assistantRow.reserved ||
-        turn.hasToolCalls ||
-        turn.outputTruncated;
+      // 再生成の元の返答の置き換えは replacesOriginalReply で決める（書き込み tool の出典行がある回は終わり方によらず置き換える）。
+      const replacesAssistant = replacesOriginalReply({
+        reserved: turn.assistantRow.reserved,
+        normalEnd: turn.completedNormally,
+        hasBody:
+          Boolean(turn.lastMessage?.content) || Boolean(turn.hasToolCalls),
+      });
+      // 作り直しの元の返答を残す行（途中で切れた・停止した）は、予約の時の並びで決めた時刻にする。
+      // 作り直しでない回は予約の側で元の時刻のまま保存する（regeneratesReply）。
+      const settledAt = replacesAssistant
+        ? undefined
+        : turn.assistantRow.keptCreatedAt();
       const savesAssistant =
         turn.sessionId &&
         turn.lastMessage?.role === "assistant" &&
-        (replacesAssistant || turn.hasMastraToolCalls || writeOnly);
+        (turn.lastMessage?.content ||
+          turn.assistantRow.reserved ||
+          turn.hasToolCalls ||
+          turn.outputTruncated ||
+          turn.hasMastraToolCalls ||
+          writeOnly);
       const persistRows = shouldPersistChatTurnInRenderer(turn.memorySaved);
       const retry = createRetryableCompletedTurnPersistence({
         persistUser: async () => {
@@ -835,6 +961,7 @@ export function createTurnRecovery(input: {
                     tokensIn: turn.agentTokensIn ?? undefined,
                     tokensOut: turn.agentTokensOut ?? undefined,
                     metadata,
+                    ...(settledAt ? { settledAt } : {}),
                   },
                 );
               },
@@ -917,24 +1044,20 @@ export function createTurnRecovery(input: {
         (session) => session.id === turn.sessionId,
       );
       // Mastra の回が裏で完了した時は、題名を付けない（master と同じ。AI への送信を増やさない）。
-      const mastraInBackground =
-        input.mastraTurn === true &&
-        (input.viewSwitchedSinceStart?.() ?? false);
       if (
         turn.generateTitle === false ||
-        mastraInBackground ||
+        input.mastraInBackground?.() ||
         !firstAgentResponse ||
         currentSession?.titleManual !== 0 ||
         hasManualSessionTitleInStore(turn.sessionId)
       ) {
         return;
       }
-      const titleModel = useAiSettingsStore.getState().settings?.model ?? "";
       const titleGeneration = chatApi
         .generateSessionTitle(
           content,
           turn.lastMessage.content,
-          titleModel,
+          input.titleRoute ?? null,
           turn.titleLanguage,
           projectId,
         )
@@ -975,6 +1098,7 @@ export function createTurnRecovery(input: {
     },
 
     persistCompletedTurn,
+    preserveFailedTurn,
     preserveFailedAnchoredTurn,
     hasManualSessionTitleInStore,
     hasManualSessionTitle,

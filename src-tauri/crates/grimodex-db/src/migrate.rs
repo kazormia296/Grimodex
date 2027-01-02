@@ -15,6 +15,40 @@ use super::Database;
 
 mod identity_correction_v53;
 
+pub(crate) const LEGACY_DUPLICATE_TAG: &str = "#dup:";
+
+// 公開版の表と構造スナップショットは、同じ列順で自然キーを補う。
+// 同じ組の行は消さずに残し、2 件目からは接尾辞を付けてキーを一意に保つ。
+pub(crate) fn legacy_semantic_key_columns(table: &str) -> Option<&'static [&'static str]> {
+    match table {
+        "plot_thread_scene_links" => Some(&["thread_id", "node_id", "phase_type"]),
+        "plot_thread_branches" => Some(&["from_thread_id", "to_thread_id", "at_node_id", "kind"]),
+        "foreshadow_setups" => Some(&["foreshadow_id", "scene_id", "from_pos", "to_pos"]),
+        _ => None,
+    }
+}
+
+fn backfill_legacy_semantic_keys(conn: &Connection, table: &str) -> anyhow::Result<()> {
+    let columns =
+        legacy_semantic_key_columns(table).context("unknown legacy semantic key table")?;
+    let natural_key = columns.join(" || '|' || ");
+    conn.execute_batch(&format!(
+        "UPDATE {table}
+            SET semantic_key = {natural_key}
+          WHERE semantic_key = '' OR semantic_key IS NULL;
+         UPDATE {table}
+            SET semantic_key = semantic_key || '{LEGACY_DUPLICATE_TAG}' || id
+          WHERE id IN (
+            SELECT id FROM {table} a
+             WHERE EXISTS (
+               SELECT 1 FROM {table} b
+                WHERE b.semantic_key = a.semantic_key AND b.rowid < a.rowid
+             )
+          );"
+    ))?;
+    Ok(())
+}
+
 enum ConvergedPreviousFinalize {
     Finalized,
     Busy,
@@ -523,6 +557,16 @@ impl Database {
                 "discarded run cleanup deferred"
             );
         }
+        if let Err(error) = self.try_discard_stale_summaries() {
+            tracing::warn!(
+                reason = crate::agent_runs::cleanup_failure_kind(&error),
+                "stale chat summary cleanup deferred"
+            );
+        }
+    }
+
+    fn try_discard_stale_summaries(&self) -> anyhow::Result<()> {
+        crate::chat_observations::discard_stale_summaries(&mut *self.lock_conn()?)
     }
 
     fn try_retry_discarded_messages(&self) -> anyhow::Result<()> {
@@ -3221,36 +3265,10 @@ impl Database {
             "semantic_key",
             "TEXT NOT NULL DEFAULT ''",
         )?;
-        // Backfill semantic keys. Duplicate groups get `#dup:{id}` suffix so we
-        // never delete legacy rows while keeping keys unique for new writers.
+        backfill_legacy_semantic_keys(&conn, "plot_thread_scene_links")?;
+        backfill_legacy_semantic_keys(&conn, "plot_thread_branches")?;
         conn.execute_batch(
-            "UPDATE plot_thread_scene_links
-                SET semantic_key = thread_id || '|' || node_id || '|' || phase_type
-              WHERE semantic_key = '' OR semantic_key IS NULL;
-             UPDATE plot_thread_scene_links
-                SET semantic_key = semantic_key || '#dup:' || id
-              WHERE id IN (
-                SELECT id FROM plot_thread_scene_links a
-                 WHERE EXISTS (
-                   SELECT 1 FROM plot_thread_scene_links b
-                    WHERE b.semantic_key = a.semantic_key
-                      AND b.rowid < a.rowid
-                 )
-              );
-             UPDATE plot_thread_branches
-                SET semantic_key = from_thread_id || '|' || to_thread_id || '|' || at_node_id || '|' || kind
-              WHERE semantic_key = '' OR semantic_key IS NULL;
-             UPDATE plot_thread_branches
-                SET semantic_key = semantic_key || '#dup:' || id
-              WHERE id IN (
-                SELECT id FROM plot_thread_branches a
-                 WHERE EXISTS (
-                   SELECT 1 FROM plot_thread_branches b
-                    WHERE b.semantic_key = a.semantic_key
-                      AND b.rowid < a.rowid
-                 )
-              );
-             CREATE INDEX IF NOT EXISTS idx_plot_thread_links_semantic_key
+            "CREATE INDEX IF NOT EXISTS idx_plot_thread_links_semantic_key
                 ON plot_thread_scene_links(semantic_key);
              CREATE INDEX IF NOT EXISTS idx_plot_thread_branches_semantic_key
                 ON plot_thread_branches(semantic_key);
@@ -3311,21 +3329,9 @@ impl Database {
 
             UPDATE foreshadow_setups
                SET role = 'unspecified'
-             WHERE role IS NULL OR role = '';
-            UPDATE foreshadow_setups
-               SET semantic_key = foreshadow_id || '|' || scene_id || '|' || from_pos || '|' || to_pos
-             WHERE semantic_key IS NULL OR semantic_key = '';
-            UPDATE foreshadow_setups
-               SET semantic_key = semantic_key || '#dup:' || id
-             WHERE id IN (
-                SELECT id FROM foreshadow_setups a
-                 WHERE EXISTS (
-                    SELECT 1 FROM foreshadow_setups b
-                     WHERE b.semantic_key = a.semantic_key
-                       AND b.rowid < a.rowid
-                 )
-             );",
+             WHERE role IS NULL OR role = '';",
         )?;
+        backfill_legacy_semantic_keys(&conn, "foreshadow_setups")?;
         // 回収の子表は版 14 で導入した。親からの補完はそれより前の版に限る。
         if current < 14 {
             conn.execute_batch(

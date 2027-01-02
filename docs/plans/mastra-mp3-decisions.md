@@ -54,7 +54,7 @@
 
 ### DR-MP3-4 IPC の形（決定＋技術判断）
 
-- 決定：IPC は **開始と取消の 2 本**。progress event は MP-4／5。Stop は **今と同じ強さ**（step 間で止める。送信中の provider 呼出しの途中で切らない）。
+- 決定：IPC は **開始と取消の 2 本**。progress event は MP-4／5。Stop は **今と同じ強さ**（step 間で止める。送信中の provider 呼出しの途中で切らない）。送信中の停止は [DR-MP4C2-9](mastra-mp4c2-decisions.md) で改めた（送信を切る）。
 - 技術判断：
   - handler は shell 経路（`SHELL_COMMAND_NAMES`）。`ipc.ts` の変更は gate 閉の 1 行と workspace の hook だけ、と書いたが、実装はこれより広い（第 5 節 5-6 に実際の差分）。
   - gate が閉なら `ok:true` の typed refusal（`gate-closed`）を返す。refusal の閉集合は `gate-closed`／`restricted`／`unsupported`／`busy`／`sender-refused`／`invalid`。
@@ -86,7 +86,7 @@
 
 | 原因 | abort する者 | 待つもの（枠） | terminal の書き手・時機・形 | 遅れた Native の settle |
 |---|---|---|---|---|
-| user-stop（renderer の cancel） | owner（`user-stop`）。次の step を始めない | turn の自然な終端（枠なし。送信中の呼出しは切らない＝今の Stop と同じ強さ） | adapter が通常の complete／fail。取消しだけなら `execution.cancelled` | 捨てるものは無い（通常の終端） |
+| user-stop（renderer の cancel） | owner（`user-stop`）。次の step を始めない | turn の自然な終端（枠なし。送信中の呼出しは [DR-MP4C2-9](mastra-mp4c2-decisions.md) に従って切る） | adapter が通常の complete／fail。取消しだけなら `execution.cancelled` | 捨てるものは無い（通常の終端） |
 | restricted（profile の切替） | owner が participant の quiesce の中で admission を閉じ、reserved 中に `forced` | owner 自身の settle と terminal の書込み（30 秒の枠。Native の send は待たない） | owner が quiesce の中で ambiguous の terminal。quiesce（stage 3）は Native の commit（stage 4〜5）より前なので、この時点ではまだ restricted ではなく append は通る（restricted になった後も `ai_audit_append_batch` が通ることは `profileEgress.ts` の `INTERNAL_COMMANDS` で別に成り立つ）。書けなければ quiesce は unavailable を返す（既存の経路） | 捨てる。Native の cancel（stage 5）で send は速やかに reject し、permit も落ちる |
 | workspace 切替 | owner の lease（`ipc.ts` の lease 列）。切替の分岐の先頭で同期 abort | lease の取得に main 側の時間 bound。Native の open の**前**に terminal を書き終える | owner が**旧 workspace に** ambiguous の terminal（切替後は旧 workspace へ書けないので前に書く） | 捨てる。send は旧 workspace の pin に束縛され、新 workspace へ書かない |
 | quit | finalizer（dispose と complete の両方の `shutdown()`） | `T_quit`＝5 秒（暫定。30 秒の予算の内側）。有界・冪等・非 reject | owner が bound 内で ambiguous の terminal。書けなければ start-only のまま残る（**回収なし**。DR-MP3-10） | 捨てる（process が終わる） |
@@ -331,7 +331,7 @@ DR-MP3-4 は「`ipc.ts` の変更は gate 閉の 1 行と workspace の hook だ
 | 成功 | `{status:"completed", turnId, executionId, response}`（response は adapter の send が受けた生の応答。Mastra の text は使わない） | complete（`execution.succeeded`） |
 | provider・adapter の失敗 | `ok:false`（原因の message。adapter の固定文ではなく origin の message。legacy の失敗と同じ見え方） | fail（`execution.failed`。adapter の error は kind を `agentErrorKind` に残す） |
 | user-stop（Native の send の前。dispatch の行の前でも後でもよい） | `ok:false` `MASTRA_AGENT_TURN_CANCELLED` | `execution.cancelled`（ambiguous の印なし。Native に送っていないので結果は既知。dispatch の行が既にある場合もある） |
-| user-stop（Native の send の後） | 通常の完了（送信中の呼出しは切らない＝今の Stop と同じ強さ） | complete |
+| user-stop（Native の send の後） | [DR-MP4C2-9](mastra-mp4c2-decisions.md) に従う（送信を切る） | 届いた物に応じて `execution.cancelled`／`execution.failed`／complete |
 | forced（restricted／workspace-switch／quit／sender-gone） | `ok:false` `MASTRA_AGENT_TURN_ABORTED: <原因>`（Native の settle を待たず先に返す） | ambiguous の `execution.failed`（1 回） |
 | runtime の load の失敗 | `ok:false`（load の error の message）。行は 0、次の start は新しい load | なし |
 | 拒否 | typed refusal（`ok:true`） | なし |

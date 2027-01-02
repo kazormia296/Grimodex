@@ -7,6 +7,7 @@ import {
   finalizeChatTurnPayload,
   TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
 } from "@/application/chat/chatTurnPayload";
+import { isCodexContextReadError } from "@/features/chat/context/codexContextReadError";
 import * as planner from "@/features/chat/context/prepareTurn";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as paths from "@/features/chat/relationPath/checkRelationPathForChat";
@@ -38,6 +39,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import type { EventRow } from "@/features/chronicle/api";
@@ -61,7 +63,9 @@ import {
   type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
+import type { ChatSummary } from "@/features/chat/chatTypes";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { serializeSceneWrite } from "@/features/tree/pendingSceneWrites";
 
 const m = vi.hoisted(() => ({
   getProjectCalendar: vi.fn(),
@@ -70,6 +74,9 @@ const m = vi.hoisted(() => ({
   listEvents: vi.fn(),
   listSceneEventsForProject: vi.fn(),
   listCodexIdsHiddenFromAi: vi.fn(),
+  readCodexNames: vi.fn(),
+  visibleCodexForAi: vi.fn(),
+  semanticRecall: vi.fn(async () => []),
   enabled: false,
   figures: false,
   pages: false,
@@ -78,10 +85,12 @@ const m = vi.hoisted(() => ({
   tools: null as { name: string }[] | null,
   latest: vi.fn(),
   closed: vi.fn(),
+  summaries: vi.fn(async (): Promise<ChatSummary[]> => []),
   treeNode: vi.fn(),
   listNodes: vi.fn(),
   listAllNodes: vi.fn(),
   sceneContent: vi.fn(),
+  sceneContents: vi.fn(async () => new Map<string, string>()),
   scenesFull: vi.fn(),
   entries: vi.fn(),
   snapshot: vi.fn(),
@@ -110,12 +119,21 @@ vi.mock("@/features/chronicle/api", async (importOriginal) => ({
 }));
 
 vi.mock(
+  "@/../electron/shared/readDomain/core/chronicleReaders",
+  async (original) => ({
+    ...(await original()),
+    readCodexNames: m.readCodexNames,
+  }),
+);
+
+vi.mock(
   "@/features/codex/context/codexHiddenFromAi",
   async (importOriginal) => ({
     ...(await importOriginal<
       typeof import("@/features/codex/context/codexHiddenFromAi")
     >()),
     listCodexIdsHiddenFromAi: m.listCodexIdsHiddenFromAi,
+    visibleCodexForAi: m.visibleCodexForAi,
     listResumeLatestHiddenIds: m.latest,
   }),
 );
@@ -152,7 +170,7 @@ vi.mock("@/features/tree/api", async (original) => ({
   listNodes: m.listNodes,
   listAllNodes: m.listAllNodes,
   loadSceneContent: m.sceneContent,
-  loadSceneContents: async () => new Map(),
+  loadSceneContents: m.sceneContents,
   loadScenesFull: m.scenesFull,
 }));
 vi.mock("@/features/project/contextAtoms", async (original) => ({
@@ -214,11 +232,11 @@ vi.mock("@/features/chat/chatApi", async (original) => ({
   listPinnedCodexEntries: m.pinned,
   listPinnedSnippetEntries: async () => [],
   listPinnedStickyEntries: async () => [],
-  listSummaries: async () => [],
+  listSummaries: m.summaries,
 }));
 vi.mock("@/features/chat/semanticRecall", async (original) => ({
   ...(await original()),
-  fetchSemanticRecall: async () => [],
+  fetchSemanticRecall: m.semanticRecall,
 }));
 
 import {
@@ -274,6 +292,10 @@ function setChronicleRows(events: EventRow[]) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  m.snapshot.mockReset().mockImplementation(async () => ({
+    entries: await m.entries(),
+    phases: await m.phases(),
+  }));
   setChronicleRows([event()]);
   m.listCodexIdsHiddenFromAi.mockResolvedValue(new Set());
 });
@@ -690,10 +712,6 @@ describe("最初の送信に採択された Codex の露出", () => {
     m.treeNode.mockResolvedValue(scene);
     m.sceneContent.mockResolvedValue(prosemirror("原稿。"));
     m.scenesFull.mockResolvedValue(new Map());
-    m.snapshot.mockReset().mockImplementation(async () => ({
-      entries: await m.entries(),
-      phases: await m.phases(),
-    }));
     for (const mock of [
       m.listNodes,
       m.entries,
@@ -2379,6 +2397,40 @@ describe("最初の送信に採択された Codex の露出", () => {
     },
   );
 
+  it.each(["scene", "folder"] as const)(
+    "%s の本文で通常の名前とルビの親文字を言及として検出し、読みは拾わない",
+    async (scope) => {
+      m.entries.mockResolvedValue([
+        codex("plain", "玲奈"),
+        codex("ruby", "朱音"),
+        codex("reading", "あかね"),
+      ]);
+      const body = JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "玲奈と" },
+              { type: "ruby", attrs: { base: "朱音", annotation: "あかね" } },
+            ],
+          },
+        ],
+      });
+      if (scope === "scene") m.sceneContent.mockResolvedValueOnce(body);
+      else m.sceneContents.mockResolvedValueOnce(new Map([[earlier.id, body]]));
+      const result = await prepare({
+        chatScope: scope,
+        effectiveSceneId: scope === "scene" ? scene.id : null,
+        scopeAnchorId: scope === "folder" ? folder.id : null,
+      });
+      expect(result.detectedEntries.map((entry) => entry.id).sort()).toEqual([
+        "plain",
+        "ruby",
+      ]);
+    },
+  );
+
   it("言及・pin・常時・直下子を版つきで記録し、旗を閉じると送信結果だけ返す", async () => {
     const mention = codex("mention", "海を渡る人");
     const pin = codex("pin", "船を作る人");
@@ -3244,11 +3296,404 @@ describe("ノートの AI コンテキスト設定", () => {
     usePlotThreadStore.setState({ threads: [], links: [] });
   });
 
+  describe("本文の項目の言及", () => {
+    const rows = [
+      codex("pilot", "水緒"),
+      codex("light", "星灯台"),
+      codex("map", "潮見図"),
+      codex("ship", "銀帆号"),
+      codex("closed", "夜の船長", { contextMode: "hidden" }),
+    ];
+    const body = (id: string, text: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              ...[id, "closed", "deleted", "foreign"].map((key) => ({
+                type: "mention",
+                attrs: { id: key, label: "保存した旧名" },
+              })),
+              { type: "text", text },
+            ],
+          },
+        ],
+      });
+    const now = body("pilot", "が帆を張った。");
+    const before = body("light", "が明滅した。");
+    beforeEach(() => {
+      seedTree([], []);
+      m.entries.mockResolvedValue(rows);
+      m.readCodexNames.mockResolvedValue({ rows });
+      m.visibleCodexForAi.mockImplementation(async (ids: string[]) => ({
+        ids: ids.filter((id) => id !== "closed"),
+      }));
+    });
+
+    function checkNames(
+      result: Awaited<ReturnType<typeof prepare>>,
+      sceneId: string | null,
+    ) {
+      expect(systemText(result)).not.toMatch(
+        /夜の船長|保存した旧名|closed|deleted|foreign/,
+      );
+      expect(m.readCodexNames).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        scene.projectId,
+      );
+      expect(m.visibleCodexForAi).toHaveBeenCalledExactlyOnceWith(
+        expect.arrayContaining(["pilot", "light", "closed"]),
+        { projectId: scene.projectId, sceneId },
+      );
+    }
+
+    function hideAfterNameCheck(id: string) {
+      const updated = rows.map((row) =>
+        row.id === id ? { ...row, contextMode: "hidden" } : row,
+      );
+      m.entries.mockImplementation(async () =>
+        m.visibleCodexForAi.mock.calls.length ? updated : rows,
+      );
+    }
+
+    it.each([
+      ["今の場面", "pilot"],
+      ["常時のノート", "light"],
+    ])("%sの本文に出した項目も送信前に確認する", async (_, id) => {
+      const auto = note("auto", "always", { content: before });
+      seedTree([auto], [auto]);
+      m.sceneContent.mockResolvedValue(now);
+      hideAfterNameCheck(id);
+      await expect(prepare()).rejects.toSatisfy(isCodexContextReadError);
+      expect(m.snapshot).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["選んだノート", "指定した他の場面"])(
+      "場面の会話で%sの名前の判定後に除外した項目も再確認する",
+      async (source) => {
+        const selected = note("selected", "suppress", { content: before });
+        const isNote = source === "選んだノート";
+        if (isNote) seedTree([selected], [selected]);
+        else
+          m.sceneContents.mockResolvedValueOnce(
+            new Map([[earlier.id, before]]),
+          );
+        // 索引で読まなかった項目も、本文で使えば再確認が必要。
+        m.entries.mockResolvedValue([]);
+        m.snapshot.mockResolvedValueOnce({
+          entries: [codex("light", "星灯台", { contextMode: "hidden" })],
+          phases: [],
+        });
+        await expect(
+          prepare({ mentionedSceneIds: [isNote ? selected.id : earlier.id] }),
+        ).rejects.toSatisfy(isCodexContextReadError);
+        expect(m.visibleCodexForAi).toHaveBeenCalledOnce();
+      },
+    );
+
+    it("場面なしで指定場面の名前を判定した後、選んだノートを読む間に除外した項目を再確認する", async () => {
+      const selected = note("selected", "suppress", { content: now });
+      seedTree([selected], [selected]);
+      m.sceneContents.mockResolvedValueOnce(new Map([[earlier.id, before]]));
+      m.treeNode.mockImplementationOnce(async () => {
+        m.entries.mockResolvedValue([
+          codex("pilot", "水緒", { contextMode: "hidden" }),
+        ]);
+        return selected;
+      });
+      await expect(
+        prepare({
+          chatScope: "project",
+          effectiveSceneId: null,
+          includeBodies: false,
+          mentionedSceneIds: [earlier.id, selected.id],
+        }),
+      ).rejects.toSatisfy(isCodexContextReadError);
+      expect(m.visibleCodexForAi.mock.invocationCallOrder[0]).toBeLessThan(
+        m.treeNode.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("項目の会話でも、本文の名前は後の公開段階ではなく今の場面で再確認する", async () => {
+      m.phases.mockResolvedValue([
+        {
+          id: "later",
+          entryId: "pilot",
+          anchorNodeId: scene.id,
+          label: "登場",
+          contextModeOverride: "mentioned",
+          summaryOverride: null,
+          contentOverride: null,
+          version: 1,
+          createdAt: "",
+          updatedAt: "",
+        },
+      ]);
+      m.sceneContents.mockResolvedValueOnce(new Map([[scene.id, now]]));
+      hideAfterNameCheck("pilot");
+      await expect(
+        prepare({
+          chatScope: "codex",
+          scopeAnchorId: "light",
+          effectiveSceneId: null,
+          activeSceneId: earlier.id,
+          mentionedSceneIds: [scene.id],
+        }),
+      ).rejects.toSatisfy(isCodexContextReadError);
+      expect(m.snapshot).toHaveBeenCalledOnce();
+    });
+
+    it("場面なしでも指定場面の本文に出した項目を送信前に確認する", async () => {
+      m.sceneContents.mockResolvedValueOnce(new Map([[earlier.id, before]]));
+      hideAfterNameCheck("light");
+      await expect(
+        prepare({
+          chatScope: "project",
+          effectiveSceneId: null,
+          activeSceneId: "",
+          includeBodies: false,
+          mentionedSceneIds: [earlier.id],
+        }),
+      ).rejects.toSatisfy(isCodexContextReadError);
+    });
+
+    it("指定場面がなくても今の場面と常時のノートに別々の名前を出し、未使用の名前は確認に足さない", async () => {
+      const auto = note("auto", "always", { content: before });
+      seedTree([auto], [auto]);
+      m.sceneContent.mockResolvedValue(now);
+      hideAfterNameCheck("ship");
+      const result = await prepare({ mentionedSceneIds: [] });
+      expect(result.prompt).toContain("@水緒が帆を張った。");
+      expect(result.prompt).toContain("@星灯台が明滅した。");
+      checkNames(result, scene.id);
+    });
+
+    it("入力元が今の場面だけなら本文の言及の ID だけを判定する", async () => {
+      m.sceneContent.mockResolvedValue(now);
+      const result = await prepare();
+      expect(result.prompt).toContain("@水緒が帆を張った。");
+      expect(m.visibleCodexForAi).toHaveBeenCalledExactlyOnceWith(
+        ["pilot", "closed", "deleted", "foreign"],
+        { projectId: scene.projectId, sceneId: scene.id },
+      );
+    });
+
+    it.each(["scene", "codex"] as const)(
+      "%s で今の場面の Phase だけが見せる名前を本文に出せる",
+      async (chatScope) => {
+        m.entries.mockResolvedValue(
+          rows.map((row) =>
+            row.id === "pilot" ? { ...row, contextMode: "hidden" } : row,
+          ),
+        );
+        const release: CodexEntryPhase = {
+          id: "release",
+          entryId: "pilot",
+          anchorNodeId: earlier.id,
+          label: "登場",
+          contextModeOverride: "mentioned",
+          summaryOverride: null,
+          contentOverride: null,
+          version: 1,
+          createdAt: "",
+          updatedAt: "",
+        };
+        m.phases.mockResolvedValue([
+          release,
+          {
+            ...release,
+            id: "later",
+            anchorNodeId: scene.id,
+            contextModeOverride: "hidden",
+          },
+        ]);
+        if (chatScope === "scene") m.sceneContent.mockResolvedValue(now);
+        else m.sceneContents.mockResolvedValueOnce(new Map([[scene.id, now]]));
+        const result = await prepare({
+          chatScope,
+          activeSceneId: earlier.id,
+          effectiveSceneId: chatScope === "scene" ? earlier.id : null,
+          scopeAnchorId: chatScope === "codex" ? "light" : null,
+          mentionedSceneIds: chatScope === "codex" ? [scene.id] : [],
+        });
+        expect(result.prompt).toContain("@水緒が帆を張った。");
+        expect(m.visibleCodexForAi).toHaveBeenCalledWith(expect.any(Array), {
+          projectId: scene.projectId,
+          sceneId: earlier.id,
+        });
+      },
+    );
+
+    it("手動のみの名前は本文だけに出し、除外の名前は本文にも設定欄にも出さない", async () => {
+      m.entries.mockResolvedValue([
+        codex("pilot", "水緒", {
+          contextMode: "suppress",
+          summary: "操舵の名手",
+        }),
+        codex("closed", "夜の船長", {
+          contextMode: "hidden",
+          summary: "夜航の名手",
+        }),
+      ]);
+      m.sceneContent.mockResolvedValue(now);
+      const result = await prepare();
+      const line = "@水緒が帆を張った。";
+      expect(result.prompt).toContain(line);
+      expect(systemText(result).replaceAll(line, "")).not.toMatch(
+        /水緒|夜の船長|操舵の名手|夜航の名手|保存した旧名/,
+      );
+      expect(result.detectedEntries).toEqual([]);
+    });
+
+    it("今の場面・指定場面・自動と指定の保存済みノートに同じ判定を使う", async () => {
+      const auto = note("auto", "always", { title: "海図" });
+      const manual = note("manual", "suppress", { title: "船舶" });
+      seedTree(
+        [auto, manual],
+        [
+          { ...auto, content: body("map", "を広げる。") },
+          { ...manual, content: body("ship", "が入港する。") },
+        ],
+      );
+      m.sceneContent.mockResolvedValue(now);
+      m.sceneContents.mockResolvedValueOnce(new Map([[earlier.id, before]]));
+      const result = await prepare({
+        mentionedSceneIds: [earlier.id, manual.id],
+        allowSceneRecallSeedFallback: true,
+        omitUnboundedConversationContext: true,
+      });
+      for (const text of [
+        "@水緒が帆を張った。",
+        "@星灯台が明滅した。",
+        "@潮見図を広げる。",
+        "@銀帆号が入港する。",
+      ])
+        expect(result.prompt).toContain(text);
+      checkNames(result, scene.id);
+      const seed = JSON.stringify(m.semanticRecall.mock.calls);
+      expect(seed).toContain("@水緒");
+      expect(seed).not.toMatch(/夜の船長|保存した旧名/);
+    });
+
+    it.each(["folder", "project"] as const)(
+      "%s の本文だけにある言及も自動検出する",
+      async (chatScope) => {
+        m.sceneContents.mockResolvedValueOnce(
+          new Map([
+            [earlier.id, before],
+            [scene.id, now],
+          ]),
+        );
+        const activeSceneId = chatScope === "folder" ? scene.id : "";
+        const result = await prepare({
+          chatScope,
+          activeSceneId,
+          scopeAnchorId: chatScope === "folder" ? folder.id : null,
+          effectiveSceneId: null,
+        });
+        expect(result.prompt).toContain("@水緒が帆を張った。");
+        expect(result.prompt).toContain("@星灯台が明滅した。");
+        expect(result.detectedEntries.map(({ id }) => id).sort()).toEqual([
+          "light",
+          "pilot",
+        ]);
+        checkNames(result, activeSceneId || null);
+      },
+    );
+
+    it("場面がない時も指定場面と指定ノートをまとめて読む", async () => {
+      const manual = note("manual", "suppress", { content: now });
+      seedTree([manual], [manual]);
+      m.sceneContents.mockResolvedValueOnce(new Map([[earlier.id, before]]));
+      const result = await prepare({
+        chatScope: "project",
+        activeSceneId: "",
+        effectiveSceneId: null,
+        includeBodies: false,
+        mentionedSceneIds: [earlier.id, manual.id],
+      });
+      expect(result.prompt).toContain("@水緒が帆を張った。");
+      expect(result.prompt).toContain("@星灯台が明滅した。");
+      checkNames(result, null);
+    });
+
+    it.each(["名前", "判定"])(
+      "%sを読めない時は旧名にも戻らない",
+      async (reason) => {
+        (reason === "名前"
+          ? m.readCodexNames
+          : m.visibleCodexForAi
+        ).mockRejectedValueOnce(new Error(reason));
+        m.sceneContent.mockResolvedValue(now);
+        const result = await prepare();
+        expect(result.prompt).toContain("が帆を張った。");
+        expect(systemText(result)).not.toMatch(
+          /水緒|夜の船長|保存した旧名|pilot/,
+        );
+        expect(result.detectedEntries).toEqual([]);
+        expect(m.readCodexNames).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("本文に項目の言及が無ければ、名前も判定も読まない", async () => {
+      const auto = note("auto", "always");
+      seedTree([auto], [auto]);
+      m.sceneContents.mockResolvedValueOnce(
+        new Map([[earlier.id, prosemirror("霧の海。")]]),
+      );
+      await prepare({ mentionedSceneIds: [earlier.id] });
+      expect(m.readCodexNames).not.toHaveBeenCalled();
+      expect(m.visibleCodexForAi).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    ["場面", {}],
+    [
+      "作品",
+      {
+        effectiveSceneId: null,
+        activeSceneId: "",
+        chatScope: "project" as const,
+      },
+    ],
+  ])(
+    "%sの会話の要約は 1 回だけ入れ、範囲を絞る再開では読まない",
+    async (_, scope) => {
+      seedTree([], []);
+      m.summaries.mockResolvedValue([
+        {
+          id: "summary-1",
+          sessionId: "session",
+          summary: "保存された要約",
+          sourceMessageIds: ["source-1"],
+          sourceMsgCount: 1,
+          generation: 1,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+      ]);
+      onTestFinished(() => void m.summaries.mockReset().mockResolvedValue([]));
+      const { prompt } = await prepare({ ...scope, sessionId: "session" });
+      expect(prompt.split("保存された要約")).toHaveLength(2);
+
+      m.summaries.mockClear();
+      const bounded = await prepare({
+        ...scope,
+        sessionId: "session",
+        omitUnboundedConversationContext: true,
+      });
+      expect(systemText(bounded)).not.toContain("保存された要約");
+      expect(m.summaries).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ["画面は言及、保存は除外", "mentioned", "hidden"],
     ["画面は除外、保存は言及", "hidden", "mentioned"],
+    ["画面と保存が手動のみ", "suppress", "suppress"],
   ] as const)(
-    "開いているノートは、%s なら題・要旨・意図・時期・本文・未配置ビートを送らない",
+    "開いているノートは、%s なら題・要旨・意図・別名・時期・本文・未配置ビートを送らない",
     async (_label, screenMode, savedMode) => {
       seedTree(
         [note("note", screenMode)],
@@ -3266,6 +3711,136 @@ describe("ノートの AI コンテキスト設定", () => {
       for (const value of NOTE_TEXTS) expect(text).not.toContain(value);
     },
   );
+
+  it.each(["note", scene.id])(
+    "手動のみから常時への保存を待ち、%s からの送信に本文を入れる",
+    async (id) => {
+      const screen = note("note", "suppress");
+      const openBody = id === screen.id ? TEXT.body : "原稿。";
+      seedTree([screen], [screen], openBody);
+      const write = serializeSceneWrite("note", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        seedTree([screen], [note("note", "always")], openBody);
+      });
+      const [result] = await Promise.all([
+        prepare({ effectiveSceneId: id, activeSceneId: id }),
+        write,
+      ]);
+      expect(systemText(result)).toContain(TEXT.body);
+    },
+  );
+
+  it.each(["suppress", "always"])(
+    "手動のみから常時への保存が失敗したら、保存値が %s でもノートを入れない",
+    async (savedMode) => {
+      seedTree(
+        [note("note", "suppress")],
+        [note("note", savedMode)],
+        TEXT.body,
+      );
+      const write = serializeSceneWrite("note", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        throw new Error("save failed");
+      });
+      const [result] = await Promise.all([
+        prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
+        expect(write).rejects.toThrow("save failed"),
+      ]);
+      const text = systemText(result);
+      expect(text).not.toContain(TEXT.body);
+      expect(text).not.toContain(TEXT.title);
+    },
+  );
+
+  it.each(["scene", "project"] as const)(
+    "%s の @ 指定は同じ作品の木から種類を引き、場面の読み・現在地・要約・監査の記録にノートを混ぜない",
+    async (chatScope) => {
+      const manual = note("manual", "suppress", { sortOrder: "a0" });
+      const foreign = note("foreign", "mentioned", { projectId: "project-2" });
+      const changed = note("changed", "mentioned");
+      seedTree(
+        [manual, foreign, changed],
+        [manual, foreign, { ...changed, contextMode: "hidden" }],
+      );
+      setChronicleRows([event()]);
+      const turn = vi.spyOn(planner, "prepareTurn");
+      m.treeNode.mockClear();
+      try {
+        const result = await prepare({
+          chatScope,
+          effectiveSceneId: chatScope === "scene" ? scene.id : null,
+          mentionedSceneIds: [
+            "manual",
+            "missing",
+            "foreign",
+            "changed",
+            folder.id,
+            earlier.id,
+            "manual",
+          ],
+        });
+        expect(turn.mock.calls[0][0]).toMatchObject({
+          mentionedSceneIds: [earlier.id],
+          mentionedCodexIds: [],
+          ...(chatScope === "scene"
+            ? { sceneId: scene.id }
+            : { activeSceneId: scene.id }),
+        });
+        if (chatScope === "scene") {
+          expect(m.listCodexIdsHiddenFromAi).toHaveBeenCalledWith({
+            projectId: scene.projectId,
+            sceneId: scene.id,
+            entryIds: expect.not.arrayContaining([manual.id]),
+          });
+        }
+        expect(m.treeNode.mock.calls.map(([id]) => id)).toEqual(
+          chatScope === "scene" ? [scene.id, manual.id] : [manual.id],
+        );
+        expect(result.prompt.split(TEXT.body)).toHaveLength(2);
+        expect(result.prompt).toContain(`- **${manual.title}** (Note)`);
+        expect(result.prompt).toContain(TEXT.alias);
+        expect(result.prompt).not.toContain(TEXT.synopsis);
+        expect(result.prompt).not.toContain(`### シーン: ${manual.title}`);
+        expect(
+          result.contextPlan.items.filter(
+            (item) => item.provenance.sourceId === manual.id,
+          ),
+        ).toMatchObject([
+          {
+            key: "note:manual",
+            kind: "note",
+            provenance: { sourceType: "note-mentioned" },
+          },
+        ]);
+      } finally {
+        turn.mockRestore();
+      }
+    },
+  );
+
+  it.each(["suppress", "mentioned", "always"])(
+    "開いている %s のノート自身を @ 指定しても、場面の見出しや本文を重ねない",
+    async (mode) => {
+      const current = note("current", mode);
+      seedTree([current], [current], TEXT.body);
+      const result = await prepare({
+        activeSceneId: current.id,
+        effectiveSceneId: current.id,
+        mentionedSceneIds: [current.id],
+      });
+      expect(result.prompt.match(/<note>.*?<\/note>/s)?.[0]).toContain(
+        TEXT.body,
+      );
+      expect(result.prompt.split(TEXT.body)).toHaveLength(2);
+      expect(result.prompt).not.toContain("## 現在のシーン");
+      expect(result.prompt).not.toContain(TEXT.synopsis);
+    },
+  );
+
+  it("画面が手動のみでも、保存済みの常時のノートは入る（対照）", async () => {
+    seedTree([note("note", "suppress")], [note("note", "always")]);
+    expect(systemText(await prepare())).toContain(TEXT.body);
+  });
 
   it("開いているノートが除外でなければ、中身と未配置ビートを送る（対照）", async () => {
     seedTree(
@@ -3391,7 +3966,7 @@ describe("ノートの AI コンテキスト設定", () => {
 
     seedTree(
       [note("note", "mentioned"), other],
-      [note("note", "mentioned"), other],
+      [note("note", "mentioned", { content: prosemirror(openBody) }), other],
       openBody,
     );
     const visible = systemText(
@@ -3539,15 +4114,19 @@ describe("ノートの AI コンテキスト設定", () => {
       ],
     });
 
-    seedTree([note("note", "hidden")], [note("note", "hidden")]);
-    m.sceneContent.mockResolvedValue(linkedBody);
+    seedTree(
+      [note("note", "hidden")],
+      [note("note", "hidden", { content: linkedBody })],
+    );
     const hidden = systemText(
       await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
     );
     expect(hidden).not.toContain(TEXT.excerpt);
 
-    seedTree([note("note", "mentioned")], [note("note", "mentioned")]);
-    m.sceneContent.mockResolvedValue(linkedBody);
+    seedTree(
+      [note("note", "mentioned")],
+      [note("note", "mentioned", { content: linkedBody })],
+    );
     const visible = systemText(
       await prepare({ effectiveSceneId: "note", activeSceneId: "note" }),
     );

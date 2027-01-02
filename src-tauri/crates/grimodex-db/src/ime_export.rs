@@ -921,12 +921,24 @@ fn fit_project_snapshot_to_limit(snapshot: &mut ProjectSnapshot) -> anyhow::Resu
     }
 }
 
+/// 文字列の要素だけを使う。列全体が配列でない・壊れている時は空（警告を残す）。
+/// 文字列でない要素だけを飛ばし、読める要素は使う。
 fn parse_string_array(raw: Option<&str>) -> Vec<String> {
     let Some(raw) = raw else {
         return Vec::new();
     };
-    match serde_json::from_str(raw) {
-        Ok(values) => values,
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::Array(values)) => values
+            .into_iter()
+            .filter_map(|value| match value {
+                serde_json::Value::String(text) => Some(text),
+                _ => None,
+            })
+            .collect(),
+        Ok(_) => {
+            tracing::warn!("ignoring non-array Codex string-array JSON during IME export");
+            Vec::new()
+        }
         Err(error) => {
             tracing::warn!("ignoring invalid Codex string-array JSON during IME export: {error}");
             Vec::new()
@@ -934,12 +946,38 @@ fn parse_string_array(raw: Option<&str>) -> Vec<String> {
     }
 }
 
+/// 読みの表は、配列の値の組だけを使う。配列の中では文字列の読みだけを使う。
+/// 配列でない値の組と、表全体が壊れている時は、読みを使わない（警告は表全体の時だけ）。
 fn parse_reading_map(raw: Option<&str>) -> HashMap<String, Vec<String>> {
     let Some(raw) = raw else {
         return HashMap::new();
     };
-    match serde_json::from_str(raw) {
-        Ok(map) => map,
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::Object(pairs)) => pairs
+            .into_iter()
+            .filter_map(|(surface, value)| {
+                let serde_json::Value::Array(values) = value else {
+                    return None;
+                };
+                let had_values = !values.is_empty();
+                let readings: Vec<String> = values
+                    .into_iter()
+                    .filter_map(|reading| match reading {
+                        serde_json::Value::String(text) => Some(text),
+                        _ => None,
+                    })
+                    .collect();
+                // 値はあったが文字列が 1 つも無い組は、無かったものとして読みを導出させる。
+                if had_values && readings.is_empty() {
+                    return None;
+                }
+                Some((surface, readings))
+            })
+            .collect(),
+        Ok(_) => {
+            tracing::warn!("ignoring non-object Codex readings JSON during IME export");
+            HashMap::new()
+        }
         Err(error) => {
             tracing::warn!("ignoring invalid Codex readings JSON during IME export: {error}");
             HashMap::new()

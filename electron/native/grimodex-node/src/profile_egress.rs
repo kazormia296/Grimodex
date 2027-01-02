@@ -102,6 +102,7 @@ struct PersistedProfileEgress {
 
 #[derive(Debug)]
 struct State {
+    route_updates: u64,
     profile_id: String,
     caller_epoch: u64,
     restricted: bool,
@@ -209,6 +210,7 @@ struct DispatchLease {
     admissions_open: Arc<AtomicBool>,
     revocation_generation: Arc<AtomicU64>,
     generation: u64,
+    route_updates: u64,
     legacy_cancel: Arc<LegacyCancel>,
     legacy_cancel_generation: u64,
 }
@@ -579,6 +581,7 @@ impl ProfileEgressState {
                 admissions_open: Arc::clone(&self.admissions_open),
                 revocation_generation: Arc::clone(&self.revocation_generation),
                 generation,
+                route_updates: state.route_updates,
                 legacy_cancel: Arc::clone(&self.legacy_cancel),
                 legacy_cancel_generation: self.legacy_cancel.generation.load(Ordering::Acquire),
             }),
@@ -899,9 +902,20 @@ impl ProfileEgressState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         #[cfg(test)]
         self.route_update_acquired_for_test();
-        let _state = self.lock();
+        let mut state = self.lock();
         self.revoke_permits();
+        state.route_updates = state.route_updates.wrapping_add(1);
         update()
+    }
+
+    /// 送信済みの校閲結果だけに使う。新たな送信を許可する判定ではない。
+    pub(crate) fn accepts_post_effect_reply(&self, permit: &ProfileDispatchPermit) -> bool {
+        let state = self.lock();
+        let lease = &permit.lease;
+        Arc::ptr_eq(&lease.revocation_generation, &self.revocation_generation)
+            && self.admissions_open.load(Ordering::Acquire)
+            && self.revocation_generation().wrapping_sub(lease.generation)
+                == state.route_updates.wrapping_sub(lease.route_updates)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1137,6 +1151,7 @@ impl State {
         in_flight_stopped: bool,
     ) -> Self {
         Self {
+            route_updates: 0,
             profile_id,
             caller_epoch,
             restricted,

@@ -1,6 +1,6 @@
 /**
- * 断片・年表の詳細・Codex の本文の読み方。中央・詳細欄・小さい欄で同じにする
- * （場面は使わない）。
+ * 断片・年表の詳細・Codex の本文の既定の読み方（場面は使わない）。
+ * 断片の編集・照合では、保存形でないタグ例を平文として扱う。
  *
  * - ProseMirror の doc の JSON はそのまま
  * - 保存済みの HTML（先頭が block の開きタグ）は中央の schema の HTML
@@ -12,7 +12,8 @@
 import { createDocument, getSchema, type JSONContent } from "@tiptap/core";
 import type { Schema } from "@tiptap/pm/model";
 import { getEditorExtensions } from "@/features/editor/extensions";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
+import type { EditorDocumentIdentity } from "./types";
 
 /** schema の最上位に来る node の開きタグ。node を足したら試験が不足を知らせる。 */
 const STORED_HTML_START =
@@ -20,6 +21,17 @@ const STORED_HTML_START =
 
 export const isStoredHtml = (text: string): boolean =>
   STORED_HTML_START.test(text);
+
+/** 断片の編集・照合と書き出しでは、先頭が block でも保存形でないタグ例は平文にする。 */
+export function isPlainSnippetWithBlockStart(raw: string): boolean {
+  if (!isStoredHtml(raw)) return false;
+  // 保存形は先頭の block が閉じ、末尾も block で終わる。hr は空要素。
+  const tag = /^<(\w+)/.exec(raw)![1];
+  if (tag !== "hr" && !raw.includes(`</${tag}>`)) return true;
+  return !/(?:<\/(?:p|h[1-6]|blockquote|ul|ol|pre|table|div)>|<hr\b[^<>]*>)\s*$/.test(
+    raw,
+  );
+}
 
 let schema: Schema | null = null;
 export const centralSchema = () =>
@@ -45,7 +57,7 @@ export function storedBodyLeafText(
   }
 }
 
-function plainTextDocument(text: string): JSONContent {
+export function plainTextDocument(text: string): JSONContent {
   return {
     type: "doc",
     content: text
@@ -62,6 +74,7 @@ function plainTextDocument(text: string): JSONContent {
 /** "" は空の本文。 */
 export function readStoredBody(
   raw: string | null | undefined,
+  kind?: EditorDocumentIdentity["kind"],
 ): JSONContent | "" {
   const content = tiptapContentFromDb(raw);
   if (typeof content !== "string") {
@@ -71,7 +84,12 @@ export function readStoredBody(
       : plainTextDocument(raw!);
   }
   if (!content) return "";
-  if (!isStoredHtml(content)) return plainTextDocument(content);
+  if (
+    !isStoredHtml(content) ||
+    (kind === "snippet" && isPlainSnippetWithBlockStart(content))
+  ) {
+    return plainTextDocument(content);
+  }
   // 保存形式は文字の空白と改行をそのまま持つ。詰めて読むと、開き直した時に半角の
   // 字下げや連続する空白が落ちる（段落の中の改行は hardBreak になる）。
   return createDocument(content, centralSchema(), {

@@ -1,6 +1,7 @@
 import { applyReplacementsToString } from "./applyReplacementsToDoc";
 import type { FlatSpan } from "./applyReplacementsToDoc";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import { mergeAuthorship } from "@/features/attribution/mergedAuthorship";
 
 type JsonObject = Record<string, unknown>;
 type RawJson = typeof JSON & { rawJSON?: (text: string) => unknown };
@@ -52,6 +53,41 @@ function parse(raw: string): unknown {
   } catch {
     throw new Error("Codex summary rename cannot read the document");
   }
+}
+
+type AuthorshipSource = "human" | "ai" | "unknown";
+type AuthorshipAttrs = JsonObject & { source: AuthorshipSource };
+
+/** text ノードの作者の印の属性（印が無い・読めない時は null）。 */
+function authorshipAttrsOf(node: JsonObject): AuthorshipAttrs | null {
+  if (!Array.isArray(node.marks)) return null;
+  for (const mark of node.marks) {
+    if (!isObject(mark) || mark.type !== "authorship" || !isObject(mark.attrs))
+      continue;
+    const source = mark.attrs.source;
+    if (source === "human" || source === "ai" || source === "unknown")
+      return { ...mark.attrs, source };
+  }
+  return null;
+}
+
+/**
+ * 覆う範囲の文字ごとの作者の印を mergeAuthorship（AI＞不明＞人）で 1 つに決める。
+ * 範囲に印が 1 つも無ければ null。
+ */
+function spanAuthorship(
+  span: CheckedSpan,
+  texts: TextEntry[],
+): AuthorshipAttrs | null {
+  const chars: (AuthorshipAttrs | null)[] = [];
+  for (const entry of texts) {
+    if (entry.from >= span.to || entry.to <= span.from) continue;
+    const attrs = authorshipAttrsOf(entry.node);
+    const count = Math.min(entry.to, span.to) - Math.max(entry.from, span.from);
+    for (let i = 0; i < count; i++) chars.push(attrs);
+  }
+  const merged = mergeAuthorship(chars);
+  return merged ? { ...merged } : null;
 }
 
 export function replaceSummaryText(
@@ -192,6 +228,18 @@ export function replaceSummaryText(
     ...node,
     text,
   });
+  // 新しい名前の marks は作者の印だけ。覆う範囲の出どころから決め、書式は移さない
+  // （概要の text には印を 1 つまで、作者の印だけ許す形で保存されるため）。
+  const nameMarks = (span: CheckedSpan): JsonObject[] => {
+    const merged = spanAuthorship(span, texts);
+    return merged ? [{ type: "authorship", attrs: merged }] : [];
+  };
+  const nameNode = (span: CheckedSpan): JsonObject => {
+    const marks = nameMarks(span);
+    return marks.length > 0
+      ? { type: "text", text: newName, marks }
+      : { type: "text", text: newName };
+  };
   for (const [parent, parentSpans] of byParent) {
     const content = parent.content as unknown[];
     const next: unknown[] = [];
@@ -233,7 +281,8 @@ export function replaceSummaryText(
       if (
         Object.keys(child).length === 2 &&
         Object.hasOwn(child, "type") &&
-        Object.hasOwn(child, "text")
+        Object.hasOwn(child, "text") &&
+        touches.every((span) => nameMarks(span).length === 0)
       ) {
         let cursor = 0;
         let text = "";
@@ -256,7 +305,7 @@ export function replaceSummaryText(
         const from = span.first === entry ? span.firstOffset : 0;
         const to = span.last === entry ? span.lastOffset : child.text.length;
         append(child.text.slice(cursor, from));
-        if (span.first === entry) next.push({ type: "text", text: newName });
+        if (span.first === entry) next.push(nameNode(span));
         cursor = to;
       }
       append(child.text.slice(cursor));

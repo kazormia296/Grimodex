@@ -338,6 +338,7 @@ async function invoke(
       "trash_bin_list",
       "plot_thread_list",
       "plot_thread_list_links",
+      "plot_thread_plan_list",
     ].includes(command)
   )
     return success([]);
@@ -2091,7 +2092,7 @@ describe("Grid の未配置ビートの番号", () => {
     ]);
     const grid = await cardFromDb();
     beatRead = latch();
-    await userEvent.dblClick(grid.getByText("後方"));
+    await userEvent.dblClick(grid.getByText("後方漢字"));
     db.run(
       "UPDATE tree_nodes SET unplaced_beats_doc = ?, version = version + 1",
       [JSON.stringify([beat("B")])],
@@ -2118,7 +2119,7 @@ describe("Grid の未配置ビートの番号", () => {
     });
     expect(Array.from(grid.rows(), (row) => row.textContent)).toEqual([
       "B",
-      "後方",
+      "後方漢字",
     ]);
     expect(beatWrites).toHaveBeenCalledOnce();
     beatWrites.mockClear();
@@ -2150,7 +2151,7 @@ describe("Grid の未配置ビートの番号", () => {
       db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
         JSON.stringify(beats),
       ]);
-      await userEvent.dblClick(grid.getByText(row === "後方" ? "後方" : "B"));
+      await userEvent.dblClick(grid.getByText(row === "後方" ? "後方漢字" : "B"));
       expect(store().getBeats(scene.id)).toEqual(beats);
       grid.expectClosed();
     },

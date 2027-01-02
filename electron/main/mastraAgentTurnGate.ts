@@ -4,11 +4,12 @@
  *
  * - Main's gate: `mastra_agent_turn_start` and `mastra_agent_turn_cancel` are
  *   answered with a typed `gate-closed` refusal before the caller identity, the
- *   profile gate, the key store or any handler is reached, unless the journey
- *   seam opened the gate at startup. The answer command is a separate return
- *   path and has no pending work when this gate is closed. The gate is Main's
- *   only: there is no Native entry and
- *   no Native method behind it (DR-MP3-2), so this file never opens one.
+ *   profile gate, the key store or any handler is reached, unless the product
+ *   setting (`MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN`, the same value as the
+ *   screen's) or the journey seam opened the gate at startup. The answer command
+ *   is a separate return path and has no pending work when this gate is closed.
+ *   The gate is Main's only: there is no Native entry and no Native method
+ *   behind it (DR-MP3-2), so this file never opens one.
  * - The journey seam: a launch that is not packaged (the environment is then
  *   not read at all), runs with `CI=true`, carries this route's own owner token
  *   and a per-launch UUIDv4 nonce, and runs with the journey's own userData
@@ -171,14 +172,17 @@ function sameDirectory(a: string, b: string): boolean {
 
 /**
  * Whether Main's gate is open for this launch. There is no Native entry to
- * open (DR-MP3-2): the seam alone decides, and a packaged launch never opens,
- * whatever `seam` says (defense in depth).
+ * open (DR-MP3-2): the product setting or the seam decides. The seam never
+ * opens a packaged launch, whatever it says (defense in depth).
  */
 export function openMastraAgentTurnGate(options: {
   readonly seam: MastraAgentTurnCiSeam;
   readonly isPackaged: boolean;
 }): boolean {
-  return options.seam.active && options.isPackaged === false;
+  return (
+    MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN ||
+    (options.seam.active && options.isPackaged === false)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -224,7 +228,7 @@ export interface MastraAgentTurnOwnerPort {
 }
 
 export interface MastraAgentTurnRoute {
-  /** Whether the seam opened Main's gate for this launch. */
+  /** Whether Main's gate is open for this launch. */
   readonly open: boolean;
   /**
    * Main's gate, before anything else of the invoke: a typed `gate-closed`

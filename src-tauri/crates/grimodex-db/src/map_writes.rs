@@ -4,6 +4,8 @@
 //! transmit SQL. This module owns the fixed table set, FK-safe ordering,
 //! transaction boundaries, and project/board ownership checks.
 
+mod capture;
+
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -196,6 +198,10 @@ pub struct MapWritePayload {
     pub sticky_position_ids: Vec<String>,
     #[serde(default)]
     pub sticky_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub position_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captured: Option<String>,
     pub codex_id: Option<String>,
     pub frame_id: Option<String>,
     pub content: Option<String>,
@@ -902,6 +908,7 @@ fn promote_sticky(tx: &Transaction<'_>, payload: &MapWritePayload) -> anyhow::Re
                     updated_at
                 ],
             )?;
+            grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(tx, project_id)?;
             ("codex".to_string(), None, Some(new_entity_id), None)
         }
         _ => anyhow::bail!("unsupported sticky promotion target '{target_type}'"),
@@ -1124,6 +1131,7 @@ fn extract_frame_to_codex(tx: &Transaction<'_>, payload: &MapWritePayload) -> an
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![codex_id, project_id, codex_type, title, content, created_at, updated_at],
     )?;
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(tx, project_id)?;
     for sticky_id in &payload.sticky_ids {
         tx.execute(
             "UPDATE authorship_spans
@@ -1392,6 +1400,7 @@ fn capture_map_feed_state(
     let project_id = required(&payload.project_id, "projectId")?;
     let mut state = MapFeedState::default();
     match payload.kind.as_str() {
+        "delete-capture" | "restore-capture" => {}
         "create-board" => {
             let board = payload
                 .board
@@ -1536,6 +1545,38 @@ fn map_feed_event(
     })
 }
 
+/// 昇格で付箋が消える記録を、その付箋の最新の公開済みの状態から続ける。
+/// 取り消しで戻した付箋は、編集を公開しないため、履歴の先頭が live の行と一致しない。
+/// 先頭が「消えた」状態（digest なし）の時は変えず、従来どおり断る。
+fn chain_promoted_sticky_delete(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    sticky_id: &str,
+    events: &mut [NarrativeChangeEventInput],
+) -> anyhow::Result<()> {
+    let object_key = map_component_key("sticky", sticky_id);
+    let identity = crate::canonical_feed_snapshots::object_key_identity(&object_key)?;
+    let Some((version, Some(digest))) =
+        crate::narrative_extraction::change_feed::previous_event_after_state(
+            tx,
+            project_id,
+            &identity,
+        )?
+    else {
+        return Ok(());
+    };
+    for event in events.iter_mut() {
+        if event.change_kind == "association"
+            && event.mutation_kind == "delete"
+            && event.object_key == object_key
+        {
+            event.before_version = version;
+            event.before_digest = Some(digest.clone());
+        }
+    }
+    Ok(())
+}
+
 fn map_feed_events(
     payload: &MapWritePayload,
     before: &MapFeedState,
@@ -1678,6 +1719,9 @@ fn map_feed_events(
 
 fn map_root_entity(payload: &MapWritePayload) -> anyhow::Result<(&'static str, &str)> {
     match payload.kind.as_str() {
+        "delete-capture" | "restore-capture" => {
+            Ok(("map_board", required(&payload.board_id, "boardId")?))
+        }
         "create-board" => Ok((
             "map_board",
             &payload
@@ -1757,8 +1801,12 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
                     .ok_or_else(|| anyhow::anyhow!("undoJournalId is required"))?,
             )?;
         }
-        let before_feed_state = capture_map_feed_state(&tx, &payload)?;
+        let mut before_feed_state = capture_map_feed_state(&tx, &payload)?;
+        let mut capture_result = None;
         match payload.kind.as_str() {
+            "delete-capture" | "restore-capture" => {
+                capture_result = Some(capture::apply(&tx, &payload)?)
+            }
             "create-board" => create_board_bundle(&tx, &payload)?,
             "create-ai-branch" => create_or_restore_ai_branch(&tx, &payload, false)?,
             "restore-ai-branch" => create_or_restore_ai_branch(&tx, &payload, true)?,
@@ -1771,6 +1819,36 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
             _ => anyhow::bail!("unsupported map write kind '{}'", payload.kind),
         }
         let after_feed_state = capture_map_feed_state(&tx, &payload)?;
+        let events = if let Some(result) = &mut capture_result {
+            if result.events.is_empty() {
+                // All selected roots lost their references: no mutation to publish.
+                anyhow::ensure!(
+                    payload.kind == "restore-capture" && result.skipped > 0,
+                    "empty Map capture"
+                );
+                let response = json!({
+                    "skippedCount": result.skipped,
+                    "missingEdgeCount": result.missing_edges,
+                    "branchFailed": result.branch_failed,
+                });
+                insert_idempotent_response(&tx, &idempotency_request, &project_id, &response)?;
+                tx.commit()?;
+                return Ok(response);
+            }
+            before_feed_state.target_entity = Some(json!(result.digest));
+            std::mem::take(&mut result.events)
+        } else {
+            let mut events = map_feed_events(&payload, &before_feed_state, &after_feed_state)?;
+            if payload.kind == "promote-sticky" {
+                chain_promoted_sticky_delete(
+                    &tx,
+                    &project_id,
+                    required(&payload.sticky_id, "stickyId")?,
+                    &mut events,
+                )?;
+            }
+            events
+        };
         let operation = format!("map.{}", payload.kind.replace('-', "."));
         let timestamp = chrono::Utc::now().timestamp_millis();
         let occurred_at = chrono::DateTime::from_timestamp_millis(timestamp)
@@ -1804,7 +1882,6 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
                 },
             )?;
         }
-        let events = map_feed_events(&payload, &before_feed_state, &after_feed_state)?;
         let append = append_canonical_and_narrative_change_in_tx(
             &tx,
             &project_id,
@@ -1839,12 +1916,21 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
                 events,
             },
         )?;
-        let response = json!({
+        let mut response = json!({
             "changeEventUid": payload.event_uid,
             "maintenanceTransactionId": append.narrative.transaction_id,
             "undoJournalId": undo_journal_id,
         });
+        if let Some(result) = &capture_result {
+            response["skippedCount"] = json!(result.skipped);
+            response["missingEdgeCount"] = json!(result.missing_edges);
+            response["branchFailed"] = json!(result.branch_failed);
+        }
         insert_idempotent_response(&tx, &idempotency_request, &project_id, &response)?;
+        // The idempotency ledger must stay content-free.
+        if let Some(encoded) = capture_result.and_then(|result| result.captured) {
+            response["captured"] = Value::String(encoded);
+        }
         let creates_entry = payload.kind == "extract-frame-to-codex"
             || (payload.kind == "promote-sticky"
                 && payload.target_type.as_deref() == Some("codex"));
@@ -1858,6 +1944,9 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
         Ok(response)
     })
 }
+
+#[cfg(test)]
+mod capture_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1901,7 +1990,7 @@ mod tests {
         .expect("digest canonical relation snapshot")
     }
 
-    fn fixture() -> Database {
+    pub(super) fn fixture() -> Database {
         let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute_batch(
@@ -1959,6 +2048,8 @@ mod tests {
             span_ids: vec![],
             sticky_position_ids: vec![],
             sticky_ids: vec![],
+            position_ids: vec![],
+            captured: None,
             codex_id: None,
             frame_id: None,
             content: None,
@@ -2043,6 +2134,87 @@ mod tests {
         assert!(apply_map_write(&db, payload).is_err());
     }
 
+    fn body_mention_generation(db: &Database) -> Option<String> {
+        let rows = db
+            .execute(
+                "SELECT value FROM project_settings WHERE project_id = ?1 AND key = ?2",
+                &[
+                    json!("p1"),
+                    json!(grimodex_core::body_mention_index::BODY_MENTION_GENERATION_KEY),
+                ],
+                "all",
+            )
+            .expect("read the body mention generation");
+        rows.first()
+            .and_then(|row| row["value"].as_str())
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn creating_a_codex_entry_from_the_map_renews_the_body_mention_generation() {
+        for fields in [
+            json!({
+                "kind": "promote-sticky",
+                "targetType": "codex",
+                "newEntityId": "codex-map",
+                "body": "{}",
+                "positionId": "position-1",
+                "stickyId": "sticky-1",
+            }),
+            json!({
+                "kind": "extract-frame-to-codex",
+                "codexId": "codex-map",
+                "content": "{}",
+                "frameId": "frame-1",
+                "stickyIds": ["sticky-1"],
+                "positions": [{
+                    "id": "position-codex",
+                    "boardId": "board-1",
+                    "nodeRefType": "codex",
+                    "codexEntryId": "codex-map",
+                    "x": 0,
+                    "y": 0,
+                    "pinned": 0,
+                    "zIndex": 0,
+                    "createdAt": "now",
+                    "updatedAt": "now"
+                }],
+            }),
+        ] {
+            let db = fixture();
+            db.execute(
+                "INSERT INTO map_frames (id, board_id, title, x, y, width, height)
+                 VALUES ('frame-1', 'board-1', 'Arc', 0, 0, 400, 300)",
+                &[],
+                "run",
+            )
+            .expect("seed frame");
+            assert_eq!(body_mention_generation(&db), None);
+            let mut payload = json!({
+                "requestId": "req-generation",
+                "sessionId": "session-map",
+                "eventUid": "event-generation",
+                "projectId": "p1",
+                "boardId": "board-1",
+                "title": "Arc",
+                "codexType": "character",
+                "createdAt": "now",
+                "updatedAt": "now"
+            });
+            payload
+                .as_object_mut()
+                .expect("payload object")
+                .extend(fields.as_object().expect("fields object").clone());
+            let kind = payload["kind"].clone();
+            apply_map_write(
+                &db,
+                serde_json::from_value(payload).expect("decode payload"),
+            )
+            .expect("create the entry");
+            assert!(body_mention_generation(&db).is_some(), "{kind}");
+        }
+    }
+
     #[test]
     fn feed_append_failure_rolls_back_map_domain_mutation() {
         let db = fixture();
@@ -2094,6 +2266,7 @@ mod tests {
             Ok(())
         })
         .expect("verify rollback");
+        assert_eq!(body_mention_generation(&db), None);
     }
 
     fn seed_codex_edge(db: &Database) {

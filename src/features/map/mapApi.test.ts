@@ -74,6 +74,117 @@ describe("mapApi — canonical history context", () => {
     vi.clearAllMocks();
   });
 
+  it("削除の控えは解釈せず、同じ取引を元に取り消し・やり直しに渡す", async () => {
+    const { deleteBoard } = await import("./mapApi");
+    vi.mocked(db.select).mockReturnValue(makeMock([]) as never);
+    const captured = "opaque:Native";
+    mockInvoke.mockResolvedValueOnce({
+      maintenanceTransactionId: "forward",
+      undoJournalId: "journal",
+      captured,
+    });
+    const deletion = await deleteBoard("board");
+    await deletion.undo();
+    await deletion.redo();
+    await deletion.undo();
+    const writes = mockInvoke.mock.calls.map(([, args]) => args?.payload);
+    expect(writes[0]).toMatchObject({
+      kind: "delete-capture",
+      boardId: "board",
+      targetType: "board",
+    });
+    for (const [i, origin] of ["undo", "redo", "undo"].entries()) {
+      expect(writes[i + 1]).toMatchObject({
+        kind: origin === "undo" ? "restore-capture" : "delete-capture",
+        origin,
+        captured,
+        originalTransactionId: "forward",
+        undoJournalId: "journal",
+      });
+    }
+    expect(
+      new Set(writes.map((w) => (w as { requestId: string }).requestId)).size,
+    ).toBe(4);
+  });
+
+  it("付箋と線の未保存の入力を書き出せなければ削除しない", async () => {
+    const { deleteSticky } = await import("./mapApi");
+    const { registerQuiescenceParticipant } =
+      await import("@/application/lifecycle/quiescenceParticipants");
+    const { toast } = await import("sonner");
+    const notice = vi.spyOn(toast, "error").mockImplementation(() => "");
+    vi.mocked(db.select).mockReturnValue(makeMock([{ id: "edge" }]) as never);
+    const flush = vi.fn().mockRejectedValue(new Error("failed"));
+    const unregister = [
+      { kind: "map-sticky", entityId: "sticky" },
+      {
+        kind: "map-edge-label",
+        entityId: "map-edge-label:user:edge:forwardLabel",
+      },
+    ].map((scope) =>
+      registerQuiescenceParticipant({ id: scope.entityId, scope, flush }),
+    );
+    try {
+      await expect(deleteSticky("sticky", "board")).rejects.toMatchObject({
+        historyNoticeHandled: true,
+      });
+      expect(flush).toHaveBeenCalledTimes(2);
+      expect(mockInvoke).not.toHaveBeenCalled();
+      expect(notice).toHaveBeenCalledOnce();
+    } finally {
+      unregister.forEach((stop) => stop());
+      notice.mockRestore();
+    }
+  });
+
+  it("AI の枝だけ戻せなかった時は、復元したボードを消さず失敗件数を知らせる", async () => {
+    const { deleteBoard } = await import("./mapApi");
+    const { toast } = await import("sonner");
+    const { default: i18n } = await import("@/lib/i18n");
+    const notice = vi.spyOn(toast, "error").mockImplementation(() => "");
+    vi.mocked(db.select).mockReturnValue(makeMock([]) as never);
+    mockInvoke
+      .mockResolvedValueOnce({
+        maintenanceTransactionId: "tx",
+        undoJournalId: "journal",
+        captured: "opaque",
+      })
+      .mockResolvedValueOnce({
+        branchFailed: true,
+        skippedCount: 1,
+        missingEdgeCount: 0,
+      });
+    try {
+      await (await deleteBoard("board")).undo();
+      expect(notice).toHaveBeenCalledWith(i18n.t("snapshot.restoreError"), {
+        description: i18n.t("trashBin.count", { count: 1 }),
+      });
+      expect(mockInvoke).toHaveBeenCalledTimes(2);
+    } finally {
+      notice.mockRestore();
+    }
+  });
+
+  it("作品を切り替えた後に古い控えで書き込まない", async () => {
+    const { deleteBoard } = await import("./mapApi");
+    const { publishCurrentProjectId } =
+      await import("@/application/project/currentProjectAuthority");
+    vi.mocked(db.select).mockReturnValue(makeMock([]) as never);
+    mockInvoke.mockResolvedValueOnce({
+      maintenanceTransactionId: "forward",
+      undoJournalId: "journal",
+      captured: "opaque",
+    });
+    const deletion = await deleteBoard("board");
+    publishCurrentProjectId("other-project");
+    try {
+      await expect(deletion.undo()).rejects.toThrow();
+      expect(mockInvoke).toHaveBeenCalledTimes(1);
+    } finally {
+      publishCurrentProjectId(null);
+    }
+  });
+
   it("undo/redo lineage を必須化し、retry中は同じrequest identityを維持する", async () => {
     const { createMapHistoryWriteLease, createMapWriteContext } =
       await import("./mapApi");

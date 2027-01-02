@@ -1,17 +1,18 @@
 import { describe, expect, it } from "vitest";
 
-import { parseKouetsuReview, runKouetsuReview } from "./kouetsuReviewRun.js";
+import { runKouetsuReview } from "./kouetsuReviewRun.js";
+import { parseKouetsuReply } from "./kouetsuSceneResult.js";
 
-describe("parseKouetsuReview", () => {
+describe("parseKouetsuReply: review", () => {
   it("冒頭の思考を除き、最初のフェンスから所見を入力順で組み立てる", () => {
     const findings = [{ title: "構成" }, { found_text: "A", note: null }];
     const raw = `<think>\`\`\`{}\`\`\`</think>結果:\n\`\`\`json\n${JSON.stringify({ findings, extra: true })}\n\`\`\`\n{}`;
-    expect(parseKouetsuReview(raw)).toEqual({ findings });
+    expect(parseKouetsuReply("review", raw)).toEqual({ findings });
   });
 
   it("外側の波括弧が省略された複数の所見を復元する", () => {
     expect(
-      parseKouetsuReview('"findings":[{"title":"A"},{"title":"B"}]'),
+      parseKouetsuReply("review", '"findings":[{"title":"A"},{"title":"B"}]'),
     ).toEqual({
       findings: [{ title: "A" }, { title: "B" }],
     });
@@ -20,27 +21,33 @@ describe("parseKouetsuReview", () => {
   it.each(["", "  \n", "<think>{}</think>", "不正な応答"])(
     "空応答や解析不能な応答を指摘なしと扱わない: %j",
     (raw) => {
-      expect(() => parseKouetsuReview(raw)).toThrow("LLM 出力のパース失敗");
+      expect(() => parseKouetsuReply("review", raw)).toThrow(
+        "LLM 出力のパース失敗",
+      );
     },
   );
 
   it.each([[], { issues: [] }, { findings: null }, { findings: {} }])(
     "ルートまたは配列キーの誤りを拒む: %j",
     (value) => {
-      expect(() => parseKouetsuReview(JSON.stringify(value))).toThrow(
+      expect(() => parseKouetsuReply("review", JSON.stringify(value))).toThrow(
         "LLM 出力の構造が不正",
       );
     },
   );
 
-  it.each([null, [], {}, { title: "A", confidence: 1 }, { found_text: 2 }])(
-    "保存できない行が混ざれば場面ごと拒む: %j",
-    (row) => {
-      expect(() =>
-        parseKouetsuReview(JSON.stringify({ findings: [{ title: "A" }, row] })),
-      ).toThrow("invalid_result");
-    },
-  );
+  it.each([
+    [null, { title: "" }],
+    [[], { title: "" }],
+    [{}, { title: "" }],
+    [{ title: "A", confidence: 1 }, { title: "A" }],
+    [{ found_text: 2 }, { title: "" }],
+  ])("形の違う行も整えて入力順に残す: %j", (row, expected) => {
+    const raw = JSON.stringify({ findings: [{ title: "A" }, row] });
+    expect(parseKouetsuReply("review", raw)).toEqual({
+      findings: [{ title: "A" }, expected],
+    });
+  });
 });
 
 describe("runKouetsuReview", () => {

@@ -2,6 +2,7 @@ import { Undo2, Wrench } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { isMastraRefusedApprovalRecord } from "@/../electron/shared/mastraRefusedApprovalArgs";
 import { useUiUndoStore } from "@/features/commands/uiOperationUndo";
 import type { ToolCallRecord } from "../agent/agentTypes";
 
@@ -61,8 +62,10 @@ function UiUndoControl({ undoId }: { undoId: string }) {
 export function ToolCallBlock({ record }: ToolCallBlockProps) {
   const [expanded, setExpanded] = useState(false);
   const { params } = record;
+  // 大きさで断った呼び出しの印は、引数を出さない。
+  const refused = isMastraRefusedApprovalRecord(record);
   const paramEntries =
-    params && typeof params === "object" && !Array.isArray(params)
+    !refused && params && typeof params === "object" && !Array.isArray(params)
       ? Object.entries(params)
       : [];
 
@@ -95,7 +98,7 @@ export function ToolCallBlock({ record }: ToolCallBlockProps) {
         )}
         {record.undoId && <UiUndoControl undoId={record.undoId} />}
       </div>
-      {expanded && (
+      {expanded && !refused && (
         <div className="border-t border-border px-2 py-1.5">
           <div className="mb-1 font-medium text-muted-foreground">Params:</div>
           <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono text-foreground">

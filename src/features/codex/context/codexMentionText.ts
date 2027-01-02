@@ -41,6 +41,20 @@ export function codexMentionText(
 }
 
 /**
+ * AI へ送る文字で空になる Codex の言及か（今の名前が `names` に無い id）。
+ * `codexMentionText` と同じ条件で、挿入はこれで「言及を文字に落とせない時に断る」を決める。
+ */
+export function isCodexMentionEmptyForAi(
+  attrs: Record<string, unknown> | undefined,
+  names: ReadonlyMap<string, string>,
+): boolean {
+  if (!isCodexMentionAttrs(attrs)) return false;
+  return (
+    codexMentionText(attrs?.id == null ? "" : String(attrs.id), names) === ""
+  );
+}
+
+/**
  * 文書の本文のテキスト。`editor.getText()` と同じ規則（区切りは "\n\n"）で、Codex の言及の文字を
  * `codexMentionText` に、ルビの文字を元の語だけに差し替える。ほかの言及と本文は既定の出力のまま。
  */

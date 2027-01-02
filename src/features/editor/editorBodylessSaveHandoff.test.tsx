@@ -20,7 +20,7 @@ import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { summaryDisplay } from "@/../electron/shared/summaryDocument";
 import {
   replaceSummary,
@@ -77,6 +77,7 @@ import {
   UNTRACKED_PEER_BODY_SOURCE,
 } from "./inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import { notifyOpenDocuments } from "@/features/concurrency/externalWriteFeed";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { CodexContentEditor } from "@/features/codex/components/CodexContentEditor";
@@ -99,7 +100,11 @@ import { codexEntries, codexEntryPhases, events, snippets } from "@/db/schema";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasPendingOrFailedAutoSaveForDocument,
+} from "@/hooks/useAutoSave";
 
 type Kind = "codex" | "snippet" | "event";
 
@@ -623,7 +628,7 @@ afterEach(async () => {
 
 const KINDS: Kind[] = ["codex", "snippet", "event"];
 
-describe("分割ペインで同期した Phase 本文の出所", () => {
+describe("分割ペインで同期した Phase 本文の出所", { timeout: 60_000 }, () => {
   const sourceText = "継承した本文";
   const baseText = "start.";
   const suffix = "[追記]";
@@ -859,6 +864,48 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
     },
   );
 
+  it("写した本文の保存予約中に次の通知が届いたら、段階の本文と未保存の印を保ち帯を出す", async () => {
+    h.Ribbon = (
+      await vi.importActual<typeof import("./EditorPaneRibbon")>(
+        "./EditorPaneRibbon",
+      )
+    ).EditorPaneRibbon;
+    onTestFinished(() => {
+      h.Ribbon = null;
+    });
+    const { editor, key } = await openPhase(seedPhase(), 0, sourceText);
+    const dirty = () => useEditorSessionStore.getState().isDocumentDirty(key);
+    expect(dirty()).toBe(true);
+    expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+    Object.assign(h.phase!, { version: 1, contentOverride: pmDoc("外の文") });
+    await act(async () => {
+      notifyOpenDocuments(
+        {
+          id: 1,
+          sequence: 1,
+          timestamp: 1,
+          projectId: PROJECT_ID,
+          sessionId: "other",
+          eventUid: "phase-update",
+          domain: "codex",
+          opType: "phase.update",
+          entityType: "phase",
+          entityId: "P",
+          sceneId: null,
+          payload: "{}",
+          prevHash: "0",
+          hash: "1",
+        },
+        false,
+        () => true,
+      );
+    });
+    expect.soft(editor.getText()).toBe(sourceText);
+    expect.soft(dirty()).toBe(true);
+    expect.soft(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+    expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+  });
+
   it.each(["replaceOne", "replaceAll"] as const)(
     "時期指定の本文は選ぶまで %s を受けない",
     async (command) => {
@@ -902,13 +949,17 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
 
   async function openDraftChoice(d: Doc) {
     const view = renderPhase(d);
-    const restore = await waitFor(() => {
-      const choice = (
-        h.titles.at(-1) as { loadFailure?: { choice?: React.ReactNode } }
-      )?.loadFailure?.choice;
-      expect(choice).toBeTruthy();
-      return choice;
-    });
+    // 面の読込みは、混んだ機械では既定の 1 秒に収まらない。
+    const restore = await waitFor(
+      () => {
+        const choice = (
+          h.titles.at(-1) as { loadFailure?: { choice?: React.ReactNode } }
+        )?.loadFailure?.choice;
+        expect(choice).toBeTruthy();
+        return choice;
+      },
+      { timeout: 10_000 },
+    );
     render(restore);
     return view;
   }
@@ -930,7 +981,9 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
       .mockRejectedValueOnce(new Error("save failed"));
     act(() => append(editor));
     view.unmount();
-    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    await waitFor(() => expect(update).toHaveBeenCalledOnce(), {
+      timeout: 10_000,
+    });
 
     await openDraftChoice(d);
     h.inheritedPhase!.contextModeOverride = "hidden";
@@ -938,7 +991,7 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
       await usePhaseStore.getState().loadPhasesForEntry(d.id);
     });
     fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
-    await screen.findByRole("dialog", notice);
+    await screen.findByRole("dialog", notice, { timeout: 10_000 });
     choose("cancel");
     await expect(flushAllAutoSaves()).rejects.toThrow();
     expect(update).toHaveBeenCalledOnce();
@@ -968,7 +1021,9 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
       await usePhaseStore.getState().loadPhasesForEntry(d.id);
     });
     fireEvent.click(screen.getByText(i18next.t("sceneLoad.openSavedBody")));
-    await waitFor(() => expect(h.titles.at(-1)?.documentKey).toEqual(key));
+    await waitFor(() => expect(h.titles.at(-1)?.documentKey).toEqual(key), {
+      timeout: 10_000,
+    });
     const editor = h.editors[0] as TiptapEditor;
     act(() => append(editor));
     await save(d);
@@ -2297,8 +2352,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
   /** 項目の詳細欄（中央との本文の受け渡しを持つ実際の配線）を開く。 */
   async function openHost() {
     const view = render(<CodexHost />);
-    await waitFor(() =>
-      expect(view.getByDisplayValue("s0")).toBeInTheDocument(),
+    await waitFor(
+      () => expect(view.getByDisplayValue("s0")).toBeInTheDocument(),
+      { timeout: 10_000 },
     );
     await sleep(150);
     return view;
@@ -2335,6 +2391,11 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     return opened;
   }
 
+  /**
+   * 保持を選ぶ。書込みは非同期で、中央を閉じた後は 1 秒の debounce も挟むので、
+   * 混んだ機械では、下の固定の待ちより後に終わる場合もある。書かれた値は、
+   * 呼び手が waitFor で待つ。
+   */
   async function keepMine(view: ReturnType<typeof render>) {
     const button = await waitFor(() => view.getByTestId("external-edit-keep"), {
       timeout: 8_000,
@@ -2365,7 +2426,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     expect(summaryValue(view)).toBe("meta");
     typeSummary(view, "meta2");
     await keepMine(view);
-    expect(h.phase!.summaryOverride).toBe("meta2");
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta2"), {
+      timeout: 10_000,
+    });
     expect(summaryValue(view)).toBe("meta2");
     expect(body()).toContain("[T1]");
   });
@@ -2379,7 +2442,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     expect(summaryValue(view)).toBe("meta");
     typeSummary(view, "meta2");
     await keepMine(view);
-    expect(h.phase!.summaryOverride).toBe("meta2");
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta2"), {
+      timeout: 10_000,
+    });
     expect(body()).toContain("[T1]");
   });
 
@@ -2394,7 +2459,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
       timeout: 8_000,
     });
     await keepMine(again);
-    expect(h.phase!.summaryOverride).toBe("meta");
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta"), {
+      timeout: 10_000,
+    });
     expect(body()).toContain("[T1]");
   });
 

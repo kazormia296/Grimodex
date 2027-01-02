@@ -29,6 +29,7 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 import { chatEnglishPrompts } from "./chatEnglishPrompts";
 import {
   getChatApiVariant,
+  isTurnConversationCurrent,
   isTurnSendConditionUnchanged,
 } from "./chatTurnRouting";
 import { isCapturedWorkspaceCurrent } from "./chatSessionAuthority";
@@ -44,7 +45,11 @@ import {
 import type { ChatState } from "./chatStoreTypes";
 import type { ActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { createChatRateLimitRetry } from "./chatRateLimitRetry";
-import { afterEditDeletion } from "./chatPendingEditDeletion";
+import { createChatSendQueue } from "./chatSendQueue";
+import {
+  afterEditDeletion,
+  prepareWithSettledRows,
+} from "./chatPendingEditDeletion";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import {
   checkAgentRunEntry,
@@ -76,6 +81,9 @@ import {
 type ConfiguredChatTurnActions = Pick<
   ChatState,
   | "sendMessage"
+  | "queuedMessages"
+  | "cancelQueuedMessage"
+  | "hasQueuedSend"
   | "stopGeneration"
   | "cancelRateLimitRetry"
   | "isRateLimitRetryPending"
@@ -85,8 +93,36 @@ export function createConfiguredChatTurnStoreActions(
   ports: ChatTurnStoreActionCompositionPorts,
 ): ConfiguredChatTurnActions {
   const retry = createChatRateLimitRetry(ports);
+  const queue = createChatSendQueue(ports);
   const actions = createChatTurnStoreActions({
     ...ports,
+    prepareChatTurn: (input) => {
+      const { _lastCachedModel } = ports.get();
+      return prepareWithSettledRows(
+        ports.get,
+        () => {
+          // 準備し直す時も、モデルを変えた後の最初の送信だと分かるようにする。
+          if (ports.get()._lastCachedModel !== _lastCachedModel)
+            ports.set({ _lastCachedModel });
+          return ports.prepareChatTurn(input);
+        },
+        (prepared, before) => {
+          const current = ports.get();
+          return (
+            current.agentMode === before.agentMode &&
+            current.ragEnabled === before.ragEnabled &&
+            current.activeSceneId === before.activeSceneId &&
+            isCapturedWorkspaceCurrent(prepared.turnWorkspaceIdentity) &&
+            isTurnConversationCurrent(current, getCurrentProjectId, {
+              ...prepared,
+              turnSessionId: prepared.activeSessionId,
+              sentAgent: false,
+            }) &&
+            isTurnSendConditionUnchanged(prepared, false)
+          );
+        },
+      );
+    },
     retry,
     chatApi,
     cliApi,
@@ -122,6 +158,7 @@ export function createConfiguredChatTurnStoreActions(
     isRateLimitRetryPending: false,
     cancelRateLimitRetry: () => retry.cancel(),
     stopConfirmedTurns(cause, controls) {
+      queue.stopAll();
       retry.cancel(true);
       const { coordinator, stopSessionTurn } = ports.turnRuntime;
       for (const control of controls) {
@@ -133,22 +170,25 @@ export function createConfiguredChatTurnStoreActions(
     stopGeneration: (
       ...[cause, origin]: Parameters<ChatState["stopGeneration"]>
     ) => {
+      queue.stop(ports.get().activeSessionId);
       retry.cancel(true);
       actions.stopGeneration(cause, origin);
     },
-    sendMessage: (
-      content: string,
-      instruction?: string,
-      options?: AgentRunSendOptions,
-    ) => {
-      if (!options?._rateLimitRetry && content.trim()) retry.cancel();
-      // 「編集して送る」の削除が終わるまで送らない。失敗したら受け付けない。
-      return afterEditDeletion(ports.get, () =>
-        options?._retryTurn && !options._retryTurn.current()
-          ? Promise.resolve()
-          : send(content, instruction, options),
-      );
-    },
+    ...queue.compose(
+      (
+        content: string,
+        instruction?: string,
+        options?: AgentRunSendOptions,
+      ) => {
+        if (!options?._rateLimitRetry && content.trim()) retry.cancel();
+        // 「編集して送る」の削除が終わるまで送らない。失敗したら受け付けない。
+        return afterEditDeletion(ports.get, () =>
+          options?._retryTurn && !options._retryTurn.current()
+            ? Promise.resolve()
+            : send(content, instruction, options),
+        );
+      },
+    ),
   });
   if (AGENT_RUN_NOTIFY_ENABLED) {
     const interruptedRunRefresh = loadAgentRunInterruptionGate().then(

@@ -1,6 +1,9 @@
 import { like, or, type AnyColumn, type SQL } from "drizzle-orm";
 
-import { prosemirrorToText } from "../lib/prosemirror.js";
+import {
+  mentionIdsInDocs,
+  prosemirrorToSceneText,
+} from "../lib/prosemirror.js";
 import {
   isStoredBodyHtml,
   storedBodyPreviewText,
@@ -12,23 +15,39 @@ import {
 } from "../lib/codexMentionSpans.js";
 import type { CoreReadContext } from "../../mastraRead/ports.js";
 
-/** 検索結果・伏線一覧それぞれの全行をまとめて判定する。 */
+/** 道具の出力対象が決まってから、全行の言及を一度だけ判定する。 */
+async function readMentionNames(
+  ctx: CoreReadContext,
+  projectId: string,
+  ids: string[],
+): Promise<ReadonlyMap<string, string>> {
+  if (!ids.length || !ctx.visibleCodexNames) return new Map();
+  try {
+    return await ctx.visibleCodexNames(projectId, ids);
+  } catch {
+    return new Map();
+  }
+}
+
+export function readDocMentionNames(
+  ctx: CoreReadContext,
+  projectId: string,
+  bodies: Iterable<string>,
+) {
+  return readMentionNames(ctx, projectId, mentionIdsInDocs(bodies));
+}
+
 export async function readMentionText(
   ctx: CoreReadContext,
   projectId: string,
   texts: readonly string[],
 ): Promise<(id: string | null) => string> {
   const ids = [...new Set(texts.flatMap(mentionIdsInHtml))];
-  if (!ids.length || !ctx.visibleCodexNames) return () => "";
-  try {
-    const names = await ctx.visibleCodexNames(projectId, ids);
-    return (id) => {
-      const name = id && names.get(id);
-      return name ? `@${name}` : "";
-    };
-  } catch {
-    return () => "";
-  }
+  const names = await readMentionNames(ctx, projectId, ids);
+  return (id) => {
+    const name = id && names.get(id);
+    return name ? `@${name}` : "";
+  };
 }
 
 /**
@@ -78,15 +97,19 @@ export const EXCERPT_MAX_CHARS = 200;
  * The cut is centred on the first search token that is found, a side that was
  * cut gets "...", and a body with none of the tokens gives its head.
  */
-export function plainTextExcerpt(content: unknown, tokens: string[]): string {
+export function plainTextExcerpt(
+  content: unknown,
+  tokens: string[],
+  names?: ReadonlyMap<string, string>,
+): string {
   const raw = typeof content === "string" ? content : "";
   if (!raw) return "";
-  return cutExcerpt(prosemirrorToText(raw), tokens);
+  return cutExcerpt(prosemirrorToSceneText(raw, names), tokens);
 }
 
 /**
  * The same excerpt of a snippet body, which is stored as a doc JSON, a plain text or an
- * HTML (`storedBodyPreviewText` reads each; a doc JSON gives what `plainTextExcerpt` gives).
+ * HTML (`storedBodyPreviewText` keeps the snippet-specific reading of a doc JSON).
  */
 export function snippetBodyExcerpt(
   content: unknown,

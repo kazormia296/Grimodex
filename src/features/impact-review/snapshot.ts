@@ -22,7 +22,7 @@ import {
 } from "@/db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/sqlite-core";
-import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import { extractTextNodesOnly } from "@/features/codex/prosemirrorTextExtractor";
 import { detailValueToPlainText } from "@/features/codex/detailCleanup";
 import { parseAliases } from "@/features/codex/codexMatcher";
 import type { CodexSnapshot, CodexSnapshotDetail, PhaseSnapshot } from "./diff";
@@ -254,7 +254,9 @@ export async function buildCodexSnapshot(
     ) {
       return [];
     }
-    const value = detailValueToPlainText(row.detailValue);
+    const value = detailValueToPlainText(row.detailValue, {
+      includeRuby: false,
+    });
     return value.trim() === ""
       ? []
       : [
@@ -304,7 +306,9 @@ export async function buildCodexSnapshot(
     }
     const phase = phaseRows.get(row.phaseId);
     if (!phase) continue;
-    const value = detailValueToPlainText(row.phaseDetailValue);
+    const value = detailValueToPlainText(row.phaseDetailValue, {
+      includeRuby: false,
+    });
     if (value.trim() !== "") {
       phase.details.push({
         definitionId: row.phaseDetailId,
@@ -326,7 +330,7 @@ export async function buildCodexSnapshot(
   const phases: PhaseSnapshot[] = [...phaseRows].flatMap(([phaseId, phase]) => {
     const summary = summaryPlainOrNull(phase.summary ?? null);
     const contentPlain =
-      phase.content !== null ? extractPlainText(phase.content) : null;
+      phase.content !== null ? extractTextNodesOnly(phase.content) : null;
     const hasOverride =
       (summary !== null && summary.trim() !== "") ||
       (contentPlain !== null && contentPlain.trim() !== "") ||
@@ -348,7 +352,7 @@ export async function buildCodexSnapshot(
     name: entry.entryName,
     aliases: parseAliases(entry.aliases),
     summary: summaryPlain(entry.summary ?? ""),
-    contentPlain: extractPlainText(entry.content),
+    contentPlain: extractTextNodesOnly(entry.content),
     details,
     phases,
     visibilityProvenanceVersion: 1,

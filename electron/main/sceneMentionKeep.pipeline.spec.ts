@@ -99,6 +99,26 @@ interface RendererModules {
       name: string;
     }): Promise<unknown>;
     listCodexMatchTargets(projectId: string): Promise<Target[]>;
+    updateCodexEntry(
+      projectId: string,
+      id: string,
+      patch: { name: string },
+    ): Promise<unknown>;
+  };
+  "@/features/codex/mentionBackfill": {
+    scheduleMentionBackfill(projectId: string): void;
+  };
+  "@/features/codex/mentionRescanQueue": {
+    enqueueRescan(): Promise<void>;
+  };
+  "@/features/external-mount/mountManager": {
+    applyExternalContent(
+      nodeId: string,
+      rootId: string,
+      relPath: string,
+      markdown: string,
+      sourceMtime: string,
+    ): Promise<void>;
   };
   "@/features/codex/rustMatcher": {
     findMentionedEntriesAsync(
@@ -121,6 +141,7 @@ interface RendererModules {
       title: string;
       sortOrder: string;
     }): Promise<{ version: number }>;
+    saveSceneContent(id: string, content: string): Promise<unknown>;
   };
   "@/features/tree/treeStore": {
     useTreeStore: {
@@ -192,10 +213,10 @@ function dispatchToMain(channel: string, ...args: unknown[]) {
   return reply;
 }
 
-async function linkedEntries(): Promise<string[]> {
+async function linkedEntries(sceneId = SCENE): Promise<string[]> {
   const reply = (await dispatchToMain(IPC.invoke, "db_execute", {
     sql: "SELECT codex_entry_id FROM scene_codex_mentions WHERE scene_id = ? AND source = 'body' ORDER BY codex_entry_id",
-    params: [SCENE],
+    params: [sceneId],
     method: "all",
   })) as Envelope<{ rows: { codex_entry_id: string }[] }>;
   if (!reply.ok) throw new Error(reply.error);
@@ -429,4 +450,133 @@ it("保存後の走査の途中で切り替えを始めても、切り替えが�
   );
   await useProjectStore.getState().loadProject(PROJECT);
   expect(await linkedEntries()).toEqual(["entry-alice", "entry-chloe"]);
+}, 120_000);
+
+it.each([
+  ["本文", "アリスだけが来た。", ["entry-chloe"]],
+  ["項目の名前", TEXT, ["entry-alice"]],
+])(
+  "保存後の走査の途中で別の窓が%sを書いた時、その窓の紐づけを保って補いを予約する",
+  async (kind, text, expected) => {
+    const codex = await renderer("@/features/codex/api");
+    const { saveSceneContent } = await renderer("@/features/tree/api");
+    const { upsertSceneBodyMentions } = await renderer(
+      "@/features/editor/beat/bodyMentionApi",
+    );
+    const { flushQuiescenceProviderStage } = await renderer(
+      "@/lib/quiescenceProviders",
+    );
+    const schedule = vi
+      .spyOn(
+        await renderer("@/features/codex/mentionBackfill"),
+        "scheduleMentionBackfill",
+      )
+      .mockImplementation(() => {});
+    // 別の窓の改名なので、この窓では項目ごとの再走査も始まらない。
+    const rescan = vi
+      .spyOn(
+        await renderer("@/features/codex/mentionRescanQueue"),
+        "enqueueRescan",
+      )
+      .mockResolvedValue(undefined);
+    const docJson = (body: string) =>
+      JSON.stringify(
+        schema
+          .node("doc", null, [
+            schema.node("paragraph", null, [schema.text(body)]),
+          ])
+          .toJSON(),
+      );
+    let release!: () => void;
+    const reply = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let held = false;
+    mocks.hold = {
+      reached: () => {
+        held = true;
+      },
+      release: reply,
+    };
+    try {
+      await saveWithoutWaiting(text);
+      await vi.waitFor(() => expect(held).toBe(true), { timeout: 8_000 });
+      // 別の窓は、書いた後の本文と項目で走査して行を揃える。
+      let body = text;
+      if (kind === "本文") {
+        body = "クロエだけが来た。";
+        await saveSceneContent(SCENE, docJson(body));
+      } else {
+        await codex.updateCodexEntry(PROJECT, "entry-chloe", { name: "ミナ" });
+      }
+      await upsertSceneBodyMentions(
+        SCENE,
+        docJson(body),
+        await codex.listCodexMatchTargets(PROJECT),
+      );
+      expect(await linkedEntries()).toEqual(expected);
+      schedule.mockClear();
+      release();
+      await flushQuiescenceProviderStage("scoped-mutations");
+      expect(await linkedEntries()).toEqual(expected);
+      expect(schedule.mock.calls).toEqual([[PROJECT]]);
+    } finally {
+      mocks.hold = null;
+      release();
+      await codex.updateCodexEntry(PROJECT, "entry-chloe", { name: "クロエ" });
+      schedule.mockRestore();
+      rescan.mockRestore();
+      const reply = (await dispatchToMain(IPC.invoke, "db_execute", {
+        sql: "SELECT version FROM tree_nodes WHERE id = ?",
+        params: [SCENE],
+        method: "all",
+      })) as Envelope<{ rows: { version: number }[] }>;
+      if (reply.ok)
+        binding = { ...binding!, loadedVersion: reply.value.rows[0]!.version };
+    }
+  },
+  120_000,
+);
+
+it("外部ファイルの取り込みの直後の走査で、紐づけを本文に揃える", async () => {
+  const { createNode } = await renderer("@/features/tree/api");
+  const id = "scene-file";
+  await createNode({
+    id,
+    projectId: PROJECT,
+    nodeType: "scene",
+    title: id,
+    sortOrder: id,
+  });
+  const { applyExternalContent } = await renderer(
+    "@/features/external-mount/mountManager",
+  );
+  const { flushQuiescenceProviderStage } = await renderer(
+    "@/lib/quiescenceProviders",
+  );
+  const schedule = vi
+    .spyOn(
+      await renderer("@/features/codex/mentionBackfill"),
+      "scheduleMentionBackfill",
+    )
+    .mockImplementation(() => {});
+  try {
+    for (const [text, expected] of [
+      [TEXT, ["entry-alice", "entry-chloe"]],
+      ["アリスだけが来た。", ["entry-alice"]],
+    ] as const) {
+      await applyExternalContent(
+        id,
+        "root",
+        "scene.md",
+        text,
+        "2026-05-24T12:00:00.000Z",
+      );
+      await flushQuiescenceProviderStage("scoped-mutations");
+      expect(await linkedEntries(id)).toEqual(expected);
+    }
+    expect(schedule).not.toHaveBeenCalled();
+  } finally {
+    schedule.mockRestore();
+  }
 }, 120_000);

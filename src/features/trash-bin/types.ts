@@ -30,6 +30,16 @@ export interface TrashSpan {
   chatMessageId: string | null;
   traceId: string | null;
   timestamp: string | null;
+  /**
+   * ルビの親文字の span にだけ付く読み（ルビの annotation）。
+   * 古い版の記録には無い。読みの無い span には欄を書かない。
+   */
+  ruby?: string;
+  /**
+   * 親文字の中で作者の印が混ざるルビの、文字ごとの元の印（ルビの baseAuthorship）。
+   * 混ざらないルビと、古い版の記録には無い。
+   */
+  rubyAuthorship?: unknown[];
 }
 
 export interface TextFragmentPayload {
@@ -175,6 +185,19 @@ export interface MapStickyPayload {
   y: number;
   pinned: boolean;
   zIndex: number;
+  /** 控えの鍵。AI 由来の付箋かどうか（0/1）。所属の枝は、戻す時に今の板に有る時だけ戻す。 */
+  aiDerived: number;
+  aiBranchId: string | null;
+  /** 付箋単位の span の行。鍵が無い古い控えは、本文の AI・不明の印から行を作る（印が無ければ人として戻す）。 */
+  authorshipSpans: {
+    source: "human" | "ai" | "unknown";
+    fromPos: number;
+    toPos: number;
+    model: string | null;
+    timestamp: string | null;
+    chatMsgId: string | null;
+    traceId: string | null;
+  }[];
 }
 
 // 設計書 §16.6: Foreshadow 削除のスナップショット。

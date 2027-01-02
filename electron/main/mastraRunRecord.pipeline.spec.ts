@@ -12,6 +12,11 @@ import {
   AGENT_APPROVAL_PROTECTED_TOOL_NAMES,
 } from "../shared/agentApprovalChannel.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
+import {
+  AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES,
+  AGENT_RUN_LEDGER_MAX_BYTES,
+  AGENT_RUN_LEDGER_MAX_ENTRIES,
+} from "../shared/agentRunLimits.js";
 import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
 import {
   IPC,
@@ -22,13 +27,16 @@ import {
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
 import {
+  HOLD_EVENT_STICKIES,
   MASTRA_AGENT_TURN_ANSWER_COMMAND,
   MASTRA_AGENT_TURN_CANCEL_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
   type MastraAgentTurnQuestionPayload,
   type MastraAgentTurnStartRequest,
 } from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
+import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
 import { createAgentApprovalWaits } from "./agentApprovalWaits.js";
 import {
@@ -47,6 +55,7 @@ import {
   issueAgentAuthorityCapabilitiesForSender,
   registerIpcRouter,
 } from "./ipc.js";
+import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { closeRegistered, isMastraRunRegistered } from "./mastraRunRegistry.js";
 import { openSqliteInChildProcess } from "./sqliteChildProcess.testSupport.js";
 import { deferred } from "../test-fixtures/deferred.js";
@@ -87,6 +96,14 @@ vi.mock("electron", () => ({
   dialog: {},
   ipcMain: { handle: ipc.handle, on: vi.fn() },
 }));
+/** AI が詳細を読んだ後にする出来事と、その版。 */
+const readEvents = vi.hoisted(() => new Map<string, number>());
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
 vi.mock("./windows.js", async (original) => ({
   ...(await original<typeof import("./windows.js")>()),
   getWindow: ipc.window,
@@ -270,6 +287,8 @@ async function fixture(
   const secrets = { resolveApiKeyForRequest: () => "fixture" };
   const issue = vi.fn(issueAgentAuthorityCapabilitiesForSender);
   const memoryTurns: boolean[] = [];
+  // 作品の記憶を有効にする試験は、段を記録する回になるので真にする。
+  const steps = { expected: false };
   // 単発の送信の 1 往復の差し込み（生成時の引数だけ。送信は backend へ通す）。
   const singleShotRoundTrip = vi.fn<SingleShotRoundTrip>(async (input) =>
     input.send(input.request, { signal: input.signal }),
@@ -294,6 +313,21 @@ async function fixture(
     agentAuthorityRequestId,
     bindWriteCapability: consumeAndBindAgentAuthorityCapability,
     sendWriteCompleted: () => true,
+    sendQuestion: (_, question) => {
+      if (question.toolName !== HOLD_EVENT_STICKIES) {
+        sender.send(IPC.event, MASTRA_AGENT_TURN_QUESTION_EVENT, question);
+        return true;
+      }
+      queueMicrotask(
+        () =>
+          void invoke(
+            { sender },
+            MASTRA_AGENT_TURN_ANSWER_COMMAND,
+            screenAnswer(question),
+          ),
+      );
+      return true;
+    },
     appVersion: "0.0.0-test",
     issueWriteCapabilities: (id, args, reply, writer, identity, defer) =>
       issue(
@@ -305,10 +339,11 @@ async function fixture(
         defer,
         { issuer: "mastra" },
       ),
+    loadReadBindings: () => import("./mastraTurnReadBindings.js"),
     loadRuntime: async () => ({
       createMastraAgentRuntime: () => ({
         async runTurn(input) {
-          expect(input.memory?.durableRun).toBeUndefined();
+          expect(!!input.memory?.durableRun).toBe(steps.expected);
           memoryTurns.push(!!input.memory);
           if (saves && input.memory) {
             expect(
@@ -456,6 +491,7 @@ async function fixture(
     send,
     issue,
     memoryTurns,
+    steps,
     start,
     record,
     rows,
@@ -525,7 +561,7 @@ it.each([false, true])(
         endpoint_hash: binding.endpointHash,
       });
       expect(ledger(saved[0]!)).toMatchObject([
-        { toolCallId: write.id, name: write.name, canonicalArgs: write.input },
+        { toolCallId: write.id, name: write.name, canonicalArgs: null },
       ]);
       expect(f.record!.mock.calls[0]![0]).not.toHaveProperty("responseBlocks");
     }
@@ -586,13 +622,40 @@ function ledger(row: Record<string, unknown>) {
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
+it.each([false, true])(
+  "作品の記憶が有効な回だけ承認する3種の全文を台帳に残す（%s）",
+  async (enabled) => {
+    const calls = AGENT_APPROVAL_PROTECTED_TOOL_NAMES.map((name) => call(name));
+    const f = await fixture(true, [response(...calls)], false, undefined, []);
+    await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
+      key: "workingMemory",
+      value: enabled,
+    });
+    f.steps.expected = enabled;
+    expect(await f.run()).toMatchObject({
+      ok: true,
+      value: { status: "completed" },
+    });
+    const entries = ledger((await f.runs())[0]!);
+    expect(entries).toMatchObject(
+      calls.map(({ name, id, input }) => ({
+        name,
+        toolCallId: id,
+        argsDigest: expect.any(String),
+        canonicalArgs:
+          enabled && MASTRA_APPROVAL_TOOLS.has(name) ? input : null,
+      })),
+    );
+  },
+);
+
 it("同じ呼び出し ID を含む応答を実行ごとに記録し、台帳の対象と入力を照合する", async () => {
   const calls = AGENT_APPROVAL_PROTECTED_TOOL_NAMES.map((name) => call(name));
   expect(calls).toHaveLength(14);
   const repeated = call(write.name, "second");
-  const excluded = [call("propose_scene_body"), call("get_scene")];
+  const compact = [call("propose_scene_body"), call("get_scene")];
   const f = await fixture(true, [
-    response(...calls, ...excluded, repeated, {
+    response(...calls, ...compact, repeated, {
       type: "text",
       content: "private-response-marker",
     }),
@@ -609,27 +672,37 @@ it("同じ呼び出し ID を含む応答を実行ごとに記録し、台帳の
   const saved = await f.runs();
   expect(saved).toHaveLength(1);
   const entries = ledger(saved[0]!);
-  expect(entries).toHaveLength(16);
+  expect(entries).toHaveLength(18);
   const [first, second] = f.record!.mock.calls.map(([input]) => {
     expect(input).not.toHaveProperty("responseBlocks");
     return input.executionId;
   });
   expect(first).not.toBe(second);
-  const expected = [...calls, repeated, repeated].map(
-    ({ id, name, input }, i) => ({
+  const entry = ({ id, name }: typeof repeated) => ({
+    toolCallId: id,
+    name,
+    canonicalArgs: null,
+    argsDigest: expect.any(String),
+    executionId: first,
+  });
+  expect(entries).toMatchObject([
+    ...calls.map(entry),
+    ...compact.map(({ id, name, input }) => ({
       toolCallId: id,
       name,
-      canonicalArgs: input,
-      executionId: i === 15 ? second : first,
-    }),
-  );
-  expect(entries).toMatchObject(expected);
+      canonicalArgs: null,
+      argsDigest: sha256Hex(canonicalJson(input)),
+      executionId: first,
+      capabilityState: "not_issued",
+      executionState: "pending",
+    })),
+    entry(repeated),
+    { ...entry(repeated), executionId: second },
+  ]);
   expect(entries.filter((e) => e.name === "apply_ai_tree_plan")).toHaveLength(
     1,
   );
-  expect(JSON.stringify(saved)).not.toMatch(
-    /get_scene|propose_scene_body|private-response-marker/,
-  );
+  expect(JSON.stringify(saved)).not.toMatch(/input-|private-response-marker/);
   expect(await f.business()).toEqual(before);
   await expect(
     f.native.agentRunAppendToolCalls({
@@ -665,6 +738,8 @@ it.each(["approved", "rejected", "timeout"])(
       title: "Event",
       startTime: 0,
     });
+    readEvents.set(eventId, 1);
+    onTestFinished(() => readEvents.clear());
     const exists = async () =>
       (await f.rows("events")).some((row) => row.id === eventId);
     if (decision === "timeout")
@@ -690,6 +765,9 @@ it.each(["approved", "rejected", "timeout"])(
         value: { kind: "awaiting", card: { toolName: "delete_event" } },
       });
       expect(await exists()).toBe(true);
+      expect(ledger((await f.runs())[0]!)).toMatchObject([
+        { name: "delete_event", canonicalArgs: null },
+      ]);
       const pending = await f.rows("agent_run_interactions");
       expect(pending).toMatchObject([{ status: "pending" }]);
       const [first] = open.mock.calls[0]!;
@@ -1358,7 +1436,144 @@ it.each([true, false])(
   },
 );
 
-it("読み取りだけの応答は Native の所有者と終端の検査を受け、監査 ID だけを記録する", async () => {
+it("読みの実行後も台帳は pending のままで、回を完了すると空になる", async () => {
+  const read = { ...call("list_chapters"), input: {} };
+  const f = await fixture(true, [response(read)], true);
+  expect(await f.run({ ...f.request, tools: [read.name] })).toMatchObject({
+    ok: true,
+    value: { status: "completed" },
+  });
+  expect(ledger((await f.runs())[0]!)).toMatchObject([
+    { name: read.name, canonicalArgs: null, executionState: "pending" },
+  ]);
+  await notifyCompleted(f);
+  expect(await f.runs()).toMatchObject([
+    { status: "completed", tool_call_ledger: "[]" },
+  ]);
+});
+
+it("承認の引数が大きくても同じ応答の読みを記録し、次の応答の書込みを実行する", async () => {
+  const large = {
+    ...call("delete_event"),
+    input: { eventId: "x".repeat(AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES) },
+  };
+  const list = { ...call("list_chapters"), input: {} };
+  const f = await fixture(
+    true,
+    [response(list, large), response(write)],
+    true,
+    undefined,
+    [],
+  );
+  await f.native.authorMemorySettingSet!(f.workspace, f.request.projectId, {
+    key: "workingMemory",
+    value: true,
+  });
+  f.steps.expected = true;
+  const writer = vi.spyOn(f.native, "agentForeshadowCreate");
+  expect(
+    await f.run({ ...f.request, tools: [list.name, write.name, large.name] }),
+  ).toMatchObject({ ok: true, value: { status: "completed" } });
+  expect(writer).toHaveBeenCalledOnce();
+  await expect(f.record!.mock.results[0]!.value).resolves.toBe("recorded");
+  expect(ledger((await f.runs())[0]!)).toMatchObject([
+    { name: list.name, canonicalArgs: null },
+    { name: large.name, canonicalArgs: null, argsDigest: expect.any(String) },
+    { name: write.name, canonicalArgs: null },
+  ]);
+});
+
+it.each(["読み", "書込み"])(
+  "引数を読めない%sがあっても、読める書込みと、次の応答で直した書込みを 1 回ずつ実行する",
+  async (kind) => {
+    const unreadable = {
+      ...call(kind === "読み" ? "list_chapters" : write.name, "unreadable"),
+      input: {},
+      inputUnreadable: true as const,
+    };
+    const fixed = { ...write, id: "fixed", input: { title: "fixed-marker" } };
+    const f = await fixture(
+      true,
+      [response(write, unreadable), response(fixed)],
+      true,
+    );
+    const before = await f.rows("foreshadows");
+    const mark = vi.spyOn(f.native, "agentRunMarkNotResumable");
+    expect(
+      await f.run({ ...f.request, tools: ["list_chapters", write.name] }),
+    ).toMatchObject({ ok: true, value: { status: "completed" } });
+    expect((await f.rows("foreshadows")).slice(before.length)).toMatchObject([
+      { title: "native-marker" },
+      { title: "fixed-marker" },
+    ]);
+    for (const { value } of f.record!.mock.results)
+      await expect(value).resolves.toBe("recorded");
+    expect(mark).toHaveBeenCalledOnce();
+    expect(mark.mock.invocationCallOrder[0]).toBeLessThan(
+      f.append.mock.invocationCallOrder[0]!,
+    );
+    const [saved] = await f.runs();
+    expect(ledger(saved!).map(({ toolCallId }) => toolCallId)).toEqual([
+      write.id,
+      fixed.id,
+    ]);
+    expect(JSON.stringify(saved)).not.toContain("inputUnreadable");
+  },
+);
+
+it("引数を読めない呼び出しの印を書けない時は、台帳に足さず、書込みも実行しない", async () => {
+  const unreadable = {
+    ...call("list_chapters"),
+    input: {},
+    inputUnreadable: true as const,
+  };
+  const f = await fixture(
+    true,
+    [response(write, unreadable), response(write)],
+    true,
+  );
+  const before = await f.rows("foreshadows");
+  vi.spyOn(f.native, "agentRunMarkNotResumable").mockRejectedValueOnce(
+    new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"),
+  );
+  await f.run({ ...f.request, tools: [unreadable.name, write.name] });
+  expect(f.append).not.toHaveBeenCalled();
+  expect(f.issue).not.toHaveBeenCalled();
+  expect(await f.rows("foreshadows")).toEqual(before);
+});
+
+it.each(["件数", "合計"])(
+  "台帳の上限（%s）を超えた応答はまとめて拒み、次の応答の書込みを実行しない",
+  async (limit) => {
+    const read = call("get_scene");
+    const calls =
+      limit === "件数"
+        ? Array.from({ length: AGENT_RUN_LEDGER_MAX_ENTRIES }, (_, i) =>
+            call(read.name, `read-${i}`),
+          )
+        : [call(read.name, "x".repeat(AGENT_RUN_LEDGER_MAX_BYTES))];
+    const list = { ...call("list_chapters"), input: {} };
+    const f = await fixture(
+      true,
+      [response(list, ...calls), response(write)],
+      true,
+    );
+    const before = await f.rows("foreshadows");
+    const writer = vi.spyOn(f.native, "agentForeshadowCreate");
+    await f.run({ ...f.request, tools: [list.name, write.name] });
+    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(writer).not.toHaveBeenCalled();
+    expect(f.record).toHaveBeenCalledOnce();
+    await expect(f.record!.mock.results[0]!.value).resolves.toBe(
+      "marked_not_resumable",
+    );
+    expect(f.issue).not.toHaveBeenCalled();
+    expect(await f.rows("foreshadows")).toEqual(before);
+    expect(ledger((await f.runs())[0]!)).toEqual([]);
+  },
+);
+
+it("読み取りだけの応答も Native の所有者と実行状態の検査を受け、台帳と監査 ID を一緒に記録する", async () => {
   const read = response(call("get_scene"));
   const f = await fixture(true, [read]);
   const before = await f.business();
@@ -1367,6 +1582,7 @@ it("読み取りだけの応答は Native の所有者と終端の検査を受�
     const chatSessionId = randomUUID();
     await f.insertChat(chatSessionId);
     f.audit.mockClear();
+    f.append.mockClear();
     f.issue.mockClear();
     f.send.mockImplementationOnce(async () => {
       const current = (await f.runs()).at(-1)!;
@@ -1394,14 +1610,25 @@ it("読み取りだけの応答は Native の所有者と終端の検査を受�
     });
     const current = (await f.runs()).at(-1)!;
     const executionId = f.record!.mock.calls.at(-1)![0].executionId;
-    const accepted = condition === "running" || condition === "interrupted";
-    expect(f.audit).toHaveBeenCalledOnce();
+    const accepted = condition === "running";
+    expect(f.audit).not.toHaveBeenCalled();
+    expect(f.append).toHaveBeenCalledTimes(Number(condition !== "interrupted"));
     expect(f.issue).toHaveBeenCalledTimes(Number(accepted));
     expect(JSON.parse(String(current.audit_execution_ids))).toEqual(
       accepted ? [executionId] : [],
     );
-    expect(ledger(current)).toEqual([]);
-    expect(f.append).not.toHaveBeenCalled();
+    expect(ledger(current)).toMatchObject(
+      accepted
+        ? [
+            {
+              executionId,
+              name: "get_scene",
+              canonicalArgs: null,
+              executionState: "pending",
+            },
+          ]
+        : [],
+    );
     if (condition === "interrupted") {
       const recorded = f.record!.mock.calls.at(-1)![0];
       await expect(

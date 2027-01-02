@@ -35,6 +35,7 @@ type CodexCompletionMeta =
   | { type: "focus" }
   | { type: "blur" }
   | { type: "clear" }
+  | { type: "accept" }
   | { type: "refresh" }
   | { type: "recompute" };
 
@@ -433,6 +434,9 @@ export function createCodexCompletionPlugin(
           completion.prefixFrom,
           completion.prefixTo,
         );
+        tr.setMeta(codexCompletionKey, {
+          type: "accept",
+        } satisfies CodexCompletionMeta);
         view.dispatch(tr.scrollIntoView());
         return true;
       },

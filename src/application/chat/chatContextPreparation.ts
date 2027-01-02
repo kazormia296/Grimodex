@@ -1,8 +1,12 @@
 import type { ResumeAnchor } from "@/../electron/shared/agentRunResumeAnchor";
+import {
+  chatSourcesForSend,
+  type ChatSendSources,
+} from "@/features/chat/chatSendContext";
 import type { ChatRelationPathAttachment } from "@/features/chat/relationPath/relationPathAttachment";
 import type { AgentRunInjectionExposure } from "@/features/chat/context/agentRunInjectionExposure";
 import type { CodexContextEntry } from "@/features/codex/api";
-import type { ChatMessage } from "@/features/chat/chatTypes";
+import type { ChatMessage, ChatSummary } from "@/features/chat/chatTypes";
 import type { ChatScope } from "@/features/chat/chatScope";
 import type {
   ContextPlanningPurpose,
@@ -61,6 +65,8 @@ export interface ChatContextPreparationInput {
   budget: TurnContextBudget;
   messages: readonly ChatMessage[];
   omitUnboundedConversationContext?: boolean;
+  /** 送る履歴に合わせて先に選んだ要約。無い時は、文脈を組む時に読む。 */
+  conversationSummaries?: readonly ChatSummary[];
   outgoingUserMessage: string;
   commandInstruction?: string;
   mentionedSceneIds: readonly string[];
@@ -131,6 +137,7 @@ export interface ChatContextPreparationAuthority {
 }
 
 export interface PreparedChatContext {
+  sendSources?: ChatSendSources;
   injectionExposure?: AgentRunInjectionExposure;
   privacy: ChatContextPrivacy;
   prompt: string;
@@ -237,7 +244,12 @@ export function prepareChatContext(
   input: ChatContextPreparationInput,
   snapshot?: ChatContextPreparationSnapshot,
 ): Promise<PreparedChatContext> {
-  return chatContextPreparation().prepare(immutableSnapshot(input), snapshot);
+  return chatContextPreparation()
+    .prepare(immutableSnapshot(input), snapshot)
+    .then((prepared) => {
+      const sendSources = chatSourcesForSend(prepared);
+      return sendSources ? { ...prepared, sendSources } : prepared;
+    });
 }
 
 export function captureChatContextPreparationSnapshot(

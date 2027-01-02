@@ -5,6 +5,7 @@ import {
   type StorageOrderBy,
 } from "@mastra/core/storage";
 import { parseStoredInstant } from "../../shared/parseStoredInstant.js";
+import { recalledMastraApprovalError } from "../agentApprovalProtectedTools.js";
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 
 type RecordKind = "record" | "threads" | "messages" | "observations";
@@ -95,6 +96,23 @@ function encodeObservationalFields(fields: Record<string, unknown>) {
   }
   // N-API's generic object conversion does not turn Date objects into ISO strings.
   return JSON.parse(JSON.stringify(stored)) as Record<string, unknown>;
+}
+
+type MessageFilter = NonNullable<
+  Parameters<MemoryStorage["listMessages"]>[0]["filter"]
+>;
+
+/** N-API は Date を空の object として渡すので、期間の両端を文字列にする。 */
+function nativeDateRange({
+  start,
+  end,
+  ...bounds
+}: NonNullable<MessageFilter["dateRange"]>) {
+  return {
+    ...bounds,
+    ...(start === undefined ? {} : { start: isoDate(start) }),
+    ...(end === undefined ? {} : { end: isoDate(end) }),
+  };
 }
 
 function nativeOrderBy(orderBy: StorageOrderBy) {
@@ -251,9 +269,13 @@ export class NativeMemoryStorage extends MemoryStorage {
 
   private decodeMessages<T>(wire: string): T {
     const ids = this.providerIdsBySdkId;
-    const reserve = (call: unknown) => {
-      const id = isRecord(call) && call.toolCallId;
-      if (typeof id === "string" && ids && !ids.has(id)) ids.set(id, id);
+    const recall = (call: unknown) => {
+      if (!ids || !isRecord(call) || typeof call.toolCallId !== "string")
+        return;
+      const id = call.toolCallId;
+      if (!ids.has(id)) ids.set(id, id);
+      const refusal = recalledMastraApprovalError(call);
+      if (refusal) call.errorText = refusal;
     };
     return decode<T>(wire, "messages", (row) => {
       // SDK が過去の結果を再利用しないよう、別名は今回の呼出し側に付ける。
@@ -262,9 +284,9 @@ export class NativeMemoryStorage extends MemoryStorage {
         if (Array.isArray(content.parts))
           for (const part of content.parts)
             if (isRecord(part) && part.type === "tool-invocation")
-              reserve(part.toolInvocation);
+              recall(part.toolInvocation);
         if (Array.isArray(content.toolInvocations))
-          content.toolInvocations.forEach(reserve);
+          content.toolInvocations.forEach(recall);
       }
       if (
         typeof row.id === "string" &&
@@ -288,7 +310,8 @@ export class NativeMemoryStorage extends MemoryStorage {
     private readonly assertMessagesCanBeSaved?: () => void,
     private readonly turnHistory?: {
       readonly threadId: string;
-      readonly onUnavailable: () => void;
+      /** `null` の回は、昔の行を読まない（履歴は画面が渡す）。 */
+      readonly onUnavailable: (() => void) | null;
     },
     private readonly providerIdsBySdkId?: Map<string, string>,
     private readonly getSaveRun?: () =>
@@ -403,6 +426,15 @@ export class NativeMemoryStorage extends MemoryStorage {
       orderBy?.direction === "DESC" &&
       typeof perPage === "number"
     ) {
+      const { onUnavailable } = this.turnHistory;
+      if (!onUnavailable)
+        return {
+          messages: [],
+          total: 0,
+          page: page ?? 0,
+          perPage,
+          hasMore: false,
+        };
       const { historyUnavailable, ...result } = this.decodeMessages<
         Page & { historyUnavailable?: true }
       >(
@@ -415,7 +447,7 @@ export class NativeMemoryStorage extends MemoryStorage {
           perPage,
         }),
       );
-      if (historyUnavailable === true) this.turnHistory.onUnavailable();
+      if (historyUnavailable === true) onUnavailable();
       return result;
     }
     return this.decodeMessages<
@@ -430,7 +462,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         ...(orderBy === undefined ? {} : { orderBy: nativeOrderBy(orderBy) }),
         ...(filter?.dateRange === undefined
           ? {}
-          : { dateRange: filter.dateRange }),
+          : { dateRange: nativeDateRange(filter.dateRange) }),
         ...(filter?.metadata === undefined
           ? {}
           : { metadata: filter.metadata }),

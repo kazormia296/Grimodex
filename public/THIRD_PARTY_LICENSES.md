@@ -20854,7 +20854,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 </details>
 
-### semver (7.7.4)
+### semver (7.8.6)
 
 - License: ISC
 - Repository: https://github.com/npm/node-semver
@@ -159657,7 +159657,7 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 ```
 </details>
 
-### zbus (5.19.2)
+### zbus (5.19.3)
 
 - License: MIT
 - Repository: https://github.com/z-galaxy/zbus/
@@ -159695,7 +159695,7 @@ DEALINGS IN THE SOFTWARE.
 ```
 </details>
 
-### zbus_macros (5.19.2)
+### zbus_macros (5.19.3)
 
 - License: MIT
 - Repository: https://github.com/z-galaxy/zbus/

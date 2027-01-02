@@ -29,6 +29,6 @@ export async function loadSnippetDocument(
   }
   return {
     binding: { ...binding, loadedVersion: snippet.version },
-    content: readStoredBody(snippet.content),
+    content: readStoredBody(snippet.content, binding.kind),
   };
 }

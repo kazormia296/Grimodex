@@ -22,8 +22,10 @@ import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import { buildManifest } from "./manifest";
 import { buildScenePathIndex, sceneSlugById } from "./scenePathIndex";
+import { isReadableBody } from "../exportEngine";
+import { renderTitledBody } from "./bodyRenderError";
 import { serializeSceneContent } from "./sceneSerializer";
-import { serializeCodexEntries } from "./codexSerializer";
+import { reserveCodexPaths, serializeCodexEntries } from "./codexSerializer";
 import {
   serializeForeshadows,
   buildCodexNameMap,
@@ -32,7 +34,8 @@ import { serializeChatSession } from "./chatSerializer";
 import { readSessionTasks } from "./sessionTasksReader";
 import { serializeSnippets } from "./snippetSerializer";
 import { serializeMapBoard, assignBoardSlugs } from "./mapSerializer";
-import { slugifyTitle } from "./slug";
+import { reservePaths, slugifyTitle } from "./slug";
+import { cmpKeys } from "@/features/tree/fractionalIndex";
 import type { ZipExportSettings, ArchiveFileEntry } from "./types";
 import type { ForeshadowSetupRow } from "@/features/foreshadow/types";
 import { getVersion } from "@/lib/appInfo";
@@ -97,6 +100,10 @@ async function loadContentMap(
   return map;
 }
 
+function byId(a: { id: string }, b: { id: string }) {
+  return cmpKeys(a.id, b.id);
+}
+
 function addFile(
   files: ArchiveFileEntry[],
   path: string,
@@ -114,6 +121,7 @@ export async function buildArchive(
 ): Promise<Uint8Array> {
   const { projectId, settings, onProgress } = input;
   const files: ArchiveFileEntry[] = [];
+  const paths = new Set<string>();
 
   const report = (phase: string, current: number, total: number) => {
     onProgress?.({ phase, current, total });
@@ -132,7 +140,7 @@ export async function buildArchive(
     );
   const nodes = nodeRows.map(toTreeNodeData);
   const contentMap = await loadContentMap(projectId);
-  const { chapters, scenePathById } = buildScenePathIndex(nodes);
+  const { chapters, scenePathById } = buildScenePathIndex(nodes, paths);
 
   const allScenes = chapters.flatMap((c) => c.scenes);
   report("scenes", 0, allScenes.length);
@@ -142,10 +150,14 @@ export async function buildArchive(
     const pathInfo = scenePathById.get(scene.id);
     if (!pathInfo) continue;
 
-    const { markdown, marks } = serializeSceneContent(
-      contentMap[scene.id],
-      settings,
-    );
+    const { markdown, marks } = renderTitledBody(scene.title, () => {
+      const content = contentMap[scene.id];
+      // 行を読めていない場面と doc でない本文は、空のファイルにしない。
+      if (!Object.hasOwn(contentMap, scene.id) || !isReadableBody(content)) {
+        throw new Error("scene body is not readable");
+      }
+      return serializeSceneContent(content, settings);
+    });
     addFile(files, pathInfo.relativePath, markdown);
 
     if (marks && marks.marks.length > 0) {
@@ -157,9 +169,7 @@ export async function buildArchive(
 
   report("codex", 0, 1);
   const codex = await listCodexEntries(projectId);
-  for (const entry of serializeCodexEntries(codex, settings)) {
-    addFile(files, entry.path, entry.content);
-  }
+  const orderedCodex = [...codex].sort(byId);
 
   report("foreshadows", 0, 1);
   const foreshadowRows = await db
@@ -171,6 +181,16 @@ export async function buildArchive(
         eq(foreshadows.abandoned, false),
       ),
     );
+
+  foreshadowRows.sort(byId);
+  const stems = reserveCodexPaths(paths, orderedCodex, foreshadowRows);
+  for (const entry of serializeCodexEntries(
+    orderedCodex,
+    settings,
+    stems.codex,
+  )) {
+    addFile(files, entry.path, entry.content);
+  }
 
   if (foreshadowRows.length > 0) {
     const ids = foreshadowRows.map((f) => f.id);
@@ -214,6 +234,7 @@ export async function buildArchive(
       setupsByForeshadow,
       codexLinks,
       scenePathById,
+      stems.foreshadows,
     )) {
       addFile(files, file.path, file.content);
     }
@@ -222,7 +243,11 @@ export async function buildArchive(
   if (settings.includeSnippets) {
     report("snippets", 0, 1);
     const snippetRows = await listSnippets(projectId);
-    for (const file of serializeSnippets(snippetRows, settings)) {
+    for (const file of serializeSnippets(
+      snippetRows.sort(byId),
+      settings,
+      paths,
+    )) {
       addFile(files, file.path, file.content);
     }
   }
@@ -231,7 +256,23 @@ export async function buildArchive(
     const sessionRows = await db
       .select()
       .from(chatSessions)
-      .where(eq(chatSessions.projectId, projectId));
+      .where(eq(chatSessions.projectId, projectId))
+      .orderBy(chatSessions.id);
+    const chatStems = reservePaths(
+      paths,
+      sessionRows.map((session) => {
+        const dir =
+          session.nodeId != null
+            ? `chats/${sceneSlugById(scenePathById, session.nodeId) ?? session.nodeId}`
+            : session.codexAnchorId != null
+              ? `chats/_codex/${session.codexAnchorId}`
+              : session.snippetAnchorId != null
+                ? `chats/_snippet/${session.snippetAnchorId}`
+                : "chats/_orphan";
+        return `${dir}/${session.id}`;
+      }),
+      [".json"],
+    );
     report("chats", 0, sessionRows.length);
     const tasks = await readSessionTasks(projectId);
     if (tasks.kind === "denied")
@@ -278,19 +319,7 @@ export async function buildArchive(
         plans,
       );
 
-      const dir =
-        session.nodeId != null
-          ? `chats/${sceneSlugById(scenePathById, session.nodeId) ?? session.nodeId}`
-          : session.codexAnchorId != null
-            ? `chats/_codex/${session.codexAnchorId}`
-            : session.snippetAnchorId != null
-              ? `chats/_snippet/${session.snippetAnchorId}`
-              : "chats/_orphan";
-      addFile(
-        files,
-        `${dir}/${session.id}.json`,
-        JSON.stringify(exported, null, 2),
-      );
+      addFile(files, `${chatStems[i]}.json`, JSON.stringify(exported, null, 2));
       report("chats", i + 1, sessionRows.length);
     }
     // A session may have appeared between the session and plan reads.
@@ -302,10 +331,8 @@ export async function buildArchive(
     const boards = await listBoards(projectId);
     report("maps", 0, boards.length);
 
-    // assignBoardSlugs shares one `used` Set across boards so two boards with
-    // identical titles get distinct directories (e.g. "Plot" + "Plot-2"),
-    // preventing the second from overwriting the first in `zipInput`.
-    const boardSlugs = assignBoardSlugs(boards);
+    boards.sort((a, b) => a.sortOrder - b.sortOrder || byId(a, b));
+    const boardSlugs = assignBoardSlugs(boards, paths);
     for (let i = 0; i < boardSlugs.length; i++) {
       const { board, slug } = boardSlugs[i];
       const mapFiles = await serializeMapBoard({
@@ -330,10 +357,13 @@ export async function buildArchive(
     settings,
     await getVersion().catch(() => "unknown"),
   );
-  addFile(files, "manifest.json", JSON.stringify(manifest, null, 2));
+  const [manifestStem] = reservePaths(paths, ["manifest"], [".json"]);
+  addFile(files, `${manifestStem}.json`, JSON.stringify(manifest, null, 2));
 
   const zipInput: Record<string, Uint8Array> = {};
   for (const f of files) {
+    if (Object.hasOwn(zipInput, f.path))
+      throw new Error(`Duplicate archive path: ${f.path}`);
     zipInput[f.path] = f.content;
   }
 

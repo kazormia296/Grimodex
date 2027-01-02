@@ -47,6 +47,7 @@ mod nir1_local_send_policy;
 mod nir1_local_transport;
 mod nir1_prepared_request;
 mod nir1_startup_barrier;
+mod plot_thread_plans;
 mod post_effect_runtime;
 mod profile_activation;
 mod profile_egress;
@@ -8228,7 +8229,8 @@ impl Backend {
         }
     }
 
-    /// Main/CI-only build gate. Packaging verifies both release-only features
+    /// Main/CI-only build gate. Packaging verifies the release feature set
+    /// (`legacy-keyring-migration` on, `licensing` and the eval features off)
     /// before electron-builder runs; this method is not registered in renderer
     /// IPC and contains no user data.
     #[napi]
@@ -8242,13 +8244,12 @@ impl Backend {
         .to_string())
     }
 
-    /// 常時exportするライセンス状態IPC。feature無効buildでは共有crateが
-    /// exact disabled DTOを返し、license.jsonには一切触れない。
+    /// 認証無効時も、お礼の表示用に端末の認証記録の有無だけを読み取る。
     #[napi]
     pub async fn get_license_state(&self) -> Result<String> {
         let runtime = Arc::clone(&self.state.license);
         napi::tokio::task::spawn_blocking(move || {
-            grimodex_license::get_license_state(&runtime)
+            grimodex_license::get_license_state_with_prior_activation(&runtime)
                 .and_then(|dto| serde_json::to_string(&dto).map_err(Into::into))
         })
         .await
@@ -11646,7 +11647,7 @@ impl Backend {
     }
 
     #[napi]
-    pub async fn entity_tags_set(&self, payload: serde_json::Value) -> Result<()> {
+    pub async fn entity_tags_set(&self, payload: serde_json::Value) -> Result<Option<i64>> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
             let payload: SetEntityTagsPayload = from_wire("payload", payload)?;
@@ -14940,7 +14941,7 @@ impl Backend {
             Arc::clone(&self.state),
             expected_workspace_path,
             move |runtime, request| {
-                runtime.semantic_search(
+                runtime.semantic_search_with_repairs(
                     request,
                     &project_id,
                     &query,
@@ -15298,9 +15299,30 @@ impl Backend {
     }
 
     #[napi]
-    pub async fn semantic_index_status(&self, project_id: String) -> Result<String> {
+    pub async fn semantic_verify_recall(
+        &self,
+        expected_workspace_path: String,
+        project_id: String,
+        keys: serde_json::Value,
+    ) -> Result<String> {
+        let keys = serde_json::from_value(keys)
+            .map_err(|_| Error::from_reason("Invalid semantic recall keys"))?;
+        run_scoped_semantic_wire(
+            Arc::clone(&self.state),
+            expected_workspace_path,
+            move |runtime, request| runtime.verify_recall(request, &project_id, keys),
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn semantic_index_status(
+        &self,
+        project_id: String,
+        on_open: Option<bool>,
+    ) -> Result<String> {
         run_semantic_wire(Arc::clone(&self.state), move |runtime, request| {
-            runtime.semantic_index_status(request, &project_id)
+            runtime.scene_status(request, &project_id, on_open.unwrap_or(false))
         })
         .await
     }
@@ -15311,12 +15333,18 @@ impl Backend {
         expected_workspace_path: String,
         project_id: String,
         run_id: Option<String>,
+        on_open: Option<bool>,
     ) -> Result<String> {
         run_scoped_semantic_wire(
             Arc::clone(&self.state),
             expected_workspace_path,
             move |runtime, request| {
-                runtime.semantic_reindex_all(request, &project_id, run_id.as_deref())
+                runtime.reindex_scenes(
+                    request,
+                    &project_id,
+                    run_id.as_deref(),
+                    on_open.unwrap_or(false),
+                )
             },
         )
         .await

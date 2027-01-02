@@ -667,6 +667,22 @@ describe("場面を開いた時の焦点の受け渡し", () => {
     expect(editor.state.doc.textContent).toBe("Xstart");
   });
 
+  it("字の途中の位置へジャンプして消しても、半分の字が本文に残らない", async () => {
+    const { editor } = await mountPane();
+    // 「𠮷」は 2〜4。
+    act(() => {
+      editor.commands.setContent("<p>あ𠮷いう</p>");
+    });
+    useForeshadowNavStore.getState().requestJump({
+      sceneId: SCENE_ID,
+      fromPos: 3,
+      toPos: 5,
+    });
+    await nextFrame();
+    await userEvent.keyboard("{Backspace}");
+    expect(editor.state.doc.textContent).toBe("あう");
+  });
+
   it.each(["input", "button"])(
     "%s に焦点がある時のジャンプは、長い本文のジャンプ先まで画面を動かす",
     async (tag) => {

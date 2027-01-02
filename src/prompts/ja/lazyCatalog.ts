@@ -1,4 +1,7 @@
-import { buildSummarizationPromptJa } from "./summarization";
+import {
+  buildSummarizationPromptJa,
+  SUMMARIZATION_OMITTED_JA,
+} from "./summarization";
 import {
   buildGenerateBeatsMessagesJa,
   buildGenerateSynopsisMessagesJa,
@@ -18,12 +21,14 @@ import {
   buildSessionTitlePromptJa,
 } from "./chatApi";
 import { buildCandidateJudgmentPromptJa } from "./cj";
+import { buildRelationClassifyPromptJa } from "./codexRelationClassify";
 import { buildYomiEstimationPromptJa } from "./codexYomi";
 
 // 同期の入口で使う項目は index.ts に残し、非同期の入口からだけ読む。
 export const JA_LAZY_CATALOG = {
   summarization: {
     buildPrompt: buildSummarizationPromptJa,
+    omitted: SUMMARIZATION_OMITTED_JA,
   },
   beatGenerate: {
     buildGenerateBeatsMessages: buildGenerateBeatsMessagesJa,
@@ -46,6 +51,9 @@ export const JA_LAZY_CATALOG = {
   },
   codexJudgment: {
     buildCandidateJudgmentPrompt: buildCandidateJudgmentPromptJa,
+  },
+  codexRelationClassify: {
+    buildRelationClassifyPrompt: buildRelationClassifyPromptJa,
   },
   codexYomi: {
     buildYomiEstimationPrompt: buildYomiEstimationPromptJa,

@@ -5,6 +5,7 @@ vi.mock("@/lib/tauri", () => ({
 }));
 
 import { invoke } from "@/lib/tauri";
+import { semanticSearch } from "./api";
 import { _resetEditorAnalysisSchedulerForTests } from "@/lib/editorAnalysisScheduler";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -49,6 +50,19 @@ describe("semantic-search/scheduler", () => {
     setCurrentWorkspaceIdentity(null);
     publishCurrentProjectId(null);
     vi.useRealTimers();
+  });
+
+  it("古い候補だけの検索も、保存の予約とまとめて同じ場面を一度だけ送る", async () => {
+    mockInvoke.mockResolvedValueOnce({ hits: [], repairSceneIds: ["s"] });
+    await expect(
+      semanticSearch({ projectId: PROJECT_A, query: "q", limit: 1 }),
+    ).resolves.toEqual([]);
+    expect(_pendingCount()).toBe(1);
+    scheduleSceneIndex("s");
+    await vi.advanceTimersByTimeAsync(DEBOUNCE_MS + 17);
+    expect(mockInvoke.mock.calls.slice(1)).toEqual([
+      ["semantic_index_scene", { sceneId: "s", ...AUTHORITY_A }],
+    ]);
   });
 
   it("does not call semantic_index_scene before the debounce elapses", () => {

@@ -51,7 +51,7 @@ function readBuilderConfig(): BuilderConfig {
 }
 
 describe("Electron release packaging contract", () => {
-  it("prepares licensed native artifacts before either builder mode", () => {
+  it("prepares freeware native artifacts before either builder mode", () => {
     const pkg = readPackageJson();
 
     expect(pkg.main).toBe("dist-electron/main.cjs");
@@ -61,7 +61,10 @@ describe("Electron release packaging contract", () => {
     expect(pkg.dependencies?.["electron-updater"]).toBe("6.8.9");
     expect(pkg.devDependencies?.["electron-builder"]).toBe("26.15.3");
     expect(pkg.scripts?.["napi:build:release"]).toBe(
-      "pnpm --dir electron/native/grimodex-node exec napi build --release --features licensing,legacy-keyring-migration",
+      "pnpm --dir electron/native/grimodex-node exec napi build --release --features legacy-keyring-migration",
+    );
+    expect(pkg.scripts?.["mcp:build:release"]).toBe(
+      "cargo build --release --manifest-path src-tauri/Cargo.toml -p grimodex-mcp --bin grimodex-mcp",
     );
     expect(pkg.scripts?.["electron:native:release"]).toBe(
       "pnpm napi:build:release && pnpm napi:verify:release && pnpm mcp:build:release && pnpm worker:build:release && pnpm worker:verify:release",

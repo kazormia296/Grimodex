@@ -18,8 +18,8 @@ public repository within GitHub. Those service-level permissions do not grant
 broader rights outside GitHub.
 
 Official Grimodex binaries may be installed and used only under the applicable
-[Terms of Use](./public/TERMS_en.md), including any required valid trial or
-purchased product license.
+[Terms of Use](./public/TERMS_en.md), which allow use of free editions
+without a trial or purchased product license.
 
 ## Legacy Elastic License 2.0 boundary
 
@@ -68,8 +68,8 @@ Grimodex 第一者コードは、ファイルに別段の明示がない限り�
 GitHub の利用規約により、公開リポジトリを GitHub 上で閲覧し fork するための
 権利は残りますが、GitHub 外でのより広い権利は付与されません。
 
-Grimodex の公式バイナリは、有効な試用または購入ライセンスなど、適用される
-[利用規約](./public/TERMS_ja.md)に従う場合に限りインストールおよび使用できます。
+Grimodex の公式バイナリは、適用される[利用規約](./public/TERMS_ja.md)に従う場合に限り
+インストールおよび使用できます。無償版には試用または購入ライセンスは不要です。
 
 ## 旧 Elastic License 2.0 版との境界
 

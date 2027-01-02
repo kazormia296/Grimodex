@@ -1,5 +1,7 @@
 import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
+import { isElectron } from "@/lib/shell";
+import { readAiVisibleForeshadowIds } from "@/../electron/shared/readDomain/core/foreshadowTools";
 import {
   getNode,
   loadSceneContent,
@@ -77,7 +79,11 @@ import {
   agentToolRequestIdInput,
   type AgentToolRequestIdInput,
 } from "@/../electron/shared/agentToolRequestId";
-import { normalizeMastraAgentWriteInput } from "@/../electron/shared/agentWriteNormalization";
+import {
+  agentWriteInputError,
+  legacyWriteOmissionError,
+  normalizeMastraAgentWriteInput,
+} from "@/../electron/shared/agentWriteNormalization";
 import {
   agentCreateForeshadow,
   agentUpdateForeshadow,
@@ -103,6 +109,7 @@ import {
 } from "@/../electron/shared/readDomain/core/chronicleSearchTools";
 import { agentApplyTreePlan } from "@/features/agent-writes/tree";
 import { agentProposeSceneBody } from "@/features/agent-writes/prose";
+import { PROSE_ADMISSION_ENABLED } from "@/features/agent-writes/proseAdmission";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import type { AiTreePlan } from "@/features/tree/aiScaffold/types";
 import type { EventSearchHit } from "@/features/semantic-search/api";
@@ -587,13 +594,16 @@ async function createCodexEntryTool(
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const type = String(params["type"] ?? "").trim();
   const name = String(params["name"] ?? "").trim();
-  if (!type || !name) {
+  const inputError =
+    agentWriteInputError("create_codex_entry", params) ??
+    legacyWriteOmissionError("create_codex_entry", params);
+  if (inputError) {
     return {
       name: "create_codex_entry",
       content: null,
-      summary: "type and name are required",
+      summary: inputError,
       tokensUsed: 0,
-      error: "type and name are required",
+      error: inputError,
     };
   }
   const recordReceipt = context?.includeSourceBasis === true;
@@ -678,6 +688,16 @@ async function updateCodexEntryTool(
       summary: "id is required",
       tokensUsed: 0,
       error: "id is required",
+    };
+  }
+  const inputError = agentWriteInputError("update_codex_entry", params);
+  if (inputError) {
+    return {
+      name: "update_codex_entry",
+      content: null,
+      summary: inputError,
+      tokensUsed: 0,
+      error: inputError,
     };
   }
   const recordReceipt = context?.includeSourceBasis === true;
@@ -805,7 +825,20 @@ const READ_PORTS: Pick<
   // foreshadow の ports は wire を返すだけ（組み立ては core）。arrow の中で読むことで試験の mock が効く。
   native: {
     fts: (args) => invoke("fts_search", args),
-    foreshadowOpen: (args) => readOpenForeshadowWire(args.projectId),
+    foreshadowOpen: async ({ projectId }) => {
+      const wire = await readOpenForeshadowWire(projectId);
+      if (isElectron()) return wire;
+      // ブラウザーでは、一覧の取得中に消えた伏線も結果から除く。
+      const visible = await readAiVisibleForeshadowIds(db, projectId);
+      const { foreshadows, setups } = wire as {
+        foreshadows: { id: string }[];
+        setups: unknown[];
+      };
+      return {
+        foreshadows: foreshadows.filter((f) => visible.has(f.id)),
+        setups,
+      };
+    },
     foreshadowListWithLabels: (args) =>
       readForeshadowListWithLabelsWire(args.projectId),
   },
@@ -1049,13 +1082,14 @@ async function createSnippetTool(
   context?: ChatToolRunContext,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const title = String(params["title"] ?? "").trim();
-  if (!title) {
+  const inputError = agentWriteInputError("create_snippet", params);
+  if (inputError) {
     return {
       name: "create_snippet",
       content: null,
-      summary: "title is required",
+      summary: inputError,
       tokensUsed: 0,
-      error: "title is required",
+      error: inputError,
     };
   }
   try {
@@ -1149,7 +1183,10 @@ async function applyAiTreePlanTool(
       tokensUsed: countTokens(json),
     };
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    // 待つ間の切替で断った error は文を持たない。受け手は文の有無で失敗を見分ける。
+    const msg =
+      (e instanceof Error ? e.message : String(e)) ||
+      "agent tool mutation authority changed";
     return {
       name: "apply_ai_tree_plan",
       content: null,
@@ -1181,6 +1218,7 @@ async function proposeSceneBodyTool(
   }
   const rawMode = params["mode"];
   const mode = rawMode === "insert" ? "insert" : "append";
+  const useAdmission = PROSE_ADMISSION_ENABLED;
   try {
     const result = await agentProposeSceneBody({
       requestId,
@@ -1193,12 +1231,14 @@ async function proposeSceneBodyTool(
       executionId: authorization?.executionId,
       mainOwnedProvenanceId: authorization?.mainOwnedProvenanceId,
     });
-    useProseStagingStore.getState().enqueueArrival({
-      stagingId: result.stagingId,
-      sceneId: result.sceneId,
-      text,
-      mode,
-    });
+    if (!useAdmission) {
+      useProseStagingStore.getState().enqueueArrival({
+        stagingId: result.stagingId,
+        sceneId: result.sceneId,
+        text,
+        mode,
+      });
+    }
     const content = {
       stagingId: result.stagingId,
       sceneId: result.sceneId,
@@ -1239,13 +1279,14 @@ async function createForeshadowTool(
     };
   }
   const title = String(params["title"] ?? "").trim();
-  if (!title) {
+  const inputError = agentWriteInputError("create_foreshadow", params);
+  if (inputError) {
     return {
       name: "create_foreshadow",
       content: null,
-      summary: "title is required",
+      summary: inputError,
       tokensUsed: 0,
-      error: "title is required",
+      error: inputError,
     };
   }
   try {
@@ -1313,6 +1354,7 @@ async function updateForeshadowTool(
   requestId?: string,
   authorization?: AgentToolAuthorization,
   context?: ChatToolRunContext,
+  owner?: MutationAuthority,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   if (Object.hasOwn(params, "secret")) {
     return {
@@ -1337,6 +1379,16 @@ async function updateForeshadowTool(
       error: "id is required",
     };
   }
+  const inputError = agentWriteInputError("update_foreshadow", params);
+  if (inputError) {
+    return {
+      name: "update_foreshadow",
+      content: null,
+      summary: inputError,
+      tokensUsed: 0,
+      error: inputError,
+    };
+  }
   const baseVersion = params["baseVersion"];
   if (
     typeof baseVersion !== "number" ||
@@ -1352,8 +1404,16 @@ async function updateForeshadowTool(
     };
   }
   try {
-    if (!requestId) {
+    if (!requestId || !owner) {
       throw new Error("update_foreshadow request identity is missing");
+    }
+    const isVisible = async () =>
+      (await readAiVisibleForeshadowIds(db, owner.projectId, id)).has(id);
+    const visible = await isVisible().catch(() => {
+      throw new Error(i18next.t("aiVisibility.unconfirmed"));
+    });
+    if (!visible || !isCurrentToolOwner(owner)) {
+      throw new Error("foreshadow not found in project");
     }
     const input = {
       requestId,
@@ -1382,20 +1442,27 @@ async function updateForeshadowTool(
       input,
       ...foreshadowOptions(authorization, context),
     );
-    // 読み直しが得られない更新では、題や欄が無いことがある。無い欄は返さず、summary は ID で言い表す。
+    // 読み直し中に除外された場合も、確定した更新は入力の欄だけで返す。
+    const state =
+      item.id === id &&
+      isCurrentToolOwner(owner) &&
+      (await isVisible().catch(() => false)) &&
+      isCurrentToolOwner(owner)
+        ? item
+        : input;
     const content = {
       id: item.id,
-      ...(item.title !== undefined ? { title: item.title } : {}),
-      ...(item.payoffConfirmed !== undefined
-        ? { payoffConfirmed: item.payoffConfirmed }
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(state.payoffConfirmed !== undefined
+        ? { payoffConfirmed: state.payoffConfirmed }
         : {}),
-      ...(item.abandoned !== undefined ? { abandoned: item.abandoned } : {}),
+      ...(state.abandoned !== undefined ? { abandoned: state.abandoned } : {}),
     };
     const json = JSON.stringify(content);
     return {
       name: "update_foreshadow",
       content,
-      summary: `Updated foreshadow '${item.title ?? item.id}'`,
+      summary: `Updated foreshadow '${input.title ?? item.id}'`,
       tokensUsed: countTokens(json),
     };
   } catch (e) {
@@ -1611,7 +1678,9 @@ export async function executeTool(
       requestId,
       boundAuthorization,
       context,
-      mutationAuthority && codexProjectId === mutationAuthority.projectId
+      mutationAuthority &&
+        (name === "update_foreshadow" ||
+          codexProjectId === mutationAuthority.projectId)
         ? mutationAuthority
         : undefined,
     );

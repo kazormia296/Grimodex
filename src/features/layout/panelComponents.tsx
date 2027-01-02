@@ -6,6 +6,7 @@ import type {
 } from "react";
 
 import { Sidebar } from "@/features/tree/Sidebar";
+import { scenesPanelPreloader } from "@/features/tree/scenesPanelLoader";
 import { SceneEditor } from "@/features/tree/SceneEditor";
 
 import type { PanelId } from "./panelIds";
@@ -147,7 +148,10 @@ export type PanelComponent =
   | FunctionComponent<SlotPanelProps>
   | LazyExoticComponent<ComponentType<SlotPanelProps>>;
 
-const PANEL_PRELOADERS: Partial<Record<PanelId, PreloadablePanel>> = {
+const PANEL_PRELOADERS: Partial<
+  Record<PanelId, Pick<PreloadablePanel, "preload" | "isLoaded">>
+> = {
+  scenes: scenesPanelPreloader,
   codex: CodexManagementPanel,
   "chat-history": ChatHistoryPanel,
   chat: ChatPanel,

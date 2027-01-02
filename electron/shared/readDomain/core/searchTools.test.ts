@@ -166,6 +166,44 @@ describe("search_scenes", () => {
     expect(result.content).toEqual([{ id: "n1", title: "T", excerpt: "魔法" }]);
   });
 
+  it("短い語の一致と順序に言及の今の名前を使わず、抜粋だけを変える", async () => {
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      sqlite.exec(`CREATE TABLE tree_nodes (
+        id TEXT, project_id TEXT, node_type TEXT, archived_at TEXT,
+        title TEXT, content TEXT
+      )`);
+      const insert = sqlite.prepare(
+        "INSERT INTO tree_nodes VALUES (?, 'p1', 'scene', NULL, ?, ?)",
+      );
+      const body = JSON.stringify({
+        type: "doc",
+        content: [{ type: "mention", attrs: { id: "v", label: "旧名" } }],
+      });
+      insert.run("b", "港", body);
+      insert.run("a", "海", doc("港"));
+      insert.run("c", "空", body);
+      const { executors } = makeCtx({
+        visibleCodexNames: async () => new Map([["v", "港町"]]),
+        read: async (sql, params) => ({
+          rows: sqlite
+            .prepare(sql)
+            .all(...(params as SQLInputValue[]))
+            .map(Object.values),
+        }),
+      });
+      expect((await executors.search_scenes({ query: "港" })).content).toEqual([
+        { id: "b", title: "港", excerpt: "@港町" },
+        { id: "a", title: "海", excerpt: "港" },
+      ]);
+      expect(
+        (await executors.search_scenes({ query: "港町" })).content,
+      ).toEqual([]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it.each(["旅立ち", "旅"])(
     "M の検索 %s は表示順で同じ SQL 行の版だけを返す",
     async (query) => {
@@ -1024,7 +1062,7 @@ describe("search_snippets: the preview of each stored form of a body", () => {
     expect(await previewOf("")).toBe("");
   });
 
-  it("search_scenes does not read a body this way: its excerpt is what it was", async () => {
+  it("search_scenes は HTML を平文で抜粋し、JSON の読み方は変えない", async () => {
     const scenes = async (content: string): Promise<string> => {
       const { executors } = makeCtx({
         fts: async () => [{ sourceType: "scene", id: "n1" }],
@@ -1033,9 +1071,7 @@ describe("search_snippets: the preview of each stored form of a body", () => {
       const result = await executors.search_scenes({ query: "アリア" });
       return (result.content as Array<{ excerpt: string }>)[0]!.excerpt;
     };
-    // The same bodies as above, in the scene's reading (prosemirrorToText): a body that is not a
-    // doc JSON is passed as it is, tags included, and a JSON that is not a doc gives nothing.
-    expect(await scenes("<p>前<br>後</p>")).toBe("<p>前<br>後</p>");
+    expect(await scenes("<p>前<br>後</p>")).toBe("前 後");
     expect(await scenes("2024")).toBe("");
     expect(await scenes("true")).toBe("");
     expect(await scenes(`{"a":1}`)).toBe("");

@@ -31,7 +31,8 @@
 //!    `updated_at` strictly later as an instant. Another, DR-UND-1, is not a rewrite
 //!    of an existing row: `restore_tree_node_state_in_tx` finishes the row that
 //!    the Undo of a delete just INSERTed, in the same transaction (class
-//!    `TreeRestoreInCreateTx`; see its contract below).
+//!    `TreeRestoreInCreateTx`; see its contract below). The authorship projection
+//!    changes marks only, retaining the body Source token for the same text.
 //!
 //! Scope of the guarantee (proposal Delta 1, (i)-(iii)): only rewrites inside one
 //! restore epoch are counted. INSERTs, whole-project restores and the FK
@@ -240,6 +241,28 @@ const MANIFEST: &[ManifestRow] = &[
         "UPDATE codex_entries",
         1,
         CodexReinsertInvalidates,
+    ),
+    // Two compare-and-set UPDATEs, one column each (`content`, `summary`). No type, no parent, no delete.
+    (
+        "src-tauri/crates/grimodex-db/src/authorship_feed/codex_entry.rs",
+        "write",
+        "UPDATE codex_entries",
+        2,
+        CodexNoTypeChange,
+    ),
+    (
+        "src-tauri/crates/grimodex-db/src/authorship_feed/note.rs",
+        "write",
+        "UPDATE tree_nodes",
+        1,
+        TreeNoScope,
+    ),
+    (
+        "src-tauri/crates/grimodex-db/src/authorship_feed/scene.rs",
+        "write",
+        "UPDATE tree_nodes",
+        1,
+        TreeNoScope,
     ),
     (
         "src-tauri/crates/grimodex-db/src/chronicle_bulk.rs",
@@ -561,7 +584,7 @@ const MANIFEST: &[ManifestRow] = &[
         "src-tauri/crates/grimodex-db/src/scene_body.rs",
         "write_scene_body_bundle",
         "UPDATE tree_nodes",
-        1,
+        2,
         TreeNoScope,
     ),
     (
@@ -1245,7 +1268,11 @@ fn only_w1_and_w2_rewrite_a_scene_without_advancing_version() {
         .collect();
     // migrate_tree_nodes_note_context is the one-shot schema migration of the
     // `context_mode` column for notes; it writes no Scene column.
+    let scene = "src-tauri/crates/grimodex-db/src/authorship_feed/scene.rs";
+    let note = "src-tauri/crates/grimodex-db/src/authorship_feed/note.rs";
     let expected: BTreeSet<(String, String)> = [
+        (scene, "write"),
+        (note, "write"),
         (
             "src-tauri/crates/grimodex-db/src/domain_writes.rs",
             "tree_node_patch_in_tx",
@@ -1281,6 +1308,19 @@ fn only_w1_and_w2_rewrite_a_scene_without_advancing_version() {
          `v{{version}}@{{updated_at}}` is only monotonic while such rewrites keep `updated_at` strictly later \
          (T method). Add the guarantee, then update this set."
     );
+
+    // The mark projection preserves the Source token. Only the expected body may be replaced.
+    for projection in [scene, note] {
+        let write = hits
+            .iter()
+            .find(|hit| hit.file == projection)
+            .expect("body projection");
+        assert_eq!(
+            assignment_columns(&write.set_text),
+            BTreeSet::from(["content".to_owned()])
+        );
+        assert_body_contains(write, &["WHERE id = ?2 AND content = ?3"]);
+    }
 
     // W1: the helper is used by the writer itself.
     let w1 = hits

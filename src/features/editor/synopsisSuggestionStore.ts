@@ -19,7 +19,6 @@ import {
   isAiFeatureBlockedByPolicy,
 } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
-import { prosemirrorToText } from "@/lib/prosemirror";
 
 interface Proposal {
   toastId: string;
@@ -86,8 +85,10 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
       if (!node || node.projectId !== owner.projectId) return;
       let hidden = false;
       try {
+        // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+        const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
         const rawContent = await loadSceneContent(id);
-        const content = prosemirrorToText(rawContent);
+        const content = prosemirrorToSceneText(rawContent);
         if (!content?.trim()) {
           toast.warning(i18next.t("editor.status.emptySceneWarning"));
           return;
@@ -101,10 +102,11 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
             return !hidden;
           },
         );
+        if (blockIfPolicyOff("bodyWrite")) return;
         await updateTreeSynopsis(id, generated.trim());
         toast.success(i18next.t("editor.status.synopsisGenerated"));
       } catch {
-        if (!hidden)
+        if (!hidden && !blockIfPolicyOff("bodyWrite"))
           toast.error(i18next.t("editor.status.synopsisGenerateFailed"));
       }
     },

@@ -3,11 +3,12 @@
 // 閉鎖と文言は 3 状態。会話の無い場面の会話では送信も閉じて別の文言を出し、
 // aiClosed の文は会話のある場面の会話でだけ出す。
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 
 vi.mock("@/features/profile-egress/profileActivationAvailability", () => ({
   PROFILE_ACTIVATION_UI_ENABLED: true,
 }));
+let reportClosure: (closed: boolean) => void;
 vi.mock("@/features/profile-egress/ProfileEgressChatClosureProbe", async () => {
   const { useEffect } = await import("react");
   return {
@@ -16,7 +17,10 @@ vi.mock("@/features/profile-egress/ProfileEgressChatClosureProbe", async () => {
     }: {
       onChange: (closed: boolean) => void;
     }) {
-      useEffect(() => onChange(true), [onChange]);
+      useEffect(() => {
+        reportClosure = onChange;
+        onChange(true);
+      }, [onChange]);
       return null;
     },
   };
@@ -50,7 +54,6 @@ vi.mock("./chatApi", () => ({
   deleteSession: vi.fn(),
   listMessages: vi.fn(() => Promise.resolve([])),
   listSummaries: vi.fn(() => Promise.resolve([])),
-  getSummaryGeneration: vi.fn(() => Promise.resolve(1)),
   addMessage: vi.fn(() => Promise.resolve({})),
   saveMessagePrompt: vi.fn(() => Promise.resolve()),
   updateSessionTitle: vi.fn(() => Promise.resolve()),
@@ -196,6 +199,26 @@ describe("chat panel の送信の閉鎖（定数 true、閉）", () => {
     await waitFor(() => expect(lastInput().policyDisabled).toBe(true));
     await expect(lastInput().onSend!("本文")).resolves.toBe(false);
     expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("順番待ちの間に送信が閉じたら準備を通さない", async () => {
+    let prepare!: () => Promise<boolean>;
+    setChat({
+      chatScope: "project",
+      activeSessionId: "s2",
+      sessions: [session("s2", null)],
+      isStreaming: true,
+      sendMessage: vi.fn(async (_, __, options) => {
+        prepare = options._prepareQueued;
+        options._onQueued();
+      }),
+    });
+    render(<ChatPanel />);
+    await closedNotice();
+    act(() => reportClosure(false));
+    await expect(lastInput().onSend!("続き")).resolves.toBe(true);
+    act(() => reportClosure(true));
+    await expect(prepare()).resolves.toBe(false);
   });
 
   it("会話のある場面の会話：Enter の送信は今のまま受け付ける", async () => {

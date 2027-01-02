@@ -1,0 +1,212 @@
+{
+  "schemaVersion": 1,
+  "nodes": {
+    "payoff": { "nodeType": "scene", "contextMode": null },
+    "scene": { "nodeType": "scene", "contextMode": null },
+    "scene-hidden-mode": { "nodeType": "scene", "contextMode": "hidden" },
+    "archived-scene": {
+      "nodeType": "scene",
+      "contextMode": null,
+      "archived": true
+    },
+    "other-project-scene": {
+      "nodeType": "scene",
+      "contextMode": null,
+      "project": "other"
+    },
+    "default-note": { "nodeType": "note", "contextMode": null },
+    "always-note": { "nodeType": "note", "contextMode": "always" },
+    "mentioned-note": { "nodeType": "note", "contextMode": "mentioned" },
+    "suppress-note": { "nodeType": "note", "contextMode": "suppress" },
+    "archived-note": {
+      "nodeType": "note",
+      "contextMode": null,
+      "archived": true
+    },
+    "excluded-note": { "nodeType": "note", "contextMode": "hidden" },
+    "second-excluded-note": { "nodeType": "note", "contextMode": "hidden" },
+    "unknown-mode-note": { "nodeType": "note", "contextMode": "future" },
+    "empty-mode-note": { "nodeType": "note", "contextMode": "" },
+    "archived-excluded-note": {
+      "nodeType": "note",
+      "contextMode": "hidden",
+      "archived": true
+    },
+    "other-project-excluded-note": {
+      "nodeType": "note",
+      "contextMode": "hidden",
+      "project": "other"
+    },
+    "excluded-folder": { "nodeType": "folder", "contextMode": "hidden" },
+    "note-in-excluded-folder": {
+      "nodeType": "note",
+      "contextMode": null,
+      "parent": "excluded-folder"
+    }
+  },
+  "cases": [
+    { "id": "no-setup", "visible": true, "setups": [] },
+    {
+      "id": "one-excluded-note",
+      "visible": false,
+      "setups": [{ "node": "excluded-note", "orphan": false }]
+    },
+    {
+      "id": "two-excluded-notes",
+      "visible": false,
+      "setups": [
+        { "node": "excluded-note", "orphan": false },
+        { "node": "second-excluded-note", "orphan": false }
+      ]
+    },
+    {
+      "id": "unknown-mode-note",
+      "visible": false,
+      "setups": [{ "node": "unknown-mode-note", "orphan": false }]
+    },
+    {
+      "id": "empty-mode-note",
+      "visible": false,
+      "setups": [{ "node": "empty-mode-note", "orphan": false }]
+    },
+    {
+      "id": "default-note",
+      "visible": true,
+      "setups": [{ "node": "default-note", "orphan": false }]
+    },
+    {
+      "id": "always-note",
+      "visible": true,
+      "setups": [{ "node": "always-note", "orphan": false }]
+    },
+    {
+      "id": "mentioned-note",
+      "visible": true,
+      "setups": [{ "node": "mentioned-note", "orphan": false }]
+    },
+    {
+      "id": "suppress-note",
+      "visible": true,
+      "setups": [{ "node": "suppress-note", "orphan": false }]
+    },
+    {
+      "id": "scene",
+      "visible": true,
+      "setups": [{ "node": "scene", "orphan": false }]
+    },
+    {
+      "id": "scene-with-hidden-mode",
+      "visible": true,
+      "setups": [{ "node": "scene-hidden-mode", "orphan": false }]
+    },
+    {
+      "id": "excluded-note-and-scene",
+      "visible": true,
+      "setups": [
+        { "node": "excluded-note", "orphan": false },
+        { "node": "scene", "orphan": false }
+      ]
+    },
+    {
+      "id": "excluded-note-and-visible-note",
+      "visible": true,
+      "setups": [
+        { "node": "excluded-note", "orphan": false },
+        { "node": "default-note", "orphan": false }
+      ]
+    },
+    {
+      "id": "note-in-excluded-folder",
+      "visible": true,
+      "setups": [{ "node": "note-in-excluded-folder", "orphan": false }]
+    },
+    {
+      "id": "archived-scene-only",
+      "visible": true,
+      "setups": [{ "node": "archived-scene", "orphan": false }]
+    },
+    {
+      "id": "archived-visible-note-only",
+      "visible": true,
+      "setups": [{ "node": "archived-note", "orphan": false }]
+    },
+    {
+      "id": "orphan-on-scene-only",
+      "visible": true,
+      "setups": [{ "node": "scene", "orphan": true }]
+    },
+    {
+      "id": "other-project-scene-only",
+      "visible": true,
+      "setups": [{ "node": "other-project-scene", "orphan": false }]
+    },
+    {
+      "id": "other-project-excluded-note-only",
+      "visible": false,
+      "setups": [{ "node": "other-project-excluded-note", "orphan": false }]
+    },
+    {
+      "id": "missing-node-only",
+      "visible": false,
+      "setups": [{ "node": "missing", "orphan": false }]
+    },
+    {
+      "id": "missing-node-and-scene",
+      "visible": true,
+      "setups": [
+        { "node": "missing", "orphan": false },
+        { "node": "scene", "orphan": false }
+      ]
+    },
+    {
+      "id": "missing-node-and-excluded-note",
+      "visible": false,
+      "setups": [
+        { "node": "missing", "orphan": false },
+        { "node": "excluded-note", "orphan": false }
+      ]
+    },
+    {
+      "id": "excluded-note-and-archived-scene",
+      "visible": false,
+      "setups": [
+        { "node": "excluded-note", "orphan": false },
+        { "node": "archived-scene", "orphan": false }
+      ]
+    },
+    {
+      "id": "excluded-note-and-orphan-on-scene",
+      "visible": false,
+      "setups": [
+        { "node": "excluded-note", "orphan": false },
+        { "node": "scene", "orphan": true }
+      ]
+    },
+    {
+      "id": "excluded-note-and-other-project-scene",
+      "visible": false,
+      "setups": [
+        { "node": "excluded-note", "orphan": false },
+        { "node": "other-project-scene", "orphan": false }
+      ]
+    },
+    {
+      "id": "excluded-note-with-archived-note",
+      "visible": false,
+      "setups": [
+        { "node": "excluded-note", "orphan": false },
+        { "node": "archived-note", "orphan": false }
+      ]
+    },
+    {
+      "id": "orphan-on-excluded-note-only",
+      "visible": false,
+      "setups": [{ "node": "excluded-note", "orphan": true }]
+    },
+    {
+      "id": "archived-excluded-note-only",
+      "visible": false,
+      "setups": [{ "node": "archived-excluded-note", "orphan": false }]
+    }
+  ]
+}

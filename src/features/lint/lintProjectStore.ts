@@ -7,15 +7,21 @@
  */
 
 import { create } from "zustand";
+import {
+  getLoadedProjectId,
+  getProjectRevision,
+  subscribeCurrentProjectChange,
+} from "@/application/project/currentProjectAuthority";
+import {
+  getCurrentWorkspaceIdentity,
+  getWorkspaceBindingRevision,
+  subscribeCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import i18next from "@/lib/i18n";
 import { useLintConfigStore } from "./lintConfigStore";
 import { resolveLintLanguage } from "./types";
 import type { Diagnostic, Utf16Range } from "./types";
-import {
-  scanProject,
-  type ProjectScanProgress,
-  type ScannedScene,
-} from "./projectScan";
+import { scanProject, type ScannedScene } from "./projectScan";
 
 /**
  * A deferred "open scene, then jump to this range" action. Written by
@@ -30,14 +36,24 @@ export interface PendingJump {
 
 export type ScanPhase = "idle" | "running" | "done" | "cancelled" | "error";
 
+interface ScanOwner {
+  projectId: string;
+  projectRevision: number;
+  workspaceRevision: number;
+  controller: AbortController;
+  /** 直近の完了分の無効化。再検査中の修正とは分けておく。 */
+  invalidatedSceneIds: Set<string>;
+  changedDuringScan: Set<string>;
+}
+
 interface LintProjectState {
+  owner: ScanOwner | null;
   phase: ScanPhase;
   completed: number;
   total: number;
   currentSceneId: string | null;
   currentSceneTitle: string | null;
   scenes: ScannedScene[];
-  /** Flattened diagnostic list tagged with sceneId for panel display. */
   fatalError: string | null;
   /** Timestamp when this result set was produced (for UI freshness hint). */
   completedAt: number | null;
@@ -45,6 +61,7 @@ interface LintProjectState {
   start: (projectId: string) => Promise<void>;
   cancel: () => void;
   clear: () => void;
+  invalidateScene: (sceneId: string, owner: ScanOwner | null) => void;
   /**
    * Replace a scanned scene's diagnostics in place. `sceneText` may be
    * passed when the scene body changed (e.g. after a Fix re-lint) so the
@@ -62,10 +79,43 @@ interface LintProjectState {
   consumeJump: (sceneId: string) => PendingJump | null;
 }
 
-let activeController: AbortController | null = null;
+function isCurrent(owner: ScanOwner): boolean {
+  return (
+    owner.projectId === getLoadedProjectId() &&
+    owner.projectRevision === getProjectRevision() &&
+    owner.workspaceRevision === getWorkspaceBindingRevision()
+  );
+}
 
-export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
-  phase: "idle",
+/** 完了した検査のうち、無効化されていない場面の指摘は引き続き使える。 */
+export function completedProjectScan(
+  state: LintProjectState,
+): ScannedScene[] | null {
+  return state.phase === "done" && state.owner && isCurrent(state.owner)
+    ? state.scenes
+    : null;
+}
+
+/** 無効化した場面を含む範囲は、指摘が残っていなくても検査済みではない。 */
+export function projectScanStatus(
+  state: LintProjectState,
+  folderSceneIds: readonly string[] | null,
+): "current" | "invalidated" | "incomplete" {
+  if (!state.owner || !isCurrent(state.owner)) return "incomplete";
+  const { invalidatedSceneIds } = state.owner;
+  if (
+    invalidatedSceneIds.size > 0 &&
+    (folderSceneIds === null ||
+      folderSceneIds.some((id) => invalidatedSceneIds.has(id)))
+  ) {
+    return "invalidated";
+  }
+  return state.phase === "done" ? "current" : "incomplete";
+}
+
+const emptyScan = {
+  owner: null,
+  phase: "idle" as const,
   completed: 0,
   total: 0,
   currentSceneId: null,
@@ -74,6 +124,10 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
   fatalError: null,
   completedAt: null,
   pendingJump: null,
+};
+
+export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
+  ...emptyScan,
 
   requestJump: (jump) => set({ pendingJump: jump }),
 
@@ -85,11 +139,28 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
   },
 
   start: async (projectId) => {
-    // If a scan is already running, ignore — user should cancel first.
-    if (get().phase === "running") return;
+    if (projectId !== getLoadedProjectId() || !getCurrentWorkspaceIdentity())
+      return;
+    const previous = get().owner;
+    if (previous && get().phase === "running" && isCurrent(previous)) return;
+    previous?.controller.abort();
+    // 同じ作品の再検査も、実行ごとの owner の参照で区別する。
+    const owner = {
+      projectId,
+      projectRevision: getProjectRevision(),
+      workspaceRevision: getWorkspaceBindingRevision(),
+      controller: new AbortController(),
+      invalidatedSceneIds:
+        previous && isCurrent(previous)
+          ? previous.invalidatedSceneIds
+          : new Set<string>(),
+      changedDuringScan: new Set<string>(),
+    };
     const cfgStore = useLintConfigStore.getState();
     if (!cfgStore.isLoaded) {
       set({
+        ...emptyScan,
+        owner,
         phase: "error",
         fatalError: i18next.t(
           "lint.error.configLoadingWait",
@@ -102,6 +173,8 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
     const language = resolveLintLanguage();
     if (!effective.enabled) {
       set({
+        ...emptyScan,
+        owner,
         phase: "error",
         fatalError: i18next.t(
           "lint.error.linterDisabled",
@@ -113,34 +186,12 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
     const codexRule = effective.rules["codex/name-inconsistency"];
     const includeCodex = Boolean(codexRule && codexRule.enabled !== false);
 
-    const controller = new AbortController();
-    activeController = controller;
-    set({
-      phase: "running",
-      completed: 0,
-      total: 0,
-      currentSceneId: null,
-      currentSceneTitle: null,
-      scenes: [],
-      fatalError: null,
-      completedAt: null,
-    });
-
-    const onProgress = (p: ProjectScanProgress) => {
-      // Don't clobber 'cancelled' → 'running' if cancel fired between
-      // tick and reaching here.
-      if (get().phase !== "running") return;
-      set({
-        completed: p.completed,
-        total: p.total,
-        currentSceneId: p.currentSceneId,
-        currentSceneTitle: p.currentSceneTitle,
-      });
-    };
-    const onSceneComplete = (scene: ScannedScene) => {
-      // Stream-append so the panel can show results as they arrive.
-      if (get().phase !== "running") return;
-      set((s) => ({ scenes: [...s.scenes, scene] }));
+    set({ ...emptyScan, owner, phase: "running" });
+    const canPublish = () => {
+      if (get().owner !== owner || get().phase !== "running") return false;
+      if (isCurrent(owner)) return true;
+      get().clear();
+      return false;
     };
 
     const result = await scanProject({
@@ -148,14 +199,17 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
       language,
       baseConfig: cfgStore.getWireConfig(),
       includeCodex,
-      signal: controller.signal,
-      onProgress,
-      onSceneComplete,
+      signal: owner.controller.signal,
+      onProgress: (progress) => {
+        if (canPublish()) set(progress);
+      },
+      onSceneComplete: (scene) => {
+        if (canPublish() && !owner.changedDuringScan.has(scene.sceneId))
+          set((s) => ({ scenes: [...s.scenes, scene] }));
+      },
     });
 
-    // If another scan took over while this one was running, don't touch state.
-    if (activeController !== controller) return;
-    activeController = null;
+    if (!canPublish()) return;
 
     if (result.fatalError) {
       set({
@@ -165,9 +219,13 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
       });
       return;
     }
+    // 全章検査を完走したときだけ、検査中に再び古くなった場面に入れ替える。
+    if (result.finished) owner.invalidatedSceneIds = owner.changedDuringScan;
     set({
       phase: result.finished ? "done" : "cancelled",
-      scenes: result.scenes,
+      scenes: result.scenes.filter(
+        (scene) => !owner.changedDuringScan.has(scene.sceneId),
+      ),
       completedAt: Date.now(),
       currentSceneId: null,
       currentSceneTitle: null,
@@ -175,31 +233,29 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
   },
 
   cancel: () => {
-    if (activeController) {
-      activeController.abort();
-    }
-    // Flip phase immediately so the UI reflects user intent without
-    // waiting for the active tick to notice.
-    if (get().phase === "running") {
-      set({ phase: "cancelled", completedAt: Date.now() });
-    }
+    if (get().phase !== "running") return;
+    get().owner?.controller.abort();
+    set({
+      phase: "cancelled",
+      completedAt: Date.now(),
+      currentSceneId: null,
+      currentSceneTitle: null,
+      pendingJump: null,
+    });
   },
 
   clear: () => {
-    if (activeController) {
-      activeController.abort();
-      activeController = null;
-    }
-    set({
-      phase: "idle",
-      completed: 0,
-      total: 0,
-      currentSceneId: null,
-      currentSceneTitle: null,
-      scenes: [],
-      fatalError: null,
-      completedAt: null,
-    });
+    get().owner?.controller.abort();
+    set(emptyScan);
+  },
+
+  invalidateScene: (sceneId, owner) => {
+    if (!owner || get().owner !== owner || !isCurrent(owner)) return;
+    if (get().phase === "running") owner.changedDuringScan.add(sceneId);
+    else if (get().phase === "done") owner.invalidatedSceneIds.add(sceneId);
+    set((s) => ({
+      scenes: s.scenes.filter((scene) => scene.sceneId !== sceneId),
+    }));
   },
 
   replaceSceneDiagnostics: (sceneId, diagnostics, sceneText) => {
@@ -216,3 +272,11 @@ export const useLintProjectStore = create<LintProjectState>()((set, get) => ({
     }));
   },
 }));
+
+// 作業場の束縛解除は作品の同期リセットより先に起きる。
+function discardOldScan() {
+  const { owner, clear } = useLintProjectStore.getState();
+  if (owner && !isCurrent(owner)) clear();
+}
+subscribeCurrentWorkspaceIdentity(discardOldScan);
+subscribeCurrentProjectChange(discardOldScan);
