@@ -287,12 +287,15 @@ export function resumeOwnHeldSynopsis(
   owner: PendingSynopsisSaveOwner,
   except: HeldSynopsis,
 ): void {
+  // 保留した順ではなく、打った順（order）で一番新しい入力を書く。
   const own = heldDrafts
     .filter(
       ({ key: heldKey, request }) =>
         heldKey === key && request.owner === owner && request !== except,
     )
-    .at(-1)?.request;
+    .reduce<
+      PendingSynopsisSave | undefined
+    >((latest, { request }) => (latest === undefined || request.order > latest.order ? request : latest), undefined);
   if (!own) return;
   const slot = slotsByKey.get(key);
   if (slot?.pending || slot?.failed || slot?.runningRequest) return;
