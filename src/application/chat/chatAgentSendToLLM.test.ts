@@ -246,7 +246,7 @@ describe("エージェント送信のコールバック", () => {
     };
     sendAgentMessage.mockImplementationOnce(async (_, _tools, context) => {
       expect(context.sendSources).toBe(sendSources);
-      context.onRebuilt?.(system, "replacement");
+      context.onSendAccepted?.(system, "replacement");
       return response;
     });
     const send = createAgentSendToLLM({
