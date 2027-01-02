@@ -141,6 +141,10 @@ export const summaryBody = (summary: string): string =>
     .replace(/^(?:\s*<!-- gen=[^>]*-->)+/, "")
     .trim();
 
+/** 前の世代の内容を引き継ぐ要約か。途中で切れた要約と、本文の無い要約は引き継がない。 */
+export const inheritsEarlierSummaries = (summary: string): boolean =>
+  !isCutSummary(summary) && !!summaryBody(summary);
+
 /**
  * 送信に並べる要約（世代の順の列から選ぶ）。次の世代の要約は、並べていた要約を入力に含むので、
  * 続きのある要約は外す。途中で切れた要約は前の内容を引き継いだとは言えないので、続きに数えず、

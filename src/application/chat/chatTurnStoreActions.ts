@@ -42,6 +42,7 @@ import {
   isTruncatedStopReason,
   streamAssistantMetadata,
   historyToSend,
+  readSentSummaries,
   sendableHistory,
   continuationReasonAfterTurn,
   agentEndMetadata,
@@ -664,12 +665,24 @@ export function createChatTurnStoreActions(
       };
       const { persistCompletedTurn, preserveFailedAnchoredTurn } = recovery;
       const { hasManualSessionTitleInStore, hasManualSessionTitle } = recovery;
-      const prepareContext = (conversationMessages: ChatMessage[]) => {
+      const isPriorRow = ({ id }: ChatMessage) =>
+        id !== userMsg.id && id !== assistantMsg.id;
+      /** 今回の仮の 2 行を除いた履歴と、それに合わせた文脈を組む。 */
+      const prepareContext = async (shown: ChatMessage[]) => {
         const mentions = agentRun?.captureMentions(options) ?? options;
-        return get().refreshContextLayers({
+        const { restore, summaries } = await readSentSummaries(
+          chatApi,
+          publicWebSearchPath ? null : sessionIdForPersist,
+          shown,
+        );
+        const rows = restore(shown);
+        const history = historyToSend(rows).filter(isPriorRow);
+        if (shouldAbortTurn()) return { rows, history, prepared: null };
+        const prepared = await get().refreshContextLayers({
           purpose: "send",
           turnSessionId: sessionIdForPersist,
-          conversationMessages,
+          conversationMessages: [...history, userMsg],
+          conversationSummaries: summaries,
           outgoingUserMessage: content,
           commandInstruction,
           mentionedSceneIds: mentions?.mentionedSceneIds,
@@ -685,6 +698,7 @@ export function createChatTurnStoreActions(
           isAuthorized: () => !shouldAbortTurn(),
           strict: true,
         });
+        return { rows, history, prepared };
       };
       // 混入した回を先に解放し、再読込みで仮の行を重ね直さない。
       const reloadHistory = () => {
@@ -822,13 +836,7 @@ export function createChatTurnStoreActions(
             if (cancelBeforeTransport()) return;
           }
           if (hasForeignHistory(get(), agentMessages)) return reloadHistory();
-          const summarizedAgentHistory = historyToSend(agentMessages).filter(
-            ({ id }) => id !== userMsg.id && id !== assistantMsg.id,
-          );
-          const prepared = await prepareContext([
-            ...summarizedAgentHistory,
-            userMsg,
-          ]);
+          const { history, prepared } = await prepareContext(agentMessages);
           if (cancelBeforeTransport()) return;
           if (hasForeignHistory(get(), agentMessages)) return reloadHistory();
           agentRun?.captureInjection(prepared?.injectionExposure);
@@ -842,7 +850,7 @@ export function createChatTurnStoreActions(
           const fullyInjectedIds = new Set(prepared?.fullyInjectedIds ?? []);
           const agentMsgs = buildAgentPayloadMessages({
             systemPrompt: systemPromptForAgent,
-            history: summarizedAgentHistory,
+            history,
             content,
           });
           // Token budget + thinking params
@@ -1432,18 +1440,6 @@ export function createChatTurnStoreActions(
           if (cancelBeforeTransport()) return;
         }
         if (hasForeignHistory(get(), currentMessages)) return reloadHistory();
-        // 要約後の一覧から今回の仮の2行を除き、App Server の初期履歴と版の計算で二重に扱わない。
-        const priorHistoryMessages = sendableHistory(currentMessages).filter(
-          (message) =>
-            message.id !== userMsg.id && message.id !== assistantMsg.id,
-        );
-
-        const messagesForApi: ChatMessage[] = [
-          ...historyToSend(currentMessages).filter(
-            ({ id }) => id !== userMsg.id && id !== assistantMsg.id,
-          ),
-          userMsg,
-        ];
 
         let systemCacheSegments: string[] | undefined;
         let systemVolatileTail: string | undefined;
@@ -1451,10 +1447,14 @@ export function createChatTurnStoreActions(
         let sentContextTokenCount: number | null = null;
 
         if (cancelBeforeTransport()) return;
-        const prepared = await prepareContext(messagesForApi);
+        const { rows, history, prepared } =
+          await prepareContext(currentMessages);
         if (cancelBeforeTransport()) return;
 
         if (hasForeignHistory(get(), currentMessages)) return reloadHistory();
+        // App Server の初期履歴と版の計算に使う。
+        const priorHistoryMessages = sendableHistory(rows).filter(isPriorRow);
+        const messagesForApi: ChatMessage[] = [...history, userMsg];
         const systemPrompt = prepared?.prompt ?? "";
         systemCacheSegments = prepared?.cacheSegments;
         systemVolatileTail = prepared?.volatileTail;

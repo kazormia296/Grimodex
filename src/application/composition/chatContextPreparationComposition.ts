@@ -797,6 +797,14 @@ async function fillSelectedNoteBodies(
   }
 }
 
+/** 先に選んだ要約がある時は、それを使って読み直さない。 */
+const chosenSummaries = (input: ChatContextPreparationInput) => {
+  const summaries = input.omitUnboundedConversationContext
+    ? []
+    : input.conversationSummaries;
+  return summaries && { listSummaries: async () => [...summaries] };
+};
+
 async function prepareCapturedScene(
   input: ChatContextPreparationInput,
   captured: CapturedSceneContext,
@@ -919,9 +927,9 @@ async function prepareCapturedScene(
             {
               ...sourceDeps,
               ...(input.omitUnboundedConversationContext && {
-                listSummaries: async () => [],
                 fetchChatRecall: async () => [],
               }),
+              ...chosenSummaries(input),
               completeSceneBodies: async (context) => {
                 // 開いているノートを選んだ場合も、見出し・本文は L4 のノートだけに置く。
                 if (currentNoteMentioned)
@@ -1036,9 +1044,7 @@ async function prepareCapturedNonScene(
         collectContext: (sourceRequest, deps) =>
           collectNonSceneContext(sourceRequest, {
             ...deps,
-            ...(input.omitUnboundedConversationContext && {
-              listSummaries: async () => [],
-            }),
+            ...chosenSummaries(input),
             async completeSceneBodies(context) {
               if (noteIds.size) {
                 await fillSelectedNoteBodies(

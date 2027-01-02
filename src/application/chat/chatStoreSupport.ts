@@ -48,7 +48,8 @@ function hasMastraFailureCode(message: string): boolean {
 }
 
 /**
- * 入力の全体が AI の上限を超えたと明言する文だけを当てる。単独の「too long」
+ * 入力の全体が AI の上限を超えたと明言する文と、必ず入れる焦点の文だけで入力の枠を超えた時の
+ * 文（`RequiredFocusBudgetError`）だけを当てる。単独の「too long」
  * や出力の上限、道具の引数の長さ、429・401 の判定（再試行に使う分類）は当てない。
  * 分類（classifyError）は変えず、表示の文だけをこの関数で決める。
  */
@@ -56,7 +57,8 @@ export function isContextWindowOverflow(message: string): boolean {
   return (
     /\bAI_CONTEXT_WINDOW_EXCEEDED\b/.test(message) ||
     /\bcontext_length_exceeded\b/i.test(message) ||
-    /\bcontext window exceeded\b/i.test(message)
+    /\bcontext window exceeded\b/i.test(message) ||
+    message.includes("required focus context exceeds the available budget")
   );
 }
 
@@ -224,6 +226,7 @@ export {
   sendableHistory,
   parseMetadataRecord,
 } from "./chatAssistantRowReservation";
+export { readSentSummaries } from "./chatSummaryRestore";
 
 export { isTruncatedStopReason };
 export {
