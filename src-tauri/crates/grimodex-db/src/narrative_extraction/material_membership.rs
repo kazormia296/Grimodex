@@ -57,6 +57,14 @@ pub struct RevisionMaterialMembership {
     pub verified_artifacts: Vec<VerifiedArtifact>,
 }
 
+impl RevisionMaterialMembership {
+    pub fn has_sent_mentions(&self) -> bool {
+        self.verified_artifacts
+            .iter()
+            .any(|a| a.artifact_kind == super::repository::SENT_MENTIONS)
+    }
+}
+
 fn unavailable(status: RosterStatus, code: &'static str) -> MaterialMembershipRead {
     MaterialMembershipRead::Unavailable {
         status,
