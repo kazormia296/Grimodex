@@ -155,7 +155,6 @@ export function createChatContextStoreActions(
         mentionedSceneIds?: string[];
         mentionedCodexIds?: string[];
         commandInstruction?: string;
-        omitSystemRows?: boolean;
       },
     ): Promise<string> => {
       const before = get();
@@ -239,11 +238,7 @@ export function createChatContextStoreActions(
             history: routePolicy.publicWebSearchPath ? [] : history,
             content: userInput,
           })
-        : buildChatPayloadMessages(
-            options?.omitSystemRows
-              ? copyMessages.filter(({ role }) => role !== "system")
-              : copyMessages,
-          );
+        : buildChatPayloadMessages(copyMessages);
       for (const { role, content } of body)
         parts.push("[" + role + "]\n" + content);
       return parts.join("\n\n---\n\n");
