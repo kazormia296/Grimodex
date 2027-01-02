@@ -15034,6 +15034,35 @@ describe("useChatStore", () => {
             );
         });
 
+        it.each([
+          ["前の世代が無い", [], [first], [], "要約なし"],
+          ["前の世代がある", ["a1"], [first, second], [], first.summary],
+          [
+            "前の世代の行が一覧にある",
+            ["a1"],
+            [first, second],
+            [marker(first)],
+            "要約なし",
+          ],
+        ])(
+          "要約を保存した後、畳む前に止めた会話では、その返答を原文だけで送る：%s時",
+          async (_, folded, saved, markers, inSystem) => {
+            save(...saved);
+            open(folded, markers, "a1");
+            const { copy, sent } = await copyThenSend(agentMode);
+            expect(copy).toBe(sent);
+            expect(copy).toContain(`[system]\n指示 ${inSystem}\n`);
+            for (const n of [1, 2, 3])
+              expect(copy.split(`返答${n}`)).toHaveLength(
+                folded.includes(`a${n}`) ? 1 : 2,
+              );
+            expect(copy.split("1 世代目の要約")).toHaveLength(
+              folded.length ? 2 : 1,
+            );
+            expect(copy).not.toContain("2 世代目の要約");
+          },
+        );
+
         it("途中で切れた要約が 3 つ続いても、送る文は変えず、外れた返答の数を記録する", async () => {
           const cuts = [
             summary(1, ["a1"]),
