@@ -3,6 +3,8 @@ use crate::send::dispatch::*;
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
 
+mod reply_parity_tests;
+
 const SCENE: &str = "scene-own";
 
 #[derive(Clone)]
