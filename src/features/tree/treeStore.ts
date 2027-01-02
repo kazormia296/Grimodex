@@ -48,6 +48,7 @@ import {
   readScenePhase,
   recomputeCodexSceneOrder,
 } from "@/features/codex/phaseProjection";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { cmpKeys, generateKeyBetween } from "./fractionalIndex";
 import { hasRegisteredSourceRoot } from "@/features/external-mount/api";
@@ -1869,6 +1870,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       },
       afterRestore: async () => {
         if (!restoredScene) return;
+        // 入れ直した場面の言及の行は、本文を走査して揃える。
+        scheduleMentionBackfill(projectId);
         const result = { skippedLinks: skippedLinks.splice(0), linksExpired };
         restoredScene = false;
         linksExpired = false;

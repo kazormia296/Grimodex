@@ -25,6 +25,7 @@ import {
   listCodexTypes,
   createCodexType,
 } from "@/features/codex/typeApi";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { createNode, listNodes, updateNode } from "@/features/tree/api";
 import {
   assertImportDestinationCurrent,
@@ -713,6 +714,10 @@ export async function importTree(
   }
 
   await insertNodes(roots, null);
+  // 取り込んだ場面の言及は、全部を書き終えた後の 1 回の走査で揃える。
+  if (createdSceneIds.length > 0) {
+    scheduleMentionBackfill(destination.projectId);
+  }
 
   if (imported > 0) {
     // 取り込み先は今開いている作品なので、末尾につなぐ形で正しい。

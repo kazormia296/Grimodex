@@ -100,6 +100,7 @@ import {
   rememberDiskContent,
 } from "./diskContentBaseline";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { scheduleBodyMentionScan } from "@/features/editor/persistSceneBody";
 import { publishExternalDocumentReload } from "@/lib/externalDocumentReloadRegistry";
 import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutationRegistry";
@@ -1448,9 +1449,19 @@ async function reconcileRoot(
   batch?: string[],
 ): Promise<void> {
   const replacedTitles = batch ?? [];
+  const createdSceneIds: string[] = [];
   try {
-    await reconcileRootFiles(root, scan, projectId, isCurrent, replacedTitles);
+    await reconcileRootFiles(
+      root,
+      scan,
+      projectId,
+      isCurrent,
+      replacedTitles,
+      createdSceneIds,
+    );
   } finally {
+    // 新しい場面の言及は、照合を終えた後の 1 回の走査で揃える。
+    if (createdSceneIds.length > 0) scheduleMentionBackfill(projectId);
     if (!batch && isCurrent()) announceReplacedScenes(replacedTitles);
   }
 }
@@ -1461,6 +1472,7 @@ async function reconcileRootFiles(
   projectId: string,
   isCurrent: MountAuthorityGuard,
   replacedTitles: string[],
+  createdSceneIds: string[],
 ): Promise<void> {
   const failureRevisionAtStart = fileEventFailureRevision;
   assertMountAuthorityCurrent(isCurrent);
@@ -1671,6 +1683,7 @@ async function reconcileRootFiles(
         projectId,
         isCurrent,
         replacedTitles,
+        createdSceneIds,
       );
     }
     assertMountAuthorityCurrent(isCurrent);
@@ -1809,6 +1822,7 @@ async function upsertSceneFromFile(
   projectId: string,
   isCurrent: MountAuthorityGuard,
   replacedTitles: string[],
+  createdSceneIds: string[],
 ): Promise<void> {
   assertMountAuthorityCurrent(isCurrent);
   const uri = buildSourceUri(root.id, file.relPath);
@@ -1867,6 +1881,7 @@ async function upsertSceneFromFile(
       },
     },
   );
+  createdSceneIds.push(node.id);
   rememberDiskContent(node.id, uri, file.content);
   assertMountAuthorityCurrent(isCurrent);
   scheduleCommittedSceneIndex(node.id);
