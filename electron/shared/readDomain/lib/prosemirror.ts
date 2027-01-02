@@ -39,7 +39,7 @@ function mayContainMention(content: string): boolean {
   );
 }
 
-function isHtmlBody(body: string): boolean {
+export function isHtmlBody(body: string): boolean {
   return (
     typeof body === "string" &&
     !body.trimStart().startsWith("{") &&

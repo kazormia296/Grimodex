@@ -24,6 +24,7 @@ vi.mock("@/features/foreshadow/foreshadowStore", () => ({
   useForeshadowStore: () => ({
     auditingChapterIds: new Set(),
     auditResults: {},
+    auditUnreadableScenes: {},
   }),
 }));
 vi.mock("@/features/foreshadow/api", () => ({
