@@ -67,7 +67,8 @@ export function RenamePropagationDialog() {
     occurrences.find((o) => o.rubyReading)?.rubyReading ?? "";
   // 読みが分かれる時は、ルビの行を作者が選んだ時だけ改名する。
   const [checked, setChecked] = useState<Record<string, boolean>>({});
-  const [rubyReading, setRubyReading] = useState("");
+  // 未編集の時だけ各行の読みを残す。初期値への書き戻しも編集に含める。
+  const [rubyReading, setRubyReading] = useState<string>();
   useEffect(() => {
     if (!pending) return;
     const mixed = occurrences.some(
@@ -79,7 +80,7 @@ export function RenamePropagationDialog() {
         !ambiguous && !o.ruby && !(mixed && o.rubyReading !== undefined);
     }
     setChecked(init);
-    setRubyReading(initialReading);
+    setRubyReading(undefined);
   }, [pending, occurrences, ambiguous, initialReading]);
 
   const groups = useMemo<Group[]>(() => {
@@ -125,7 +126,7 @@ export function RenamePropagationDialog() {
         oldName: pending.oldName,
         newName: pending.newName,
         selected,
-        rubyReading: rubyReading === initialReading ? undefined : rubyReading,
+        rubyReading,
       });
       close();
     } catch (e) {
@@ -169,7 +170,7 @@ export function RenamePropagationDialog() {
             <span>{t("codex.rename.rubyReading")}</span>
             <input
               type="text"
-              value={rubyReading}
+              value={rubyReading ?? initialReading}
               onChange={(e) => setRubyReading(e.target.value)}
               disabled={isApplying}
               data-testid="rename-ruby-reading"
