@@ -1335,7 +1335,7 @@ describe("Scene interpretation card operations", () => {
     reapprove.mockReturnValue(pending.promise);
     renderSection();
     await openSection();
-    // 呼出しを待っただけでは描画が済んでいないことがあるので、出るまで待つ。
+    // 呼出しの確認だけでは描画の完了は分からないので、出るまで待つ。
     const ra7 = await screen.findByTestId(
       "scene-interpretation-reapprove",
       {},

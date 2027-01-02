@@ -2393,7 +2393,7 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
 
   /**
    * 保持を選ぶ。書込みは非同期で、中央を閉じた後は 1 秒の debounce も挟むので、
-   * 混んだ機械では下の固定の待ちの間に終わらないことがある。書かれた値は、
+   * 混んだ機械では、下の固定の待ちより後に終わる場合もある。書かれた値は、
    * 呼び手が waitFor で待つ。
    */
   async function keepMine(view: ReturnType<typeof render>) {
