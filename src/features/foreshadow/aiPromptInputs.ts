@@ -1,5 +1,6 @@
 import type { JSONContent } from "@tiptap/core";
 import { mentionIdsInDocs, prosemirrorToSceneText } from "@/lib/prosemirror";
+import { withoutSceneBeats } from "@/lib/withoutSceneBeats";
 import { useCodexStore } from "@/features/codex/codexStore";
 import {
   intentForAi,
@@ -53,9 +54,7 @@ export async function proposalInput(req: ProposeRequest) {
 type SetupPart = { marked: boolean; node: JSONContent };
 
 // 段落や入れ子を残したまま、対象の印が切り替わる所だけで doc を分ける。
-// 本文中のビートは読者が読まない構成メモなので、印の中でも外す。
 function splitSetup(node: JSONContent, setupId: string): SetupPart[] {
-  if (node.type === "sceneBeat") return [];
   if (
     !node.content?.length ||
     node.type === "mention" ||
@@ -87,7 +86,7 @@ function setupExcerpt(
   names: ReadonlyMap<string, string>,
   lang: string,
 ) {
-  const doc: JSONContent = JSON.parse(req.content);
+  const doc: JSONContent = JSON.parse(withoutSceneBeats(req.content));
   if (doc.type !== "doc") throw new Error("invalid-setup-document");
   const parts = splitSetup(doc, req.setupId);
   // 分割した段落の終端に変換が補った改行だけを外す。本文の空白は削らない。
