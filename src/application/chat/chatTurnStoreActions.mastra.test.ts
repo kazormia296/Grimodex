@@ -676,12 +676,21 @@ describe("Mastra turn wiring", () => {
     [
       "開始と終了が 1 組で、終了が重ねて届く",
       ["started", "finished", "finished"],
-      1,
+      [1],
     ],
-    ["開始と終了が 2 組", ["started", "started", "finished", "finished"], 2],
+    [
+      "開始と終了が 2 組、先に 2 件の開始",
+      ["started", "started", "finished", "finished"],
+      [1, 2],
+    ],
+    [
+      "開始と終了が 2 組、交互",
+      ["started", "finished", "started", "finished"],
+      [1, 2],
+    ],
   ] as const)(
     "調べ役の使用量は、開始と終了の組ごとに 1 回ずつ、表示中でなくても記録する（%s）",
-    async (_, phases, expected) => {
+    async (_, phases, recordedTokensIn) => {
       const usage = {
         totalTokens: 8,
         tokensIn: 5,
@@ -697,7 +706,10 @@ describe("Mastra turn wiring", () => {
       mastraMocks.start.mockReset().mockImplementation(async () => {
         const listener = mastraMocks.listenProgress.mock.lastCall?.[1];
         expect(listener).toBeDefined();
+        // 終了の件ごとに違う使用量を届け、どの件が記録されたかを値で確かめる。
+        let finishes = 0;
         for (const phase of phases) {
+          if (phase === "finished") finishes += 1;
           listener!({
             turnId: admission.turnId,
             event: {
@@ -705,7 +717,9 @@ describe("Mastra turn wiring", () => {
               phase,
               totalCalls: 0,
               maxCalls: 3,
-              ...(phase === "finished" && { usage }),
+              ...(phase === "finished" && {
+                usage: { ...usage, tokensIn: finishes },
+              }),
             },
           } as never);
         }
@@ -724,8 +738,11 @@ describe("Mastra turn wiring", () => {
       context.isCurrentTurn = () => false;
       context.isAborted = () => true;
       await attempt.run(context);
-      expect(context.recordResearchUsage).toHaveBeenCalledTimes(expected);
-      expect(context.recordResearchUsage).toHaveBeenCalledWith(usage);
+      expect(
+        vi
+          .mocked(context.recordResearchUsage!)
+          .mock.calls.map(([recorded]) => recorded.tokensIn),
+      ).toEqual(recordedTokensIn);
       expect(context.set).not.toHaveBeenCalled();
     },
   );
