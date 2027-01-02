@@ -233,7 +233,7 @@ export function PlotStructureAnalysis() {
             {t("plotThread.structure.empty", "プロットスレッドがありません")}
           </div>
         ) : (
-          <div className="min-h-0 flex-1 overflow-y-auto py-0.5">
+          <div className="min-h-0 flex-1 overflow-y-auto py-0.5 gx-corner-scroll">
             {rows.map((r) => (
               <PlotThreadAnalysisRow
                 key={r.thread.id}

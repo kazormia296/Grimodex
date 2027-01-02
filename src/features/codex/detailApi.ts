@@ -8,6 +8,10 @@ import {
 import { eq, and, inArray } from "drizzle-orm";
 import { buildDetailDefinitionCatalog } from "./details/detailDefinitionCatalog";
 import { detailValueCodec } from "./details/detailValueCodec";
+import {
+  beginDetailVisibilityChange,
+  observeDetailVisibility,
+} from "./detailVisibility";
 import { isDetailDocument } from "@/../electron/shared/readDomain/features/codex/detailValueText";
 import {
   DetailDefinitionVersionConflictError,
@@ -117,7 +121,7 @@ export async function listDefinitionsByType(
   projectId: string,
   typeSlug: string,
 ): Promise<CodexDetailDefinition[]> {
-  return db
+  const rows = await db
     .select()
     .from(codexDetailDefinitions)
     .where(
@@ -127,6 +131,8 @@ export async function listDefinitionsByType(
       ),
     )
     .orderBy(codexDetailDefinitions.sortOrder);
+  rows.forEach(observeDetailVisibility);
+  return rows;
 }
 
 export async function getDefinition(
@@ -136,6 +142,7 @@ export async function getDefinition(
     .select()
     .from(codexDetailDefinitions)
     .where(eq(codexDetailDefinitions.id, id));
+  if (rows[0]) observeDetailVisibility(rows[0]);
   return rows[0];
 }
 
@@ -198,6 +205,7 @@ export async function updateDefinition(
 ): Promise<CodexDetailDefinition | undefined> {
   const current = await getDefinition(id);
   if (!current) return undefined;
+  const finish = beginDetailVisibilityChange(current, data.includeInContext);
   try {
     await invoke("codex_mutate", {
       payload: {
@@ -215,6 +223,17 @@ export async function updateDefinition(
       throw new DetailDefinitionVersionConflictError(id);
     }
     throw error;
+  } finally {
+    finish?.();
+  }
+  // 保存後の再読を待つ間も、確定した切り替えを次の送信に反映する。
+  if (data.includeInContext !== undefined) {
+    observeDetailVisibility({
+      id,
+      projectId: current.projectId,
+      includeInContext: data.includeInContext,
+      version: opts.baseVersion + 1,
+    });
   }
   return getDefinition(id);
 }

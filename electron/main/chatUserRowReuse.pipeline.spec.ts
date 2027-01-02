@@ -520,8 +520,11 @@ describe("再生成は元の user 行を使い続ける", () => {
       (callbacks as Callbacks).onError("boom");
     });
     await f.regenerate();
-    expect(await f.rows()).toEqual(before);
-    // 途中まで出た返答は画面にだけある。依頼文は 1 つ。
+    // 届いた返答は、失敗の印を付けて保存する。元の行は変えず、依頼文は 1 つ。
+    await f.waitDb(["user:依頼文A", "assistant:返答1", "assistant:途中まで"]);
+    const rows = await f.rows();
+    expect(rows.slice(0, 2)).toEqual(before);
+    expect(JSON.parse(rows[2].metadata).runtime_error).toBe("boom");
     expect(f.viewText().filter((row) => row.startsWith("user:"))).toEqual([
       "user:依頼文A",
     ]);

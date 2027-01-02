@@ -5216,6 +5216,9 @@ pub fn tree_node_delete_wire_with_authority(
         }
         insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
         tx.commit()?;
+        // この取引が読んだ行。取り消しとゴミ箱は、削除の時点で DB が持っていた行を正本にする。
+        // 保存される応答には入れない（同じ要求の再送は、行の無い保存済みの応答を返す）。
+        response["restoreRows"] = Value::Array(before_nodes);
         Ok(response)
     })
 }
@@ -12478,7 +12481,14 @@ mod tests {
         retry.session_id = "tree-delete-session-after-restart".to_string();
         retry.event_uid = "tree-delete-event-after-restart".to_string();
         let replayed = tree_node_delete(&db, retry).expect("replay subtree delete");
-        assert_eq!(replayed, first);
+        // 再送は保存された応答を返す。取り消しの行（restoreRows）は保存しないので、再送には無い。
+        assert!(replayed.get("restoreRows").is_none());
+        let mut expected = first.clone();
+        expected
+            .as_object_mut()
+            .expect("delete response is an object")
+            .remove("restoreRows");
+        assert_eq!(replayed, expected);
 
         db.with_conn(|conn| {
             let keys = conn

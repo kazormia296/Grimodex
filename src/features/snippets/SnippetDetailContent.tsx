@@ -1324,7 +1324,7 @@ export function SnippetDetailContent({
 
       {/* ===== Body ===== */}
       <div
-        className="flex-1 space-y-3 overflow-y-auto px-7 py-3"
+        className="flex-1 space-y-3 overflow-y-auto px-7 py-3 gx-corner-scroll"
         onCopy={(e) =>
           handleCopyWithAttribution(
             e,

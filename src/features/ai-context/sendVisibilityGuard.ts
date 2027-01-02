@@ -1,5 +1,6 @@
 import { AiVisibilityUnconfirmedError } from "@/features/codex/context/codexExclusionCheck";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { detailVisibilityChanges } from "@/features/codex/detailVisibility";
 import { isAutoStoryReady } from "@/features/codex/context/sceneTimeIndex";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -47,6 +48,7 @@ function aiVisibilitySnapshot(): AiVisibilitySnapshot {
   const tree = useTreeStore.getState();
   const values = new Map<string, string>();
   values.set("version", stableJson(aiVisibilityVersion()));
+  values.set("detailInclusion", stableJson(detailVisibilityChanges()));
   for (const row of codexState.entries) {
     values.set(`codex:${row.id}`, stableJson(row.contextMode ?? null));
   }

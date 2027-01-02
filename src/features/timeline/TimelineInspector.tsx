@@ -113,7 +113,7 @@ export function TimelineInspector({
     <div
       data-testid="timeline-inspector"
       style={{ width }}
-      className="flex min-h-0 shrink-0 flex-col gap-2 overflow-y-auto border-l border-border bg-background px-3 py-2 text-xs"
+      className="flex min-h-0 shrink-0 flex-col gap-2 overflow-y-auto border-l border-border bg-background px-3 py-2 text-xs gx-corner-scroll"
     >
       {/* Header */}
       <div className="flex items-center justify-between">

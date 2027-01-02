@@ -6518,6 +6518,8 @@ fn connection_settings(
 #[serde(rename_all = "camelCase")]
 struct ChatRequest {
     stream_id: Option<String>,
+    // 単発送信でのみ参照する。
+    disable_retry429: Option<bool>,
     messages: Vec<ChatMsgDto>,
     thinking: Option<grimodex_ai::ThinkingConfig>,
     effort: Option<String>,
@@ -18391,7 +18393,9 @@ impl Backend {
     /// スナップショット** — キー解決と送信を同一スナップショットで行い、Tauri の
     /// 単一 read_ai_settings と同じ原子性を保つ (2 度読みの TOCTOU 回避)。
     /// 返り値: `ChatResponse` の JSON 文字列 (camelCase)。
-    #[napi]
+    #[napi(
+        ts_args_type = "args: Record<string, unknown> & { disableRetry429?: boolean }, settings: any, apiKey: string"
+    )]
     pub async fn send_chat_message(
         &self,
         args: serde_json::Value,
@@ -18438,7 +18442,9 @@ impl Backend {
         .map_err(native_ai_error_to_napi)?;
         let variant = req.api_variant.as_deref();
         let extra_body = grimodex_ai::build_ai_novelist_extra_body(&settings_for_call, variant);
-        let retry_429 = background.is_none() && grimodex_ai::should_retry_429(&settings_for_call);
+        let retry_429 = req.disable_retry429 != Some(true)
+            && background.is_none()
+            && grimodex_ai::should_retry_429(&settings_for_call);
         let resolved_variant =
             grimodex_ai::resolve_api_variant(variant, &settings_for_call, &settings_for_call.model);
         let background_changes = if let Some(role) = background {
@@ -19179,15 +19185,23 @@ mod native_ai_http_audit_tests {
             )?),
         };
         install_test_workspace(&backend.state, authority);
-        for (path, expected) in [("ai_connection_test", 1), ("chat_nonstream", 4)] {
-            let args = json!({
+        for (path, disable_retry, expected) in [
+            ("ai_connection_test", None, 1),
+            ("chat_nonstream", None, 4),
+            ("narrative_plot_review_extract", Some(false), 4),
+            ("narrative_plot_review_extract", Some(true), 1),
+        ] {
+            let mut args = json!({
                 "provider": "ai-novelist", "model": "spiko", "apiVariant": "legacy",
                 "requestMaxOutputTokens": 32, "messages": [{"role":"user", "content":"probe"}],
                 "auditContext": {
                     "expectedWorkspacePath": workspace, "operationId": "operation",
-                    "executionId": format!("execution-{path}"), "pathId": path,
+                    "executionId": format!("execution-{path}-{expected}"), "pathId": path,
                 },
             });
+            if let Some(disable) = disable_retry {
+                args["disableRetry429"] = json!(disable);
+            }
             let context = serde_json::from_value(args["auditContext"].clone())?;
             let events = [
                 "execution.started",

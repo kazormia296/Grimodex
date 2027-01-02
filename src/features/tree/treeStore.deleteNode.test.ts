@@ -82,6 +82,8 @@ vi.mock("./api", () => ({
   })),
   loadSceneContent: vi.fn().mockResolvedValue(""),
   loadTreeNodeRestoreSnapshot: vi.fn().mockResolvedValue(null),
+  // 削除の取引が読んだ行の控え。行が無い時は空の Map（製品の既定と同じ）。
+  takeDeletedRowSnapshots: vi.fn(() => new Map()),
   checkTreeNodeRestoreRows: vi.fn().mockResolvedValue(undefined),
   findNodeIdBySourceUri: vi.fn().mockResolvedValue(null),
   saveSceneContent: vi.fn().mockResolvedValue(undefined),
@@ -175,6 +177,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   __resetChatNavigationGuardForTests();
   _resetQuiescenceLeasesForTests();
+  // 前の試験の保留の欄・保留の入力を残さない（開いた保留は削除を止めるため）。
+  _resetPendingSynopsisSavesForTests();
   vi.mocked(api.deleteNode).mockReset().mockResolvedValue({
     changeEventUid: "tree-delete-test-event",
     maintenanceTransactionId: "tree-delete-test-transaction",
@@ -1733,11 +1737,9 @@ describe("treeStore deleteNodes over a selection", () => {
           throw new Error("read");
         },
       );
-      const body = vi.mocked(api.loadSceneContent);
       vi.mocked(api.loadTreeNodeRestoreSnapshot).mockRejectedValueOnce(
         new Error("read"),
       );
-      body.mockRejectedValueOnce(new Error("read"));
       try {
         await expect(
           useTreeStore.getState().deleteNodes(["A", "B"]),
@@ -1782,6 +1784,7 @@ describe("treeStore deleteNodes over a selection", () => {
         { ...baseNode, id: "C", nodeType: "scene" as const },
       ],
     });
+    vi.mocked(api.loadTreeNodeRestoreSnapshot).mockResolvedValue(null);
     vi.mocked(api.deleteNode).mockImplementation(async (id: string) => {
       if (id === "B") throw new Error("forced");
       return {

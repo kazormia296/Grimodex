@@ -551,6 +551,7 @@ export type MastraAgentTurnStartResult =
       readonly status: "refused";
       readonly command: "start";
       readonly reason: MastraAgentTurnRefusalReason;
+      readonly waitedForSlot?: true;
     }
   | {
       readonly status: "completed";
@@ -1964,7 +1965,14 @@ export function parseMastraAgentTurnStartResult(
   const entries = plainEntries(value);
   if (entries === null) return null;
   if (entries.get("status") === "refused") {
-    return sameKeys(entries, ["status", "command", "reason"]) &&
+    const waited =
+      entries.get("reason") === "busy" && entries.get("waitedForSlot") === true;
+    return sameKeys(entries, [
+      "status",
+      "command",
+      "reason",
+      ...(waited ? ["waitedForSlot"] : []),
+    ]) &&
       entries.get("command") === "start" &&
       (entries.get("reason") === "capacity" ||
         isRefusalReason(entries.get("reason")))

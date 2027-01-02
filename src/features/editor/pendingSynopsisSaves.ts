@@ -125,6 +125,17 @@ export function hasUnsavedOpenSynopsisForNode(nodeId: string): boolean {
   );
 }
 
+/**
+ * 保存できず、まだ開いている欄が持つ入力（自動では書かない）があるか。閉じた
+ * 欄が持つ分は数えない。開いた欄は、打った分が書けていないまま残って見える。
+ */
+export function hasOpenHeldSynopsisForNode(nodeId: string): boolean {
+  return heldDrafts.some(
+    ({ key, request }) =>
+      key.split("\u0000").at(-1) === nodeId && isOpen(request),
+  );
+}
+
 /** 1 つの項目のあらすじと狙いを、どの欄で打った分も書き終える。 */
 export async function flushPendingSynopsisSavesForNode(
   nodeId: string,

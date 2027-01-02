@@ -515,16 +515,13 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
 
     cleanup();
     const opening = open(mode, storage.node);
-    if (mode === "central") {
-      fireEvent.click(
-        await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
-      );
-    }
+    // 閉じた画面に残った下書きの帯では「保存済みを開く」を選ぶ（中央も通しも同じ）。
+    fireEvent.click(
+      await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
+    );
     append(await opening, " + after");
     // 閉じた画面の保存の控えは残り、まとめて流すと失敗のまま。
-    await expect(flush()).rejects.toThrow(
-      mode === "central" ? "AutoSave is paused" : "scene content conflict",
-    );
+    await expect(flush()).rejects.toThrow("AutoSave is paused");
     await waitFor(() =>
       expect(docText(storage.row.content)).toBe("old body + after"),
     );

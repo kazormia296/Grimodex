@@ -691,6 +691,118 @@ button[role="switch"][aria-checked="true"] {
   pointer-events: none;
 }
 
+/* カードの角丸に接するスクロール領域。`.gx-panel` の overflow: hidden が
+   スクロールバーの端（矢印・つまみ）を弧で切るので、端の矢印ボタンを
+   --gx-scroll-corner-inset だけ伸ばし、中身の領域は変えずにバーだけを弧の内側へ
+   寄せる。標準の scrollbar-* では端の余白を作れないため ::-webkit-scrollbar で
+   描き直し、寸法（幅 10px・つまみ 6px・矢印 6×4px）は thin のネイティブに揃える。
+   既定は下端（縦バー）と左右端（横バー）。カードの上端にも接する領域は --top も付ける。
+   data-classic-scrollbars は src/lib/classicScrollbars.ts が付ける。 */
+@supports selector(::-webkit-scrollbar) {
+  :root[data-classic-scrollbars] .gx-corner-scroll {
+    --gx-scroll-corner-inset: 6px;
+    --gx-scroll-thumb: oklch(0.4 0 0);
+    scrollbar-color: auto;
+    scrollbar-width: auto;
+  }
+  :root[data-classic-scrollbars].dark .gx-corner-scroll,
+  :root[data-classic-scrollbars] .dark .gx-corner-scroll {
+    --gx-scroll-thumb: oklch(0.35 0 0);
+  }
+  :root[data-classic-scrollbars] .gx-corner-scroll::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  .gx-corner-scroll::-webkit-scrollbar-track,
+  .gx-corner-scroll::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  .gx-corner-scroll::-webkit-scrollbar-thumb {
+    min-width: 20px;
+    min-height: 20px;
+    border: 2px solid transparent;
+    border-radius: 5px;
+    background: var(--gx-scroll-thumb) padding-box;
+  }
+  .gx-corner-scroll::-webkit-scrollbar-button:single-button {
+    width: 10px;
+    height: 10px;
+    background-repeat: no-repeat;
+  }
+  /* 矢印は直角三角形 2 枚の貼り合わせ。位置は端から 3px（＋ inset）。 */
+  .gx-corner-scroll::-webkit-scrollbar-button:single-button:vertical {
+    background-size: 3px 4px;
+  }
+  .gx-corner-scroll::-webkit-scrollbar-button:single-button:horizontal {
+    background-size: 4px 3px;
+  }
+  .gx-corner-scroll::-webkit-scrollbar-button:single-button:vertical:decrement {
+    background-image:
+      linear-gradient(
+        to bottom right,
+        transparent 50%,
+        var(--gx-scroll-thumb) 50%
+      ),
+      linear-gradient(
+        to bottom left,
+        transparent 50%,
+        var(--gx-scroll-thumb) 50%
+      );
+    background-position:
+      left 2px bottom 3px,
+      left 5px bottom 3px;
+  }
+  .gx-corner-scroll::-webkit-scrollbar-button:single-button:vertical:increment {
+    background-image:
+      linear-gradient(
+        to top right,
+        transparent 50%,
+        var(--gx-scroll-thumb) 50%
+      ),
+      linear-gradient(to top left, transparent 50%, var(--gx-scroll-thumb) 50%);
+    background-position:
+      left 2px top 3px,
+      left 5px top 3px;
+  }
+  .gx-corner-scroll::-webkit-scrollbar-button:single-button:horizontal:decrement {
+    background-image:
+      linear-gradient(
+        to bottom right,
+        transparent 50%,
+        var(--gx-scroll-thumb) 50%
+      ),
+      linear-gradient(to top right, transparent 50%, var(--gx-scroll-thumb) 50%);
+    background-position:
+      right 3px top 2px,
+      right 3px top 5px;
+  }
+  .gx-corner-scroll::-webkit-scrollbar-button:single-button:horizontal:increment {
+    background-image:
+      linear-gradient(
+        to bottom left,
+        transparent 50%,
+        var(--gx-scroll-thumb) 50%
+      ),
+      linear-gradient(to top left, transparent 50%, var(--gx-scroll-thumb) 50%);
+    background-position:
+      left 3px top 2px,
+      left 3px top 5px;
+  }
+  /* 縦横の両方が出ている時、縦バーの下端と横バーの右端は角から 10px 離れる。 */
+  .gx-corner-scroll::-webkit-scrollbar-button:single-button:vertical:increment:not(
+      :corner-present
+    ),
+  .gx-corner-scroll--top::-webkit-scrollbar-button:single-button:vertical:decrement {
+    height: calc(10px + var(--gx-scroll-corner-inset));
+  }
+  .gx-corner-scroll::-webkit-scrollbar-button:single-button:horizontal:decrement,
+  .gx-corner-scroll::-webkit-scrollbar-button:single-button:horizontal:increment:not(
+      :corner-present
+    ) {
+    width: calc(10px + var(--gx-scroll-corner-inset));
+  }
+}
+
 /* Canvas behind the cards — sunk below --background so cards lift off it. */
 .app-shell [data-layout-shell] {
   background: var(--gx-canvas-bg);

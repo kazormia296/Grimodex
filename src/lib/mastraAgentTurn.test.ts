@@ -117,6 +117,32 @@ describe("startMastraAgentTurn", () => {
     }
   });
 
+  it("開始時の busy だけに枠を待った印を認める", async () => {
+    const waited = {
+      status: "refused",
+      command: "start",
+      reason: "busy",
+      waitedForSlot: true,
+    };
+    invokeMock.mockResolvedValueOnce(waited);
+    await expect(startMastraAgentTurn(REQUEST)).resolves.toEqual({
+      kind: "refused",
+      reason: "busy",
+      waitedForSlot: true,
+    });
+    for (const invalid of [
+      { ...waited, reason: "capacity" },
+      { ...waited, waitedForSlot: 1 },
+      { ...waited, command: "cancel" },
+      { ...waited, extra: true },
+    ]) {
+      invokeMock.mockResolvedValueOnce(invalid);
+      await expect(startMastraAgentTurn(REQUEST)).resolves.toEqual({
+        kind: "invalid-response",
+      });
+    }
+  });
+
   it("returns the completed turn's execution and raw response", async () => {
     const response = {
       blocks: [{ type: "text", content: "ok" }],

@@ -93,7 +93,7 @@ function ChronicleTemporalGraph({
     <div
       ref={containerRef}
       data-testid="chronicle-temporal-view"
-      className="min-h-0 flex-1 overflow-auto"
+      className="min-h-0 flex-1 overflow-auto gx-corner-scroll"
       onScroll={(event) =>
         setViewport({
           left: event.currentTarget.scrollLeft,
@@ -181,7 +181,8 @@ function ChronicleTemporalGraph({
           </svg>
           {view.sections.flatMap((section) => {
             const event = view.eventById.get(section.eventId);
-            if (!event) return [];
+            if (!event && section.kind !== "scene") return [];
+            const title = event?.title ?? "";
             const ids = view.sectionLanes.get(section.id) ?? [];
             const rowIds = ids.length ? ids : ["__unassigned"];
             return rowIds.map((rowId, index) => (
@@ -198,15 +199,14 @@ function ChronicleTemporalGraph({
                   left: view.xFor(section.stage),
                   top: (view.nodeY.get(`${section.id}:${rowId}`) ?? 16) - 9,
                 }}
-                title={event.title}
+                title={title}
               >
                 {section.kind === "scene"
                   ? t("chronicle.extract.scene", "場面：{{title}}", {
                       title:
-                        event.title ||
-                        t("chronicle.untitledScene", "無題のシーン"),
+                        title || t("chronicle.untitledScene", "無題のシーン"),
                     })
-                  : event.title || t("chronicle.untitled", "無題のイベント")}
+                  : title || t("chronicle.untitled", "無題のイベント")}
                 {provisionalEventIds?.has(section.eventId) && (
                   <span className="ms-2 rounded bg-muted px-1 text-[10px] text-muted-foreground">
                     {t(

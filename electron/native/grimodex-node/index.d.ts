@@ -1510,7 +1510,7 @@ export declare class Backend {
    * 単一 read_ai_settings と同じ原子性を保つ (2 度読みの TOCTOU 回避)。
    * 返り値: `ChatResponse` の JSON 文字列 (camelCase)。
    */
-  sendChatMessage(args: any, settings: any, apiKey: string): Promise<string>
+  sendChatMessage(args: Record<string, unknown> & { disableRetry429?: boolean }, settings: any, apiKey: string): Promise<string>
   /**
    * ストリーミングのチャット送信 (Tauri の send_chat_message_stream と同一)。
    * チャンクは `chat:stream-chunk` / 完了は `chat:stream-done` を EventQueue へ emit。

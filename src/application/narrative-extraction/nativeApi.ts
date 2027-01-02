@@ -354,6 +354,7 @@ export interface GetRunReviewBundleResult {
   readonly stageReceipts: readonly ChronicleStageTerminalReceiptV1[];
   readonly proposalSet: ReviewBundleProposalSet | null;
   readonly proposals: readonly ReviewBundleProposal[];
+  readonly unreadable?: readonly DiscardUnreadableD4ProposalResult[];
 }
 
 export interface AppendRevisionPayload {

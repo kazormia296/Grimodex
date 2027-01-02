@@ -153,6 +153,7 @@ export const PATH_TO_ROLE: Readonly<Record<string, ModelRole>> = {
   foreshadow_propose_past_setups: "structured",
   foreshadow_evaluate_setup_strength: "structured",
   plot_thread_propose: "structured",
+  narrative_plot_review_extract: "structured",
   // chronicle_extract: Run surface / compatibility façade（旧一括抽出）。
   // Stage AI は narrative_* 三 Path。cutover まで callsite は extractEventsApi に残る。
   chronicle_extract: "structured",

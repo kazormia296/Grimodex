@@ -1,10 +1,10 @@
 import { useTranslation } from "react-i18next";
-import type { PlannedForeshadowProposal } from "@/features/foreshadow/extraction/proposalPlanner";
+import type { ForeshadowDisplayProposal } from "@/application/narrative-extraction/d4ForeshadowReview";
 import { ForeshadowThreadProposalCard } from "./ForeshadowThreadProposalCard";
 import { SetupPayoffTimeline } from "./SetupPayoffTimeline";
 
 export interface ForeshadowExtractionReviewProps {
-  readonly proposals?: readonly PlannedForeshadowProposal[];
+  readonly proposals?: readonly ForeshadowDisplayProposal[];
   readonly documentLabel?: (documentRef: string) => string;
 }
 

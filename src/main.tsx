@@ -4,6 +4,7 @@ import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { debugLog, errorDetail } from "./lib/debugLog";
 import { matchesMod } from "./lib/platform";
+import { markClassicScrollbars } from "./lib/classicScrollbars";
 import "./lib/i18n";
 import "./lib/perfLog";
 import "./lib/imeLog";
@@ -36,6 +37,8 @@ if (isElectron()) {
 document.documentElement.dataset.runtimeTarget = isElectron()
   ? "electron"
   : "web";
+
+markClassicScrollbars();
 
 window.addEventListener("unhandledrejection", (event) => {
   debugLog.error("Global", "unhandled rejection", errorDetail(event.reason));

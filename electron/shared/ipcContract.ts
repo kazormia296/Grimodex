@@ -1973,7 +1973,7 @@ export interface NapiBackendLike {
   // apiKey は main の safeStorage で解決した平文（napi は keyring を触らない）。
   getAiSettings(): Promise<string>;
   sendChatMessage(
-    args: unknown,
+    args: CommandArgs & { disableRetry429?: boolean },
     settings: unknown,
     apiKey: string,
   ): Promise<string>;
@@ -9405,6 +9405,12 @@ function requireRelatedScenesBeginRequest(args: CommandArgs) {
     currentSceneId: requireNonEmptyString(args, "currentSceneId", command),
     query,
   };
+  if ("graphForm" in args) {
+    if (args.graphForm !== "extended" || "graphSeedEntityId" in args) {
+      throw new Error("IPC_INVALID_REQUEST: related_scenes_begin graphForm");
+    }
+    return { ...request, graphForm: args.graphForm };
+  }
   // CP-3a: an optional Graph seed.  Without the key, Native receives exactly
   // the five keys above (the Graph is neither started nor mentioned).  Native
   // owns the request-size limit and answers `limit`; this only refuses a seed
@@ -15463,6 +15469,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   send_chat_message: {
     run: async (b, a, d) => {
       optionalString(a, "expectedOllamaEndpoint", "send_chat_message");
+      if (a.disableRetry429 !== undefined)
+        requireBoolean(a, "disableRetry429", "send_chat_message");
       validateOptionalPositiveU32(
         a,
         "requestMaxOutputTokens",

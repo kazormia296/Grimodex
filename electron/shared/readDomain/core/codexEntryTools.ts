@@ -22,7 +22,11 @@ import {
   resolveCodexAiVisibilityWithDetails,
   type CodexExposureContext,
 } from "./codexVisibility.js";
+import { prosemirrorToSceneText } from "../lib/prosemirror.js";
+import { isStoredBodyHtml } from "../lib/storedBodyText.js";
+import { codexEntryBody, resolveMentions } from "./codexEntryBody.js";
 import { requireCoreProjectId } from "./readContext.js";
+import { readDocMentionNames } from "./searchHelpers.js";
 import type { CoreToolResult } from "./toolResult.js";
 
 type CodexEntryIdentity = Pick<
@@ -60,6 +64,8 @@ export function assembleCodexEntry(
   children: readonly CodexEntryChild[],
   ctx: Pick<CoreCodexEntryContext, "countTokens" | "extractPlainText">,
   includeSourceBasis = false,
+  names: ReadonlyMap<string, string> = new Map(),
+  richDetails: ReadonlyMap<string, string> = new Map(),
 ): CoreToolResult {
   if (!text) return entryNotFound();
   if (text.released && !text.detailValues) {
@@ -93,17 +99,35 @@ export function assembleCodexEntry(
         (definition.fieldType === "text" || isDetailDocument(stored))
           ? detailValueToPlainText(stored)
           : stored;
-      if (text.released) {
+      const row = text.released
+        ? undefined
+        : values.find((candidate) => candidate.definitionId === definition.id);
+      if (row) recordSource("codex_detail_value", row);
+      // 保存の文書・HTML は、名前を解決してから平文にする（古い名前を出さない）。
+      const rich = richDetails.get(definition.id);
+      if (rich !== undefined && isDetailDocument(rich)) {
+        // 文書は、言及を今の名前にしてから、master の詳細値の平文にする（段落・改行の区切りを保つ）。
+        const doc = resolveMentions(JSON.parse(rich.trim()), names);
         return {
           field: definition.name,
-          value: readable(text.detailValues!.get(definition.id) ?? null),
+          value: detailValueToPlainText(JSON.stringify(doc)),
         };
       }
-      const value = values.find(
-        (candidate) => candidate.definitionId === definition.id,
-      );
-      if (value) recordSource("codex_detail_value", value);
-      return { field: definition.name, value: readable(value?.value ?? null) };
+      if (rich !== undefined) {
+        // HTML の値。文字欄は空白をまとめて渡す。
+        const text = prosemirrorToSceneText(rich, names);
+        return {
+          field: definition.name,
+          value:
+            definition.fieldType === "text"
+              ? text.replace(/\s+/g, " ").trim()
+              : text.replace(/\n$/, ""),
+        };
+      }
+      const stored = text.released
+        ? (text.detailValues!.get(definition.id) ?? null)
+        : (row?.value ?? null);
+      return { field: definition.name, value: readable(stored) };
     });
   const result = {
     id: entry.id,
@@ -111,7 +135,7 @@ export function assembleCodexEntry(
     type: entry.type,
     aliases: entry.aliases ? (JSON.parse(entry.aliases) as string[]) : [],
     ...toolSummary(text),
-    body: text.content ? ctx.extractPlainText(text.content) : "",
+    body: codexEntryBody(text.content, names, ctx.extractPlainText),
     details,
     children: children.map((child) => {
       recordSource("codex_entry", child);
@@ -192,16 +216,18 @@ export async function getCodexEntry(
         : eq(codexDetailValues.entryId, id),
     );
   const references = new Map<string, string>();
+  const richDetails = new Map<string, string>();
   for (const definition of definitions) {
-    if (
-      !definition.includeInContext ||
-      definition.fieldType !== "codex_reference"
-    )
-      continue;
+    if (!definition.includeInContext) continue;
     const target = text.released
       ? text.detailValues?.get(definition.id)
       : values.find((value) => value.definitionId === definition.id)?.value;
-    if (target != null) references.set(definition.id, target);
+    if (target == null) continue;
+    if (definition.fieldType === "codex_reference") {
+      references.set(definition.id, target);
+    } else if (isStoredBodyHtml(target) || isDetailDocument(target)) {
+      richDetails.set(definition.id, target);
+    }
   }
   const { texts: visibleReferences } = await resolveCodexAiVisibility(ctx, {
     entryIds: [...new Set(references.values())],
@@ -233,6 +259,23 @@ export async function getCodexEntry(
     sceneId: ctx.getTreeState().activeSceneId,
   });
 
+  const names = await readDocMentionNames(ctx, projectId, [
+    text.content,
+    ...richDetails.values(),
+  ]);
+  // 名前を見せた言及先も、参照先と同じく露出に残し、再開の照合に入れる。
+  const linkedIds = [...names.keys()].filter((linked) => linked !== id);
+  if (ctx.exposure && linkedIds.length > 0) {
+    const { texts: shownLinks } = await resolveCodexAiVisibility(ctx, {
+      entryIds: linkedIds,
+      projectId,
+      sceneId,
+    });
+    // 名前を見せた言及先の露出が欠けたら、露出を返さない（再開は照合できないとして扱う）。
+    if (linkedIds.some((linked) => !shownLinks.has(linked))) {
+      ctx.exposure.invalidate();
+    }
+  }
   return assembleCodexEntry(
     entry,
     text,
@@ -241,5 +284,7 @@ export async function getCodexEntry(
     children,
     ctx,
     includeSourceBasis,
+    names,
+    richDetails,
   );
 }

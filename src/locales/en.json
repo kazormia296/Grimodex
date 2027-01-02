@@ -3790,6 +3790,24 @@
       "authorStrength": "Author assessment"
     },
     "reviewExtract": {
+      "incomplete": "The review could not be completed. Running the review again may import them.",
+      "overEstimate": "The review range is too large, so nothing was sent. Select fewer scenes and try again.",
+      "undecidedBand": "This model doesn't support the foreshadowing review, so nothing was sent. Choose a different model.",
+      "dropped": {
+        "same-scene-only": "This passage alone cannot point to both a setup and a payoff.",
+        "duplicate-child": "Two marks quote the same passage, so it could not be imported.",
+        "ambiguous-quote": "The quoted sentence appears more than once in the text, so its place could not be decided.",
+        "insufficient-detail": "This foreshadow does not yet have enough detail to import.",
+        "invalid-candidate": "The AI's reply could not be read",
+        "unknown-existing-foreshadow": "The foreshadow it refers to was not found",
+        "candidate-without-setup-or-payoff": "It has neither a setup nor a payoff scene",
+        "placeholder-evidence": "The evidence is a placeholder, not text from the scene",
+        "unknown-source": "The scene it refers to could not be identified",
+        "mixed-scene": "The evidence spans more than one scene",
+        "no-evidence": "There is no supporting sentence",
+        "invalid-quote": "The quote does not match the scene text",
+        "invalid-link": "The link to the existing foreshadow is not valid"
+      },
       "open": "Foreshadow proposal review (preview)",
       "title": "Foreshadow proposal review",
       "empty": "No foreshadow proposals are awaiting review yet.",
@@ -6609,6 +6627,7 @@
       "sceneEmpty": "This scene has no text, so nothing can be extracted.",
       "sceneUnavailable": "The selected scene was not found or is no longer in a folder. Select it again.",
       "noticePendingReview": "{{count}} proposals from the previous batch have not been imported or rejected yet. They are still saved as they are, separately from this batch. Approved proposals whose secret mark has been removed may be used for related past scenes even if you do not import them.",
+      "requestForeshadowReview": "Review foreshadows (sends {{scenes}} scenes, {{chars}} characters to AI)",
       "noticePendingReview_one": "{{count}} proposal from the previous batch has not been imported or rejected yet. It is still saved as it is, separately from this batch. Approved proposals whose secret mark has been removed may be used for related past scenes even if you do not import them.",
       "noticePendingReview_other": "{{count}} proposals from the previous batch have not been imported or rejected yet. They are still saved as they are, separately from this batch. Approved proposals whose secret mark has been removed may be used for related past scenes even if you do not import them.",
       "noticeSameSceneApproved": "This scene has approved proposals that have not been imported. If you extract it again, both the earlier and the new proposals may be used for related scenes.",
@@ -7246,7 +7265,13 @@
     "previewNote": "Shows the state as of when you opened this. Nothing is fixed automatically, and AI is not used. A decision is recorded only when you press a button.",
     "modeLabel": "Mode",
     "principles": "This screen does not change the work's text or settings. It does not re-analyze; it only records your decisions on attention items.",
+    "foreshadowProposals": "Foreshadow proposals",
+    "droppedItems": {
+      "count": "Items not imported: {{count}}",
+      "hint": "Running the review again may import them."
+    },
     "unreadableProposal": {
+      "count": "Unreadable proposals: {{count}}",
       "reasons": {
         "payload": "Its content cannot be read, so it cannot be opened.",
         "envelopeMissing": "Its metadata is missing, so it cannot be opened.",

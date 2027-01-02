@@ -97,7 +97,7 @@ export function PanelHighlightOverlay({ panelId }: PanelHighlightOverlayProps) {
         ref={highlightRef}
         className="h-full w-full"
         style={{
-          borderRadius: 6,
+          borderRadius: "var(--gx-panel-radius)",
           border: isExact
             ? `2.5px solid ${RING_COLOR}`
             : `2px dashed ${RING_COLOR}`,

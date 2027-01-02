@@ -1,4 +1,12 @@
-import type { MutationAuthority } from "@/features/concurrency/mutationAuthority";
+import type { ForeshadowReviewResult } from "@/application/narrative-extraction/aiTasks/foreshadowReviewExtractionCore";
+import {
+  isCurrentMutationAuthority,
+  runAuthoritativeMutation,
+  type MutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
+import type { D4ReviewView } from "@/application/narrative-extraction/d4ForeshadowReview";
+import type { AcceptedReview } from "@/application/narrative-extraction/d4ForeshadowPlan";
+import type { NarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/types";
 import type {
   ChronicleExistingMatch,
   ExistingChronicleEventCatalogRecord,
@@ -402,9 +410,49 @@ const EMPTY_TASK_COUNTS: NarrativeExtractionTaskCounts = {
   cancelled: 0,
 };
 
+const EMPTY_FORESHADOW_REVIEW = {
+  foreshadowReviewIdentity: null,
+  foreshadowReview: null,
+};
+
+/**
+ * 作者が「伏線を見直す」を押せる抽出の情報。送るのは押した時だけで、
+ * 件数は押す前に見せる（問598）。
+ */
+export interface ForeshadowReviewOffer {
+  readonly runId: string;
+  readonly sceneCount: number;
+  readonly charCount: number;
+}
+
+export interface ForeshadowReceiver {
+  save: (
+    identity: ChronicleReviewProjectionIdentity,
+    review: AcceptedReview,
+    snapshot: NarrativeCorpusSnapshot,
+    authority: MutationAuthority,
+  ) => Promise<void>;
+}
+
 interface ChronicleExtractionState {
   /** Active review projection for the current dialog scope (DB mirror). */
   projection: ChronicleExtractionReviewProjection | null;
+  // 見直しの view.runId は保存先の ID。復元には元の年表の ID を使う。
+  foreshadowReviewIdentity: ChronicleReviewProjectionIdentity | null;
+  foreshadowReview: (ForeshadowReviewResult & { view?: D4ReviewView }) | null;
+  /** 作者が押せる見直しの申し出。押すまで AI には送らない。 */
+  foreshadowOffer: ForeshadowReviewOffer | null;
+  foreshadowReceiver: ForeshadowReceiver;
+  refreshForeshadowReview: (authority: MutationAuthority) => Promise<void>;
+  discardUnreadable: (
+    view: D4ReviewView,
+    proposalId: string,
+    authority: MutationAuthority,
+  ) => Promise<void>;
+  receiveForeshadowReview: (
+    identity: ChronicleReviewProjectionIdentity,
+    review: ForeshadowReviewResult,
+  ) => void;
   /** Durable Task recovery is independent from an older review projection. */
   recovery: ChronicleExtractionRecoveryState;
   selectedProposalId: string | null;
@@ -549,6 +597,103 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
     bulkJudgementReads: 0,
     applyMutationInFlight: false,
 
+    ...EMPTY_FORESHADOW_REVIEW,
+    foreshadowOffer: null,
+    foreshadowReceiver: {
+      save: async (identity, review, snapshot, authority) => {
+        const path = identity.workspacePath;
+        const current = () => isCurrentMutationAuthority(authority);
+        if (
+          !path ||
+          path !== authority.workspacePath ||
+          identity.openRevision !== authority.workspaceOpenRevision ||
+          identity.projectId !== authority.projectId ||
+          snapshot.origin.projectId !== identity.projectId ||
+          !current()
+        )
+          return;
+        const { saveForeshadowReview } =
+          await import("@/application/narrative-extraction/d4ForeshadowReview");
+        const result = await runAuthoritativeMutation(authority, () =>
+          saveForeshadowReview(snapshot, review, path, current),
+        );
+        if (
+          result.status === "current" &&
+          result.value &&
+          current() &&
+          get().foreshadowReview === review
+        ) {
+          set({ foreshadowReview: { ...review, view: result.value } });
+        }
+      },
+    },
+    refreshForeshadowReview: async (authority) => {
+      const review = get().foreshadowReview;
+      const view = review?.view;
+      if (!review || !view?.runId || get().reviewMutationCount) return;
+      const current = () =>
+        isCurrentMutationAuthority(authority) &&
+        get().foreshadowReview === review;
+      const { readForeshadowReview } =
+        await import("@/application/narrative-extraction/d4ForeshadowReview");
+      if (!current()) return;
+      const updated = await readForeshadowReview(
+        authority.projectId,
+        view.runId,
+        view,
+      );
+      if (current() && !get().reviewMutationCount)
+        set({ foreshadowReview: { ...review, view: updated } });
+    },
+    discardUnreadable: async (view, proposalId, authority) => {
+      const review = get().foreshadowReview;
+      const { runId } = view;
+      if (
+        !runId ||
+        !review ||
+        review.view !== view ||
+        !view.unreadable.some((p) => p.proposalId === proposalId)
+      )
+        return;
+      const { projectId } = authority;
+      const current = () =>
+        isCurrentMutationAuthority(authority) &&
+        get().projection?.projectId === projectId &&
+        get().projection?.workspacePath === authority.workspacePath &&
+        get().projection?.openRevision === authority.workspaceOpenRevision &&
+        get().foreshadowReview === review;
+      const { narrativeExtractionDiscardUnreadableD4Proposal } =
+        await import("@/application/narrative-extraction/nativeApi");
+      const { readForeshadowReview } =
+        await import("@/application/narrative-extraction/d4ForeshadowReview");
+      if (
+        !current() ||
+        get().reviewMutationCount ||
+        !get().tryBeginReviewMutation()
+      )
+        return;
+      try {
+        const result = await runAuthoritativeMutation(authority, async () => {
+          await narrativeExtractionDiscardUnreadableD4Proposal(
+            projectId,
+            proposalId,
+          );
+          return current()
+            ? readForeshadowReview(projectId, runId, view)
+            : null;
+        });
+        if (result.status === "current" && result.value && current())
+          set({ foreshadowReview: { ...review, view: result.value } });
+      } finally {
+        get().endReviewMutation();
+      }
+    },
+    receiveForeshadowReview: (identity, review) => {
+      const { projection } = get();
+      if (!projection || sameProjectionIdentity(projection, identity))
+        set({ foreshadowReviewIdentity: identity, foreshadowReview: review });
+    },
+
     setProjection: (projection) => {
       const selected =
         projection.proposals.find(
@@ -556,10 +701,14 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
         )?.proposalId ??
         projection.proposals[0]?.proposalId ??
         null;
+      const source = get().foreshadowReviewIdentity;
       // A new projection carries no judgement: an answer read for the
       // previous one must not be applied over it.
       set({
         projection,
+        ...(source && sameProjectionIdentity(projection, source)
+          ? {}
+          : EMPTY_FORESHADOW_REVIEW),
         selectedProposalId: selected,
         reviewGeneration: get().reviewGeneration + 1,
         reviewNeedsReload: false,
@@ -570,6 +719,8 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
     clearProjection: () => {
       set({
         projection: null,
+        ...EMPTY_FORESHADOW_REVIEW,
+        foreshadowOffer: null,
         selectedProposalId: null,
         reviewGeneration: get().reviewGeneration + 1,
         bulkJudgementEpoch: get().bulkJudgementEpoch + 1,
@@ -578,7 +729,7 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
     },
 
     clearIfScopeMismatch: (scope) => {
-      const projection = get().projection;
+      const projection = get().projection ?? get().foreshadowReviewIdentity;
       const recoveryScope = get().recovery.scope;
       const projectionMismatch =
         projection !== null &&
@@ -595,6 +746,7 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
           ...(projectionMismatch
             ? {
                 projection: null,
+                ...EMPTY_FORESHADOW_REVIEW,
                 selectedProposalId: null,
                 reviewGeneration: get().reviewGeneration + 1,
                 bulkJudgementEpoch: get().bulkJudgementEpoch + 1,
@@ -972,6 +1124,7 @@ export function emptyTaskCounts(): NarrativeExtractionTaskCounts {
 export function resetChronicleExtractionStoreForTests(): void {
   useChronicleExtractionStore.setState({
     projection: null,
+    ...EMPTY_FORESHADOW_REVIEW,
     recovery: EMPTY_RECOVERY_STATE,
     selectedProposalId: null,
     reviewMutationCount: 0,

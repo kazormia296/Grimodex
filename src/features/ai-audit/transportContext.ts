@@ -128,6 +128,7 @@ const OPTION_KEYS = [
   "apiVariant",
   "endpointId",
   "requestMaxOutputTokens",
+  "disableRetry429",
   "resolvedToolProtocol",
   "webSearch",
 ] as const;

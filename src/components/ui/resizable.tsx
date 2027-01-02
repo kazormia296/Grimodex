@@ -13,7 +13,13 @@ function ResizablePanelGroup({ className, ...props }: GroupProps) {
 }
 
 function ResizablePanel({ className, ...props }: PanelProps) {
-  return <Panel className={className} {...props} />;
+  // Panel の内側の div は overflow: auto で、カードの上下の角に接しうる。
+  return (
+    <Panel
+      className={cn("gx-corner-scroll gx-corner-scroll--top", className)}
+      {...props}
+    />
+  );
 }
 
 function ResizableHandle({

@@ -2824,7 +2824,10 @@ export function registerIpcRouter(
                 model,
               )
           : undefined;
-        const dispatch = async (args = dispatchArgs): Promise<Envelope> => {
+        let omitExtendedGraph = false;
+        const dispatch = async (
+          args: CommandArgs = dispatchArgs,
+        ): Promise<Envelope> => {
           // D-10 (DR-DA2-18): an admitted stream is recorded until its invoke
           // settles, so stage 2 can send it a typed terminal.
           const releaseStream =
@@ -2832,6 +2835,22 @@ export function registerIpcRouter(
           try {
             // 台帳の有無や分岐によらず、Native の直前で確かめる。
             assertStillApproved();
+            if (
+              cmd === "related_scenes_begin" &&
+              args.graphForm === "extended" &&
+              !("graphSeedEntityId" in args)
+            ) {
+              try {
+                omitExtendedGraph =
+                  profileEgress?.statusView?.()?.state !== "unrestricted";
+              } catch {
+                omitExtendedGraph = true;
+              }
+              if (omitExtendedGraph) {
+                // The authority bound a fresh object with the caller identity.
+                delete args.graphForm;
+              }
+            }
             return await dispatchInvoke(cmd, args, {
               backend:
                 cmd === "test_ai_connection"
@@ -3339,6 +3358,12 @@ export function registerIpcRouter(
         }
         if (envelope.ok && typeof boundArgs.ownerKey === "string") {
           if (cmd === "related_scenes_begin" && isRecord(envelope.value)) {
+            if (omitExtendedGraph) {
+              envelope.value.graph = {
+                status: "unavailable",
+                reason: "not-requested",
+              };
+            }
             const ir = envelope.value.ir;
             if (
               isRecord(ir) &&

@@ -1558,6 +1558,7 @@ describe("T-a runtime tool adapter", () => {
     await run(`system\n<codex_entries>${path}</codex_entries>`, "最初の質問");
     await expect(run("system", "次の質問")).resolves.toEqual({
       memorySaved: true,
+      hasSavedMessages: true,
     });
     expect(sent).toHaveLength(2);
     expect(JSON.stringify(sent[0])).toContain(path);

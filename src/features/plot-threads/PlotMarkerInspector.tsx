@@ -290,7 +290,7 @@ export function PlotMarkerInspector({
     <div
       data-testid="plot-marker-inspector"
       style={{ width }}
-      className="flex min-h-0 shrink-0 flex-col gap-3 overflow-y-auto border-l border-border p-3 text-xs"
+      className="flex min-h-0 shrink-0 flex-col gap-3 overflow-y-auto border-l border-border p-3 text-xs gx-corner-scroll"
     >
       <div className="flex items-center justify-between">
         <span className="font-semibold text-foreground">

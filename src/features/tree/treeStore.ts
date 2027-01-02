@@ -109,6 +109,7 @@ import {
 } from "@/hooks/useAutoSave";
 import {
   flushPendingSynopsisSavesForNode,
+  hasOpenHeldSynopsisForNode,
   hasPendingSynopsisSaveForNode,
   hasUnsavedOpenSynopsisForNode,
   holdClosedSynopsisFailures,
@@ -1172,12 +1173,15 @@ const pendingTreeSaves = {
       await flushPendingSynopsisSavesForNode(id);
     }
   },
+  // 保存できずに開いた欄に残る入力も、削除の前に書き終えるか、知らせて止める対象。
   hasPendingOrFailedAutoSave: (id: string) =>
     hasPendingOrFailedAutoSaveForEntity("tree", id) ||
-    hasPendingSynopsisSaveForNode(id),
+    hasPendingSynopsisSaveForNode(id) ||
+    hasOpenHeldSynopsisForNode(id),
   hasUnsavedOpenEditor: (id: string) =>
     hasUnsavedOpenEditorForEntity("tree", id) ||
-    hasUnsavedOpenSynopsisForNode(id),
+    hasUnsavedOpenSynopsisForNode(id) ||
+    hasOpenHeldSynopsisForNode(id),
 };
 
 /**
@@ -1825,6 +1829,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             ? api.historyWriteContext("redo", forwardReceipt)
             : undefined,
         });
+        // 取り消しに使う行は、削除の取引が読んだもの。受け取りの控えには残さない。
+        const rows = api.takeDeletedRowSnapshots(receipt);
         for (const deletedId of receipt?.deletedIds ?? [nodeId]) {
           void pauseClosedDraftsForEntity("tree", deletedId);
           holdClosedSynopsisFailures(deletedId);
@@ -1833,7 +1839,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         snapshots.clear();
         for (const scene of receipt?.sceneLinkSnapshots ?? [])
           snapshots.set(scene.sceneId, scene);
-        return receipt?.deletedIds;
+        return { deletedIds: receipt?.deletedIds, rows };
       },
       loadMovedNodes: async (ids) => {
         const targets = new Set(ids);

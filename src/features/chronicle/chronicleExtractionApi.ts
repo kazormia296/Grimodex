@@ -1,3 +1,4 @@
+import type { ForeshadowReviewResult } from "@/application/narrative-extraction/aiTasks/foreshadowReviewExtractionCore";
 import type { EventHypothesis } from "@/features/narrative-extraction/ir/inferences/eventHypothesis";
 import type { RawChronicleEventObservation } from "@/features/narrative-extraction/ir/observations/eventOccurrence";
 import {
@@ -79,6 +80,7 @@ import {
   emptyTaskCounts,
   isBulkApprovalTarget,
   isChronicleReapprovalTarget,
+  sameProjectionIdentity,
   selectChronicleProposalsForAtomicApply,
   useChronicleExtractionStore,
   type ChronicleExtractionCoverage,
@@ -88,6 +90,7 @@ import {
   type ChronicleReviewEvidenceQuote,
   type ChronicleReviewProjectionIdentity,
   type ChronicleReviewProposal,
+  type ForeshadowReceiver,
   type ProbableDuplicateChoice,
   type StartChronicleExtractionRequest,
 } from "./chronicleExtractionStore";
@@ -140,7 +143,14 @@ interface SnapshotArtifactPayload {
 }
 
 const proposalSetIdByRunId = new Map<string, string>();
-const resumeInFlight = new Map<string, Promise<{ runId: string }>>();
+type ReviewReceiver =
+  | ForeshadowReceiver
+  | ((runId: string, review: ForeshadowReviewResult) => void);
+type ReviewReceivers = Map<ReviewReceiver, MutationAuthority>;
+const resumeInFlight = new Map<
+  string,
+  { pending: Promise<{ runId: string }>; receivers: ReviewReceivers }
+>();
 const discardInFlight = new Map<string, Promise<{ runId: string }>>();
 
 function artifactCacheScope(input: {
@@ -630,7 +640,7 @@ async function projectChronicleCoordinatorResult(
     readonly openRevision: number;
     readonly existingEvents?: readonly ExistingChronicleEventCatalogRecord[];
   },
-): Promise<{ runId: string }> {
+): Promise<boolean> {
   rememberProposalSetId(result.runId, result.savedProposalSetId);
 
   const proposalArtifact =
@@ -655,6 +665,7 @@ async function projectChronicleCoordinatorResult(
   };
   let taskCounts = emptyTaskCounts();
   let status: ChronicleExtractionReviewProjection["status"] = "completed";
+  let confirmed = false;
 
   try {
     const runProjection = await getRun(result.runId, scope.projectId);
@@ -684,8 +695,9 @@ async function projectChronicleCoordinatorResult(
         : [],
     };
     taskCounts = runProjection.taskCounts;
+    confirmed = status === "completed";
   } catch {
-    // Native get_run may be unavailable in unit tests; keep local defaults.
+    // 表示用の既定値を追加送信の根拠にしない。
   }
 
   const planned =
@@ -724,7 +736,135 @@ async function projectChronicleCoordinatorResult(
   // The seeds come from the save, which carries no judgement: read Native's
   // bulk-approval judgement once now (B3). A failed read leaves it unknown.
   await refreshChronicleBulkApprovalJudgements();
-  return { runId: result.runId };
+  return confirmed;
+}
+
+const pendingReviews = new Map<string, ReviewReceivers>();
+
+// 同じ年表の見直しは、専用の提案セットを保存し終えるまで一つにまとめる。
+function scheduleForeshadowReview(
+  request: ChronicleExtractionRequest,
+  { runId, snapshot }: ChronicleExtractionResult,
+  receivers: ReviewReceivers,
+): void {
+  if (!receivers.size || !snapshot.documents.length) return;
+  const { authority, projectId } = request;
+  const identity = {
+    workspacePath: authority.workspacePath,
+    openRevision: authority.workspaceOpenRevision,
+    projectId,
+    runId,
+  };
+  const key = JSON.stringify(identity);
+  const existing = pendingReviews.get(key);
+  if (existing) {
+    for (const [receive, owner] of receivers) existing.set(receive, owner);
+    return;
+  }
+  pendingReviews.set(key, receivers);
+  const state = useChronicleExtractionStore.getState();
+  if (
+    state.foreshadowReview?.ok === false &&
+    sameProjectionIdentity(state.projection, identity)
+  ) {
+    useChronicleExtractionStore.setState({
+      foreshadowReview: null,
+      foreshadowReviewIdentity: null,
+    });
+  }
+  // 抽出を待つ画面の後処理を先に済ませる。見直しは年表の投影を操作しない。
+  setTimeout(async () => {
+    let reviewed = false;
+    try {
+      if (!isCurrentMutationAuthority(authority)) return;
+      const { reviewChronicleForeshadows } =
+        await import("@/application/narrative-extraction/chronicleForeshadowReview");
+      const review = await reviewChronicleForeshadows(request, snapshot);
+      reviewed = true;
+      if (!isCurrentMutationAuthority(authority)) return;
+      useChronicleExtractionStore
+        .getState()
+        .receiveForeshadowReview(identity, review);
+      // 任意の購読先の失敗・停滞は、保存や予約の解放を待たせない。
+      void Promise.allSettled(
+        Array.from(receivers, async ([receive, owner]) => {
+          if (
+            typeof receive === "function" &&
+            isCurrentMutationAuthority(owner)
+          )
+            await receive(runId, review);
+        }),
+      );
+      const receiver =
+        useChronicleExtractionStore.getState().foreshadowReceiver;
+      const owner = receivers.get(receiver);
+      if (owner && review.ok && isCurrentMutationAuthority(owner)) {
+        await receiver.save(identity, review, snapshot, owner);
+      }
+    } catch {
+      // 見直し自体の例外だけを表示に渡す。購読先や保存の失敗で結果を上書きしない。
+      if (!reviewed && isCurrentMutationAuthority(authority)) {
+        const store = useChronicleExtractionStore.getState();
+        store.receiveForeshadowReview(identity, {
+          ok: false,
+          reason: "send-failed",
+        });
+      }
+    } finally {
+      pendingReviews.delete(key);
+    }
+  }, 0);
+}
+
+// 抽出の終わりに、見直しを申し出る材料を一つだけ持つ。送るのは作者が押した時だけ。
+let offeredForeshadowReview: {
+  readonly runId: string;
+  readonly request: ChronicleExtractionRequest;
+  readonly result: ChronicleExtractionResult;
+  readonly receivers: ReviewReceivers;
+} | null = null;
+
+function offerForeshadowReview(
+  request: ChronicleExtractionRequest,
+  result: ChronicleExtractionResult,
+  receivers: ReviewReceivers,
+): void {
+  const documents = result.snapshot.documents;
+  if (!receivers.size || !documents.length) return;
+  offeredForeshadowReview = {
+    runId: result.runId,
+    request,
+    result,
+    receivers,
+  };
+  useChronicleExtractionStore.setState({
+    foreshadowOffer: {
+      runId: result.runId,
+      sceneCount: documents.length,
+      charCount: documents.reduce(
+        (total, document) => total + document.canonical.text.length,
+        0,
+      ),
+    },
+  });
+}
+
+/**
+ * 作者が「伏線を見直す」を押したときだけ、申し出た抽出の見直しを送る。
+ * 申し出が無い、または別の抽出の申し出なら何もしない。
+ */
+export function requestChronicleForeshadowReview(runId: string): boolean {
+  const offer = offeredForeshadowReview;
+  if (
+    !offer ||
+    offer.runId !== runId ||
+    useChronicleExtractionStore.getState().foreshadowOffer?.runId !== runId
+  )
+    return false;
+  offeredForeshadowReview = null;
+  useChronicleExtractionStore.setState({ foreshadowOffer: null });
+  scheduleForeshadowReview(offer.request, offer.result, offer.receivers);
+  return true;
 }
 
 /**
@@ -734,6 +874,7 @@ async function projectChronicleCoordinatorResult(
  */
 export async function startChronicleExtraction(
   request: StartChronicleExtractionRequest,
+  receive?: ReviewReceiver,
 ): Promise<{ runId: string }> {
   const capturedRequest = captureStartChronicleExtractionRequest(request);
   const coordinatorRequest: ChronicleExtractionRequest = {
@@ -753,7 +894,17 @@ export async function startChronicleExtraction(
   const result = await runChronicleExtractionCoordinator(coordinatorRequest, {
     useAi: capturedRequest.useAi ?? true,
   });
-  return projectChronicleCoordinatorResult(result, capturedRequest);
+  const completed = await projectChronicleCoordinatorResult(
+    result,
+    capturedRequest,
+  );
+  if (completed && capturedRequest.useAi !== false && receive)
+    offerForeshadowReview(
+      coordinatorRequest,
+      result,
+      new Map([[receive, capturedRequest.authority]]),
+    );
+  return { runId: result.runId };
 }
 
 function errorCodeFrom(error: unknown, fallback: string): string {
@@ -1192,6 +1343,7 @@ async function revalidateChronicleResumeCandidate(
 /** Continue one exact durable Chronicle Run. Never creates or falls back. */
 export async function resumeChronicleExtraction(
   request: ResumeChronicleExtractionRequest,
+  receive?: ReviewReceiver,
 ): Promise<{ runId: string }> {
   const captured = captureResumeRequest(request);
   const scope: ChronicleExtractionRecoveryScope = {
@@ -1206,11 +1358,14 @@ export async function resumeChronicleExtraction(
     captured.candidate.runId,
   ].join("\u0000");
   const existing = resumeInFlight.get(inFlightKey);
-  if (existing) return existing;
+  const receivers: ReviewReceivers = existing?.receivers ?? new Map();
+  if (receive) receivers.set(receive, captured.authority);
+  if (existing) return existing.pending;
 
   useChronicleExtractionStore
     .getState()
     .beginCandidateResume(captured.candidate.runId);
+  let offerReview: (() => void) | undefined;
   const pending = (async () => {
     try {
       const currentExistingEvents = await revalidateChronicleResumeCandidate(
@@ -1242,14 +1397,17 @@ export async function resumeChronicleExtraction(
           "NEX_CHRONICLE_RESUME_AUTHORITY_STALE: resumed Run completed outside its captured workspace authority",
         );
       }
-      const projected = await projectChronicleCoordinatorResult(result, {
+      const completed = await projectChronicleCoordinatorResult(result, {
         ...scope,
         existingEvents: currentExistingEvents,
       });
       useChronicleExtractionStore
         .getState()
         .completeCandidateResume(captured.candidate.runId);
-      return projected;
+      if (completed && captured.candidate.executionMode === "ai")
+        offerReview = () =>
+          offerForeshadowReview(coordinatorRequest, result, receivers);
+      return { runId: result.runId };
     } catch (error) {
       const errorCode = errorCodeFrom(error, "NEX_CHRONICLE_RESUME_FAILED");
       const recovery = useChronicleExtractionStore.getState().recovery;
@@ -1286,11 +1444,14 @@ export async function resumeChronicleExtraction(
       throw error;
     }
   })();
-  resumeInFlight.set(inFlightKey, pending);
+  resumeInFlight.set(inFlightKey, { pending, receivers });
   try {
-    return await pending;
+    const run = await pending;
+    // 完了通知からの合流も含め、受付を閉じる直前に受取口を確定する。
+    offerReview?.();
+    return run;
   } finally {
-    if (resumeInFlight.get(inFlightKey) === pending) {
+    if (resumeInFlight.get(inFlightKey)?.pending === pending) {
       resumeInFlight.delete(inFlightKey);
     }
   }
