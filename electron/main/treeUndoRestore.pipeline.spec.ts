@@ -247,6 +247,20 @@ interface RendererModules {
   "@/application/project/currentProjectAuthority": {
     publishCurrentProjectId: typeof publishCurrentProjectId;
   };
+  "@/application/project/ProjectLifecycleRegistry": {
+    createProjectLifecycleRegistry(participants: readonly never[]): unknown;
+  };
+  "@/application/project/projectLifecycle": {
+    registerProjectLifecycle(
+      registry: unknown,
+      resets: Record<
+        | "resetChatForProject"
+        | "resetPhaseStateForProject"
+        | "resetUnplacedBeatsForProject",
+        () => void
+      >,
+    ): void;
+  };
   "@/features/project/projectStore": {
     useProjectStore: {
       getState(): {
@@ -1089,6 +1103,18 @@ describe("tree text history against the current Native row", () => {
     const { publishCurrentProjectId } = await renderer(
       "@/application/project/currentProjectAuthority",
     );
+    // 作品の切り替えで読み直す画面は、この試験には無い。
+    const { createProjectLifecycleRegistry } = await renderer(
+      "@/application/project/ProjectLifecycleRegistry",
+    );
+    const { registerProjectLifecycle } = await renderer(
+      "@/application/project/projectLifecycle",
+    );
+    registerProjectLifecycle(createProjectLifecycleRegistry([]), {
+      resetChatForProject: () => {},
+      resetPhaseStateForProject: () => {},
+      resetUnplacedBeatsForProject: () => {},
+    });
     const create = () =>
       useProjectStore.getState().createNewProject({ title: "二つ目" });
     const key = `tree-synopsis\u0000${id}`;
