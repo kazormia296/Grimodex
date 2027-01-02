@@ -61,11 +61,19 @@ export function isReasoningModelName(model: string): boolean {
   return /^(?:o1|o3|o4|deepseek-r1)/.test(name);
 }
 
+/** 推論の分まで出力を取れる窓か。Ollama の窓は、実際に使う大きさとは限らないので除く。 */
+function hasRoomForReasoning(input: ResolveOutputBudgetPlanInput): boolean {
+  return (
+    input.provider !== "ollama" &&
+    input.contextWindow >= ROOMY_CONTEXT_WINDOW_TOKENS
+  );
+}
+
 /** 名前だけで、推論の分の出力を取るモデルか。gpt の世代 6 以降は、窓が足りる時だけ取る。 */
 function reservesReasoningByName(input: ResolveOutputBudgetPlanInput): boolean {
   return (
     isReasoningModelName(input.model) &&
-    (input.contextWindow >= ROOMY_CONTEXT_WINDOW_TOKENS ||
+    (hasRoomForReasoning(input) ||
       !/^gpt-(?!5)/.test(modelBasename(input.model)))
   );
 }
@@ -178,11 +186,9 @@ export function resolveOutputBudgetPlan(
       ? reasoningReservationTokens
       : visibleOutputTokens;
   } else {
-    // 推論を頼むと、考える分も上限に数えられる。Ollama の窓は、実際に使う大きさとは限らない。
+    // 推論を頼むと、考える分も上限に数えられる。
     const asksReasoning =
-      input.thinking?.reasoningEnabled === true &&
-      input.provider !== "ollama" &&
-      input.contextWindow >= ROOMY_CONTEXT_WINDOW_TOKENS;
+      input.thinking?.reasoningEnabled === true && hasRoomForReasoning(input);
     requestMaxOutputTokens =
       asksReasoning || reservesReasoningByName(input)
         ? reasoningReservationTokens

@@ -54,13 +54,14 @@ describe("resolveOutputBudgetPlan", () => {
     ["openrouter", "anthropic/claude-opus-5-5", 127_999, true, 4_096],
     ["openrouter", "anthropic/claude-opus-5-5", 128_000, false, 4_096],
     ["openrouter", "anthropic/claude-opus-5-5", 128_000, undefined, 4_096],
-    ["openai-compatible", "plain-model", 128_000, true, 32_000],
     // 手元の機械で動く Ollama と、窓が分からないモデルは広げない。
     ["ollama", "qwen3", 262_144, true, 4_096],
+    ["ollama", "gpt-6-local", 262_144, true, 4_096],
     ["openrouter", "vendor/unknown", 8_000, true, 4_096],
     // gpt の世代 6 以降は、名前で決める。窓が足りない時は広げない。
     ["openrouter", "openai/gpt-6-luna", 128_000, undefined, 32_000],
     ["openrouter", "openai/gpt-6-luna", 127_999, undefined, 4_096],
+    ["openrouter", "openai/gpt-7-mini", 127_999, undefined, 4_096],
     ["openai", "gpt-6-luna", 128_000, false, 32_000],
     ["openrouter", "openai/gpt-6-chat", 128_000, undefined, 4_096],
     // 今までの名前は、窓を問わない。
