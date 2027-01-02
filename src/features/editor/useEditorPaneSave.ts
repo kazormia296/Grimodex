@@ -1042,9 +1042,12 @@ export function useEditorPaneSave({
       restoredFrom &&
       isDirtyRef.current &&
       schedule() &&
-      clearRetainedEditorRecoveryDraft(activeLoadedDocumentKey, restoredFrom)
+      clearRetainedEditorRecoveryDraft(
+        restoredFrom.key,
+        restoredFrom.instanceId,
+      )
     ) {
-      resolveRetiringEditorSave(activeLoadedDocumentKey, restoredFrom);
+      resolveRetiringEditorSave(restoredFrom.key, restoredFrom.instanceId);
     }
     const recoveryScope = draftScope(
       loadedTimelapseDescriptorRef.current?.projectId,
