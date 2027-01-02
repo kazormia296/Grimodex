@@ -612,11 +612,12 @@ it.each([
 });
 
 it.each([
-  { when: "採用の前", id: "moved-before" },
-  { when: "採用の後", id: "moved-after" },
+  { move: "採用の前に別の場面へ移した", id: "moved-before" },
+  { move: "採用の後に別の場面へ移した", id: "moved-after" },
+  { move: "移していない", id: "not-moved" },
 ])(
-  "$whenに別の場面へ移した回収は、挿入して採用・取り消し・やり直し・次の保存で戻らない",
-  async ({ when, id }) => {
+  "$move回収は、挿入して採用・取り消し・やり直し・次の保存の後も同じ場面にある",
+  async ({ id }) => {
     const elsewhere = `${id}-elsewhere`;
     await foreshadow(id);
     const payoff = async () => {
@@ -652,7 +653,7 @@ it.each([
         setupIds: [],
         foreshadowIds: [],
       });
-    if (when === "採用の前") await move();
+    if (id === "moved-before") await move();
 
     const { useForeshadowStore: store } = await renderer(
       "@/features/foreshadow/foreshadowStore",
@@ -709,28 +710,32 @@ it.each([
       editor.destroy();
     }
     expect(await setupRows(id)).toHaveLength(1);
-    if (when === "採用の後") {
-      expect((await payoff()).payoff_scene_id).toBe(id);
+    const expectPayoff = async (sceneId: string, from: number, to: number) =>
+      expect(await payoff()).toMatchObject({
+        payoff_scene_id: sceneId,
+        payoff_from_pos: from,
+        payoff_to_pos: to,
+      });
+    if (id !== "moved-before") await expectPayoff(id, 4, 6);
+    if (id === "moved-after") {
       await move();
       await store.getState().load(PROJECT);
     }
 
-    const expectMoved = async () =>
-      expect(await payoff()).toMatchObject({
-        payoff_scene_id: elsewhere,
-        payoff_from_pos: 2,
-        payoff_to_pos: 7,
-      });
-    await expectMoved();
+    const check = async (inserted: boolean) => {
+      if (id !== "not-moved") await expectPayoff(elsewhere, 2, 7);
+      else if (inserted) await expectPayoff(id, 4, 6);
+      else await expectPayoff(id, 2, 4);
+      expect(await setupRows(id)).toHaveLength(inserted ? 1 : 0);
+    };
+    await check(true);
     const { useGlobalHistoryStore } = await renderer(
       "@/store/globalHistoryStore",
     );
     await useGlobalHistoryStore.getState().undo();
-    await expectMoved();
-    expect(await setupRows(id)).toHaveLength(0);
+    await check(false);
     await useGlobalHistoryStore.getState().redo();
-    await expectMoved();
-    expect(await setupRows(id)).toHaveLength(1);
+    await check(true);
 
     const { content, version } = await stored();
     await save(
@@ -738,7 +743,7 @@ it.each([
       bodySchema.nodeFromJSON(JSON.parse(content)),
       { setupIds: [], foreshadowIds: [] },
     );
-    await expectMoved();
+    await check(true);
   },
 );
 
