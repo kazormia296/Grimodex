@@ -114,6 +114,7 @@ import { useCharacterFade } from "@/features/editor/useCharacterFade";
 import { useTateChuYoko } from "@/features/editor/useTateChuYoko";
 import { useShowInvisibles } from "@/features/editor/useShowInvisibles";
 import { useCodexCompletion } from "@/features/editor/codexCompletion/useCodexCompletion";
+import { useAutoRuby } from "@/features/editor/autoRuby/useAutoRuby";
 import { handleZenEscapeKeyDown } from "@/features/editor/zenEscape";
 import { loadAuthorshipSpans } from "@/features/attribution/api";
 import { prepareAuthorshipFallback } from "./anchorLoads";
@@ -1280,6 +1281,7 @@ function MountedSceneBlock({
   useTateChuYoko(editor);
   useShowInvisibles(editor);
   useCodexCompletion(editor);
+  useAutoRuby(editor, sceneId, treeNodeType === "scene" && !editorReadOnly);
 
   // 変換（IME）が終わったとき・editor が blur したときに、変換中で遅らせた伏線 mark の
   // baseVersion の更新と peer の保存の通知を適用する（EAR-7）。

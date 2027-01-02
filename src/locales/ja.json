@@ -795,6 +795,9 @@
       "showStickiesDesc": "本文の上に置いた表示専用付箋を表示します。本文・エクスポート・AIコンテキストには影響しません。",
       "codexCompletion": "Codex入力補完",
       "codexCompletionDesc": "Codexの項目名と別名を入力中に候補表示し、Tabで確定します。IME変換中は動作しません。",
+      "rubySection": "ルビ",
+      "autoRuby": "自動ルビ",
+      "autoRubyDesc": "読みの登録された Codex の項目名・別名を本文で打つと、そのシーンで最初の所にルビを付けます。貼り付けた文や AI の文には付けません。作品ごとの設定です。",
       "codexReadingPrompt": "手動ルビを Codex の読みとして登録するか確認",
       "codexReadingPromptDesc": "Codexの項目名・別名に読みがない場合、手動で設定したルビを読みとして登録するか確認します。",
       "codexPopoverOnCaret": "キャレットで Codex ポップオーバーを表示",
@@ -4299,6 +4302,13 @@
       "tabList": "タブ一覧",
       "linearMode": "リニアモード",
       "linearModeUnavailable": "リニアモードは本文タブでのみ使えます"
+    },
+    "autoRuby": {
+      "askTitle": "「{{surface}}」のふりがなを登録しますか？",
+      "askOne": "別名の「{{reading}}」を読みとして登録し、ルビを付けます。",
+      "askMany": "読みとして登録し、ルビに使う別名：",
+      "use": "登録する",
+      "decline": "使わない"
     },
     "contextMenu": {
       "cut": "カット",

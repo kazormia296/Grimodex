@@ -366,6 +366,14 @@ Chat の Web 検索（RAG）のドメイン許可/拒否ポリシーを設定す
 | 縦書きモード | トグル | OFF | `editor.verticalMode` |
 | 縦中横 | ドロップダウン | `2` | `editor.tateChuYoko`（`off` / `2`=2桁のみ正立結合 / `all`=全桁）。縦書き時に半角数字を正立結合する |
 
+### ルビ（自動ルビ）（2027-01-02 追記）
+
+| 設定 | 種別 | 初期値 | 詳細 |
+|------|------|--------|------|
+| 自動ルビ | トグル | OFF | `editor.autoRuby`（プロジェクト単位）。読みの登録された Codex の項目名・別名を打つと、そのシーンで最初の所にルビを付ける。決まりは Editorパネル設計書の「自動ルビ」 |
+
+画面に出ない控えとして `editor.autoRubyDeclinedReadings`（プロジェクト単位）がある。かなの別名を読みに「使わない」と答えた項目と表記の組を持ち、同じ名前について聞き直さない。
+
 ### 段落スタイル（2026-06-18 追記）
 
 CSS の禁則・字下げ・和欧スペーシング。いずれもプロジェクト固有設定（作品ごとに変えうる）。
@@ -758,7 +766,7 @@ UI の外観など「どのプロジェクトを開いても同じであって�
 | AI (Beat 連携 `beat.injectIntoContext` / `beat.inferRoles` / `beat.roleInferenceConfidenceThreshold`) | `project_settings` テーブル | プロジェクト固有 |
 | AI (プロンプト追記 `aiPrompt.custom.*`) | `project_settings` テーブル | プロジェクト固有 |
 | Editor (フォント / 行間 / アニメーション / インライン AI / Beat 表示 / `goal.dailyDefaultChars` 等のユーザー嗜好) | `global-settings.json` | グローバル |
-| Editor (`wordBreak` / `lineBreak` / `paragraphIndent` / `textAutospace` / `verticalMode` / `tateChuYoko` / `targetCharCount` / `goal.dailyChars`) | `project_settings` テーブル | プロジェクト固有（作品ごとに変えうる） |
+| Editor (`wordBreak` / `lineBreak` / `paragraphIndent` / `textAutospace` / `verticalMode` / `tateChuYoko` / `autoRuby` / `targetCharCount` / `goal.dailyChars`) | `project_settings` テーブル | プロジェクト固有（作品ごとに変えうる） |
 | Display (theme / colorTheme / uiLanguage / uiScale / `display.uiFontFamily`) | `global-settings.json` | グローバル |
 | Display (reduceMotion / Codex highlight / Attribution opacity 等) | `global-settings.json`（`KEY_SCOPE` 上は `global`） | グローバル |
 | Keys (`keys.bindings`) | `global-settings.json` | グローバル |

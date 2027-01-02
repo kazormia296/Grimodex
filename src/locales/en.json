@@ -807,6 +807,9 @@
       "showStickiesDesc": "Show display-only notes placed over the manuscript. They do not affect text, exports, or AI context.",
       "codexCompletion": "Codex completion",
       "codexCompletionDesc": "Suggest Codex names and aliases while typing. Press Tab to accept. Disabled during IME composition.",
+      "rubySection": "Ruby",
+      "autoRuby": "Auto ruby",
+      "autoRubyDesc": "When you type a Codex name or alias that has a registered reading, its first appearance in the scene gets ruby. Pasted text and AI text are left alone. Saved per project.",
       "codexReadingPrompt": "Confirm saving manual ruby as a Codex reading",
       "codexReadingPromptDesc": "When a Codex name or alias has no reading, ask whether to save a manually applied ruby annotation as its reading.",
       "codexPopoverOnCaret": "Show Codex popover at caret",
@@ -4335,6 +4338,13 @@
       "tabList": "Tab list",
       "linearMode": "Linear mode",
       "linearModeUnavailable": "Linear mode is only available on manuscript tabs"
+    },
+    "autoRuby": {
+      "askTitle": "Register a reading for “{{surface}}”?",
+      "askOne": "The alias “{{reading}}” will be saved as the reading and added as ruby.",
+      "askMany": "Alias to save as the reading and use as ruby:",
+      "use": "Register",
+      "decline": "Don't use"
     },
     "contextMenu": {
       "cut": "Cut",
