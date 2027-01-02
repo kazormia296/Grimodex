@@ -485,6 +485,78 @@ describe("adoptInsertedNewSetup", () => {
     expect(vi.mocked(toast.error).mock.calls).toEqual([["採用に失敗しました"]]);
   });
 
+  it.each(["", "{}"])(
+    "一度も保存していない場面（%j）で断られても、新しい設置を消す",
+    async (content) => {
+      writeBody.mockImplementationOnce(async () => {
+        readScene.mockResolvedValueOnce({
+          projectId: "p-1",
+          version: 0,
+          content,
+        });
+        throw new Error("拒否");
+      });
+      await adopt();
+      expect(mockDeleteSetup.mock.calls).toEqual([[setupId(), 1]]);
+    },
+  );
+
+  it("redo の準備の直後に版が進んだら、設置を作り直さない", async () => {
+    await adopt();
+    await history().undo();
+    readVersion.mockResolvedValueOnce(99);
+    await expect(history().redo()).resolves.toBeUndefined();
+    expect(mockCreateForeshadowSetup).toHaveBeenCalledTimes(1);
+    expect(history().future).toEqual([]);
+  });
+
+  it("作った伏線の行と、保存で動いた行の両方を、開いている画面へ渡す", async () => {
+    const received = vi.fn();
+    const stop = onSceneVersionHandoff("scene-ai", received);
+    writeBody.mockResolvedValueOnce({
+      contentVersion: 1,
+      foreshadowRows: [{ ...makeForeshadowItem(5), id: "f-2" }],
+      dbTransactionCount: 1,
+    });
+    await adopt();
+    stop();
+    expect(received.mock.calls[0]![0].foreshadowRows).toEqual([
+      expect.objectContaining({ id: "f-1", version: 1 }),
+      expect.objectContaining({ id: "f-2", version: 5 }),
+    ]);
+  });
+
+  it.each([
+    { at: "この場面", payoffSceneId: "scene-ai", marked: true },
+    { at: "別の場面", payoffSceneId: "scene-b", marked: false },
+    { at: "未設定", payoffSceneId: null, marked: false },
+  ])(
+    "回収が$atの時、本文に残る回収の印を$markedで書く",
+    async ({ payoffSceneId, marked }) => {
+      const editor = editorRef.current!;
+      editor
+        .chain()
+        .selectAll()
+        .setMark("foreshadowPayoff", { foreshadowId: "f-1", baseVersion: 0 })
+        .setTextSelection(1)
+        .run();
+      mockCreateForeshadowSetup.mockImplementation(async (setup, version) => ({
+        setup,
+        foreshadow: { ...makeForeshadowItem(version + 1), payoffSceneId },
+      }));
+      mockDeleteSetup.mockResolvedValue({
+        ...makeForeshadowItem(2),
+        payoffSceneId,
+      });
+      await adopt();
+      await history().undo();
+      await history().redo();
+      expect(bundles()).toHaveLength(3);
+      for (const { contentJson } of bundles())
+        expect(contentJson.includes("foreshadowPayoff")).toBe(marked);
+    },
+  );
+
   it("redo の保存拒否で作り直した設置を消し、元の例外を履歴に返す", async () => {
     await adopt();
     await history().undo();

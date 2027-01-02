@@ -90,8 +90,20 @@ export async function assertSceneVersionCurrent(body: SceneBody) {
     throw bodyConflict(body.sceneId);
 }
 
-function refreshedDoc(doc: Node, rows: readonly ForeshadowRow[]) {
+function refreshedDoc(
+  sceneId: string,
+  doc: Node,
+  rows: readonly ForeshadowRow[],
+) {
   const tr = EditorState.create({ doc }).tr;
+  // 回収が別の場面へ移ったか外れた時、この本文に残る印は前の物。版を進めて書くと、
+  // この場面へ付け直してしまう。
+  unsetForeshadowPayoffMarksByForeshadowIds(
+    (apply) => apply(tr),
+    rows
+      .filter(({ payoffSceneId }) => payoffSceneId !== sceneId)
+      .map(({ id }) => id),
+  );
   refreshForeshadowPayoffMarkVersions((apply) => apply(tr), rows);
   return tr.doc;
 }
@@ -118,17 +130,21 @@ async function removeUnwrittenSetup(
       read.version !== body.version
     )
       return;
-    const doc = before.type.schema.nodeFromJSON(JSON.parse(read.content));
-    if (doc.type !== before.type) return;
-    doc.check();
-    let marked = false;
-    doc.descendants((node) => {
-      marked ||= node.marks.some(
-        ({ type, attrs }) =>
-          type.name === "foreshadowSetup" && attrs.setupId === created.setupId,
-      );
-    });
-    if (marked) return;
+    // 一度も保存していない場面の本文は空で、印も無い。
+    if (read.content && read.content !== "{}") {
+      const doc = before.type.schema.nodeFromJSON(JSON.parse(read.content));
+      if (doc.type !== before.type) return;
+      doc.check();
+      let marked = false;
+      doc.descendants((node) => {
+        marked ||= node.marks.some(
+          ({ type, attrs }) =>
+            type.name === "foreshadowSetup" &&
+            attrs.setupId === created.setupId,
+        );
+      });
+      if (marked) return;
+    }
     const row = await deleteSetup(created.setupId, created.row.version);
     if (!body.isCurrent()) return;
     if (row) publishAuthoritativeForeshadowRows([row]);
@@ -155,7 +171,7 @@ export async function writeInsertedBody(
   try {
     publishAuthoritativeForeshadowRows(rows);
     after = created ? created.nextDoc() : before;
-    doc = refreshedDoc(after, rows);
+    doc = refreshedDoc(body.sceneId, after, rows);
     if (!body.isCurrent()) throw bodyConflict(body.sceneId);
     const persistSceneBody = getForeshadowBodyWriter();
     saved = await persistSceneBody(body.sceneId, doc, {
@@ -194,7 +210,7 @@ export async function writeForeshadowBody(
   rows: readonly ForeshadowRow[],
 ) {
   const { sceneId, version: from, projectId, isCurrent } = body;
-  const refreshed = refreshedDoc(doc, rows);
+  const refreshed = refreshedDoc(sceneId, doc, rows);
   if (!isCurrent()) throw bodyConflict(sceneId);
   const contentJson = JSON.stringify(refreshed.toJSON());
   const { contentVersion } = await saveSceneContent(sceneId, {

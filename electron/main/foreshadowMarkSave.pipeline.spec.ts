@@ -611,6 +611,137 @@ it.each([
   }
 });
 
+it.each([
+  { when: "採用の前", id: "moved-before" },
+  { when: "採用の後", id: "moved-after" },
+])(
+  "$whenに別の場面へ移した回収は、挿入して採用・取り消し・やり直し・次の保存で戻らない",
+  async ({ when, id }) => {
+    const elsewhere = `${id}-elsewhere`;
+    await foreshadow(id);
+    const payoff = async () => {
+      const [row] = await rows<{
+        payoff_scene_id: string;
+        payoff_from_pos: number;
+        payoff_to_pos: number;
+        version: number;
+      }>(
+        `SELECT payoff_scene_id, payoff_from_pos, payoff_to_pos, version
+          FROM foreshadows WHERE id = ?`,
+        [id],
+      );
+      return row!;
+    };
+    const marked = async (text: string) =>
+      doc(
+        { text: "前" },
+        {
+          text,
+          marks: [
+            [
+              "foreshadowPayoff",
+              { foreshadowId: id, baseVersion: (await payoff()).version },
+            ],
+          ],
+        },
+      );
+    const binding = await save(await scene(id), await marked("回収"));
+    const destination = await scene(elsewhere);
+    const move = async () =>
+      save(destination, await marked("移した回収"), {
+        setupIds: [],
+        foreshadowIds: [],
+      });
+    if (when === "採用の前") await move();
+
+    const { useForeshadowStore: store } = await renderer(
+      "@/features/foreshadow/foreshadowStore",
+    );
+    await store.getState().load(PROJECT);
+    store.setState({
+      proposeResults: {
+        [id]: [
+          {
+            sceneId: id,
+            kind: "inserted_new",
+            suggestedText: "追加",
+            predictedStrength: "subtle",
+            rationale: "予兆",
+          },
+        ],
+      },
+    });
+    const { AuthorshipMark } = await renderer(
+      "@/features/attribution/AuthorshipMark",
+    );
+    const stored = async () => {
+      const [row] = await rows<{ content: string; version: number }>(
+        "SELECT content, version FROM tree_nodes WHERE id = ?",
+        [id],
+      );
+      return row!;
+    };
+    const editor = new Editor({
+      extensions: [...extensions!, AuthorshipMark],
+      content: JSON.parse((await stored()).content),
+    });
+    const bodySchema = editor.schema;
+    editor.commands.setTextSelection(1);
+    const { useEditorStore } = await renderer("@/features/editor/editorStore");
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { onSceneVersionHandoff } = await renderer(
+      "@/features/editor/sceneVersionHandoff",
+    );
+    const previous = useTreeStore.getState().activeSceneId;
+    useTreeStore.getState().setActiveScene(id);
+    useEditorStore.getState().setEditor(editor);
+    const stop = onSceneVersionHandoff(id, vi.fn(), () => ({
+      editor,
+      version: binding.loadedVersion,
+      dirty: false,
+    }));
+    try {
+      await store.getState().adoptInsertedNewSetup(id, 0);
+    } finally {
+      stop();
+      useEditorStore.getState().setEditor(null);
+      useTreeStore.getState().setActiveScene(previous);
+      editor.destroy();
+    }
+    expect(await setupRows(id)).toHaveLength(1);
+    if (when === "採用の後") {
+      expect((await payoff()).payoff_scene_id).toBe(id);
+      await move();
+      await store.getState().load(PROJECT);
+    }
+
+    const expectMoved = async () =>
+      expect(await payoff()).toMatchObject({
+        payoff_scene_id: elsewhere,
+        payoff_from_pos: 2,
+        payoff_to_pos: 7,
+      });
+    await expectMoved();
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    await useGlobalHistoryStore.getState().undo();
+    await expectMoved();
+    expect(await setupRows(id)).toHaveLength(0);
+    await useGlobalHistoryStore.getState().redo();
+    await expectMoved();
+    expect(await setupRows(id)).toHaveLength(1);
+
+    const { content, version } = await stored();
+    await save(
+      { ...binding, loadedVersion: version },
+      bodySchema.nodeFromJSON(JSON.parse(content)),
+      { setupIds: [], foreshadowIds: [] },
+    );
+    await expectMoved();
+  },
+);
+
 it("版の属性が無い印（公開版で保存した形）のまま保存できる", async () => {
   await foreshadow("legacy-setup");
   await foreshadow("legacy-payoff");
