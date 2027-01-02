@@ -7,6 +7,8 @@ import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEvent } from "@/features/chronicle/api";
 import { getSceneVersion } from "@/features/tree/api";
 import { useState, useEffect, useRef, useCallback } from "react";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
 import type { useEditor } from "@tiptap/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
@@ -1779,11 +1781,14 @@ export function useEditorPaneSave({
         if (
           !current() ||
           editor.state.doc !== before ||
-          beats !== useUnplacedBeatsStore.getState().sceneBeats[sceneId] ||
-          isUnplacedBeatInputPending(sceneId) ||
-          guardInlineAiPending()
+          beats !== useUnplacedBeatsStore.getState().sceneBeats[sceneId]
         )
           return false;
+        if (isUnplacedBeatInputPending(sceneId)) {
+          toast.error(i18next.t("externalWrite.unplacedBeatSaveBlocked"));
+          return false;
+        }
+        if (guardInlineAiPending()) return false;
         for (const unit of linked.units)
           choices[unit.id] ??=
             unit.kind === "savedOnly" ? "useSaved" : "useMine";

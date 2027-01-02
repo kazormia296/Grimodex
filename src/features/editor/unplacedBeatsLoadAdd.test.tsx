@@ -500,6 +500,49 @@ describe("中央の場面の保持", () => {
     },
   );
 
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    "欄で読めない未配置ビートは保存を押すたびに理由を知らせ、原文と欄を残す（Zen=%s、打鍵=%s）",
+    async (zenMode, typed) => {
+      const previous = useCursorSettingsStore.getState().zenMode;
+      onTestFinished(() =>
+        useCursorSettingsStore.setState({ zenMode: previous }),
+      );
+      useCursorSettingsStore.setState({ zenMode });
+      const view = render(pane("central"));
+      await ready(view.container);
+      const field = editorIn(header().container);
+      if (typed) append(field, "追記");
+      const unreadable = [
+        { ...saved, content: [{ type: "unknownInline", text: "原文" }] },
+      ];
+      const raw = JSON.stringify(unreadable);
+      db.outsideWrite({ content: doc("外の本文"), unplacedBeatsDoc: raw });
+      act(() => store().setBeats(ID, unreadable, "load"));
+      conflict();
+      const notice = vi.spyOn(toast, "error");
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        await act(async () =>
+          fireEvent.click(screen.getByTestId("external-edit-keep")),
+        );
+        await act(async () => fireEvent.click(apply()));
+        expect(notice).toHaveBeenCalledTimes(attempt);
+        expect(notice).toHaveBeenLastCalledWith(
+          i18next.t("externalWrite.unplacedBeatSaveBlocked"),
+        );
+        expect(screen.getByTestId("external-edit-conflict")).toBeVisible();
+        expect(field.getText()).toBe(typed ? "saved追記" : "saved");
+        expect(current()).toEqual(unreadable);
+        expect(db.bodyWrites()).toEqual([]);
+        expect(db.row.unplacedBeatsDoc).toBe(raw);
+      }
+    },
+  );
+
   it("確認待ちでタブを閉じて中央が外れても下書きから回収でき、保存側は変わらない", async () => {
     const { view } = await reviewing();
     view.unmount();
