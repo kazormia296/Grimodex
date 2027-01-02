@@ -6,6 +6,11 @@ import { toChatMessageResult } from "@/features/chat/chatMessageResult";
 import { FORESHADOW_REVIEW_RESPONSE_VERSION } from "@/prompts/reviewPromptVersions";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
+  mention,
+  sceneBody,
+} from "@/application/narrative-extraction/mentionExtraction.testSupport";
+import { buildNarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/buildSnapshot";
+import {
   requestChronicleForeshadowReview,
   startChronicleExtraction,
 } from "./chronicleExtractionApi";
@@ -14,17 +19,31 @@ import {
   useChronicleExtractionStore,
 } from "./chronicleExtractionStore";
 
-const { extract, wire, nodes, send, chat, getRun, blocked, currentProject } =
-  vi.hoisted(() => ({
-    getRun: vi.fn(),
-    blocked: vi.fn(),
-    currentProject: vi.fn(),
-    extract: vi.fn(),
-    wire: vi.fn(),
-    nodes: vi.fn(),
-    send: vi.fn(),
-    chat: vi.fn(),
-  }));
+const {
+  extract,
+  wire,
+  nodes,
+  rows,
+  names,
+  visible,
+  send,
+  chat,
+  getRun,
+  blocked,
+  currentProject,
+} = vi.hoisted(() => ({
+  getRun: vi.fn(),
+  blocked: vi.fn(),
+  currentProject: vi.fn(),
+  extract: vi.fn(),
+  wire: vi.fn(),
+  nodes: vi.fn(),
+  rows: vi.fn(),
+  names: vi.fn(),
+  visible: vi.fn(),
+  send: vi.fn(),
+  chat: vi.fn(),
+}));
 vi.mock("@/application/narrative-extraction/chronicleForeshadowReview", {
   spy: true,
 });
@@ -47,7 +66,17 @@ vi.mock("@/application/narrative-extraction/runRepository", () => ({
 vi.mock("@/features/foreshadow/api", () => ({
   readForeshadowListWithLabelsWire: wire,
 }));
-vi.mock("@/features/tree/api", () => ({ listAllNodes: nodes }));
+vi.mock("@/features/tree/api", () => ({
+  listAllNodes: nodes,
+  loadProjectNarrativeSourceRows: rows,
+}));
+vi.mock("@/application/narrative-extraction/mentionNames", () => ({
+  readMentionNames: names,
+}));
+vi.mock("@/features/codex/context/codexHiddenFromAi", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  visibleCodexForAi: visible,
+}));
 vi.mock("@/features/chat/chatStore", () => ({
   useChatStore: { getState: chat },
 }));
@@ -85,11 +114,16 @@ const request = {
   },
 };
 const document = {
-  origin: { kind: "project-node", projectId, nodeId: "scene" },
+  origin: {
+    kind: "project-node",
+    projectId,
+    nodeId: "scene",
+    sourceVersion: 1,
+  },
   sourceKey: "project:scene:scene",
   title: "場面の題",
   orderIndex: 0,
-  canonical: { text: "場面の本文" },
+  canonical: { text: "場面の本文", projection: { segments: [] } },
 };
 const result = {
   runId: "run",
@@ -160,6 +194,9 @@ beforeEach(() => {
   extract.mockResolvedValue(result);
   wire.mockResolvedValue(bundle);
   nodes.mockResolvedValue(tree);
+  rows.mockResolvedValue([{ nodeId: "scene", version: 1, content: "{}" }]);
+  names.mockResolvedValue([]);
+  visible.mockResolvedValue({ ids: [] });
   chat.mockReturnValue({
     activeProjectId: projectId,
     activeSessionId: "session",
@@ -298,7 +335,13 @@ it.each(["over-estimate", "undecided-band"])(
         snapshot: {
           ...result.snapshot,
           documents: [
-            { ...document, canonical: { text: "あ".repeat(100_001) } },
+            {
+              ...document,
+              canonical: {
+                text: "あ".repeat(100_001),
+                projection: { segments: [] },
+              },
+            },
           ],
         },
       });
@@ -618,4 +661,70 @@ it("別の抽出の申し出は押しても送らず、同じ申し出は二度�
   expect(requestChronicleForeshadowReview(run.runId)).toBe(false);
   await flushReviewStart();
   expect(reviewChronicleForeshadows).toHaveBeenCalledOnce();
+});
+
+it("本文の言及は、AI に見せない名前を空にし、見せる名前だけを残して送る", async () => {
+  const body = sceneBody([
+    mention("秘密の人物", undefined, "item-secret"),
+    "と",
+    mention("葉", undefined, "item-leaf"),
+    "が鐘を鳴らす。",
+  ]);
+  const built = await buildNarrativeCorpusSnapshot({
+    snapshotId: "snapshot-scene",
+    language: "ja",
+    origin: { kind: "grimodex-project", projectId },
+    documents: [
+      {
+        sourceKey: "project:scene:scene",
+        parentSourceKey: null,
+        title: "場面の題",
+        orderIndex: 0,
+        proseMirrorJson: body,
+        origin: {
+          kind: "project-node",
+          projectId,
+          nodeId: "scene",
+          sourceVersion: 1,
+          sourceUpdatedAt: "2026-09-05T00:00:00.000Z",
+          sourceUri: null,
+        },
+      },
+    ],
+    omissions: [],
+    createdAt: "2026-09-05T00:00:00.000Z",
+  });
+  if (!built.ok) throw new Error("test snapshot must build");
+  // 前の試験の保留中の見直しと混ざらないよう、別の Run にする。
+  extract.mockResolvedValueOnce({
+    ...result,
+    runId: "run-mention",
+    snapshot: built.snapshot,
+  });
+  rows.mockResolvedValue([{ nodeId: "scene", version: 1, content: body }]);
+  names.mockResolvedValue([
+    { id: "item-secret", name: "秘密の人物" },
+    { id: "item-leaf", name: "葉" },
+  ]);
+  visible.mockResolvedValue({ ids: ["item-leaf"] });
+  await startWithReview();
+  // 前の試験から遅れて届いた送信を除き、この Run の送信で本文を確かめる。
+  const sent = send.mock.calls.map(
+    ([messages]) => messages[0].content as string,
+  );
+  expect(sent.some((text) => text.includes("と@葉が鐘を鳴らす。"))).toBe(true);
+  expect(sent.every((text) => !text.includes("秘密の人物"))).toBe(true);
+});
+
+it("読んだ後に場面の版が変わったら、古い本文を送らない", async () => {
+  rows.mockResolvedValue([{ nodeId: "scene", version: 2, content: "{}" }]);
+  const run = await startChronicleExtraction(request, receive);
+  expect(requestChronicleForeshadowReview(run.runId)).toBe(true);
+  await vi.waitFor(() =>
+    expect(receive).toHaveBeenCalledWith(run.runId, {
+      ok: false,
+      reason: "changed",
+    }),
+  );
+  expect(send).not.toHaveBeenCalled();
 });

@@ -11,7 +11,10 @@ import { isCurrentMutationAuthority } from "@/features/concurrency/mutationAutho
 import { readForeshadowListWithLabelsWire } from "@/features/foreshadow/api";
 import { digestStableJson } from "@/features/narrative-extraction/source/digest";
 import type { NarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/types";
-import { listAllNodes } from "@/features/tree/api";
+import {
+  listAllNodes,
+  loadProjectNarrativeSourceRows,
+} from "@/features/tree/api";
 import { useCodexStore } from "@/features/codex/codexStore";
 import {
   intentForAi,
@@ -33,6 +36,7 @@ import {
 import { blockNarrativeAiTask } from "./aiTasks/narrativeAiTaskGuard";
 import { capLimitsFor } from "./d4SendLimits";
 import type { ChronicleExtractionRequest } from "./extractionCoordinator";
+import { createMentionSendText } from "./mentionSendText";
 import type { ExistingForeshadowCatalogRecord } from "@/features/foreshadow/extraction/existingForeshadowMatcher";
 
 export type ChronicleForeshadowResult = ForeshadowReviewResult & {
@@ -77,6 +81,49 @@ export function noteExposureChangedSince(
         (isNoteHiddenFromAi(n) &&
           (!hiddenAtRead.has(n.id) || hiddenAtRead.get(n.id) !== n.updatedAt))),
   );
+}
+
+/**
+ * 見直しに送る場面の本文。抽出と同じ判定（mentionSendText）で、見えない言及を空にする。
+ * 読んだ時の版と今の版が違う場面があれば null（古い本文は送らない）。
+ */
+async function sceneBodiesForAi(
+  projectId: string,
+  snapshot: NarrativeCorpusSnapshot,
+): Promise<readonly string[] | null> {
+  const rows = await loadProjectNarrativeSourceRows(
+    projectId,
+    snapshot.documents.map((d) =>
+      d.origin.kind === "project-node" ? d.origin.nodeId : "",
+    ),
+  ).catch(() => null);
+  if (!rows) return null;
+  const versions = new Map(rows.map((row) => [row.nodeId, row.version]));
+  if (
+    snapshot.documents.some(
+      (d) =>
+        d.origin.kind !== "project-node" ||
+        versions.get(d.origin.nodeId) !== d.origin.sourceVersion,
+    )
+  )
+    return null;
+  const parts = snapshot.documents.map((d) => ({
+    sourceRef: d.ref,
+    text: d.canonical.text,
+    offset: 0,
+  }));
+  const sendText = await createMentionSendText(
+    projectId,
+    snapshot,
+    snapshot.documents.map((d) => ({
+      ref: d.ref,
+      documentRef: d.ref,
+      documentRange: { start: 0, end: d.canonical.text.length },
+      text: d.canonical.text,
+      digest: d.contentDigest,
+    })),
+  );
+  return sendText ? sendText(parts) : parts.map((part) => part.text);
 }
 
 async function readReviewPlan({
@@ -230,6 +277,10 @@ export async function reviewChronicleForeshadows(
   const read = () => readReviewPlan(request).catch(() => null);
   const plan = await read();
   if (!plan) return { ok: false, reason: "invalid-input" };
+  const bodies = await sceneBodiesForAi(projectId, snapshot);
+  if (!bodies) return { ok: false, reason: "changed" };
+  // 伏せた本文も計画の指紋に入れ、送る直前に作り直して比べる。
+  const planDigest = await digestStableJson({ plan: plan.planDigest, bodies });
   const { settings } = useAiSettingsStore.getState();
   const route = resolveRoleSendOverride(
     "foreshadow_audit_chapter",
@@ -251,16 +302,16 @@ export async function reviewChronicleForeshadows(
   let stopped: "changed" | "blocked" | undefined;
   const result = await runForeshadowReviewExtractionCore(
     {
-      planDigest: plan.planDigest,
+      planDigest,
       existingForeshadows: plan.existingForeshadows,
       language: snapshot.language === "en" ? "en" : "ja",
       scenes: snapshot.documents.map(
-        ({ origin, title, orderIndex, canonical }, index) => ({
-          sceneId: origin.nodeId,
+        ({ origin, title, orderIndex }, index) => ({
+          sceneId: origin.kind === "project-node" ? origin.nodeId : "",
           sourceRef: `S${String(index + 1).padStart(4, "0")}`,
           title,
           orderIndex,
-          bodyText: canonical.text,
+          bodyText: bodies[index] ?? "",
         }),
       ),
       codexEntries: [],
@@ -275,7 +326,18 @@ export async function reviewChronicleForeshadows(
         isCurrent: (identity) =>
           current() && isCurrentWorkspaceIdentity(identity),
       },
-      recheck: async () => (await read())?.planDigest ?? null,
+      recheck: async () => {
+        const again = await read();
+        const againBodies = again
+          ? await sceneBodiesForAi(projectId, snapshot)
+          : null;
+        return again && againBodies
+          ? await digestStableJson({
+              plan: again.planDigest,
+              bodies: againBodies,
+            })
+          : null;
+      },
       send: async ({ instruction, role }) => {
         try {
           const response = await sendChatMessageWithThinking(
