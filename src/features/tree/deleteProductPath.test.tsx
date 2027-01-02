@@ -45,6 +45,9 @@ vi.mock("./api", () => ({
   })),
   loadSceneContent: vi.fn().mockResolvedValue(""),
   loadTreeNodeRestoreSnapshot: vi.fn().mockResolvedValue(null),
+  checkTreeNodeRestoreRows: vi.fn().mockResolvedValue(undefined),
+  // 削除の取引が読んだ行の控え。行が無い時は空の Map（製品の既定と同じ）。
+  takeDeletedRowSnapshots: vi.fn(() => new Map()),
   findNodeIdBySourceUri: vi.fn().mockResolvedValue(null),
   saveSceneContent: vi.fn().mockResolvedValue(undefined),
 }));

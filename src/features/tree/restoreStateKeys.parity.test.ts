@@ -81,6 +81,9 @@ describe("restoreState key set", () => {
     // The function body only (up to its closing brace at column 0), not the
     // code after it, which also names some of these keys.
     const body = text.slice(start, text.indexOf("\n}\n", start));
+    // The keys are sent by the helper that the read calls (restoreSnapshotOfRow).
+    const helper = text.indexOf("\nfunction restoreSnapshotOfRow(");
+    const sendBody = body + text.slice(helper, text.indexOf("\n}\n", helper));
     // 1 件の読みと、まとめての削除の前の読みが、同じ列を使う。
     const columns = ".select(restoreRowColumns())";
     expect(body).toContain(columns);
@@ -93,7 +96,8 @@ describe("restoreState key set", () => {
         `select ${key}`,
       ).toBe(true);
       expect(
-        body.includes(`"${key}"`) || body.includes(`restoreState.${key} =`),
+        sendBody.includes(`"${key}"`) ||
+          sendBody.includes(`restoreState.${key} =`),
         `send ${key}`,
       ).toBe(true);
     }
