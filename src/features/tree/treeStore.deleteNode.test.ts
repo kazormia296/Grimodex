@@ -1229,6 +1229,7 @@ describe("保存待ちの入力がある項目の削除", () => {
   const flush = vi.spyOn(autoSave, "flushAutoSavesForEntity");
   const pending = vi.spyOn(autoSave, "hasPendingOrFailedAutoSaveForEntity");
   const open = vi.spyOn(autoSave, "hasUnsavedOpenEditorForEntity");
+  const pause = vi.spyOn(autoSave, "pauseClosedDraftsForEntity");
   const guard = vi.spyOn(pendingGuard, "guardInlineAiPending");
   const revision = vi.spyOn(workspace, "getWorkspaceBindingRevision");
 
@@ -1250,10 +1251,11 @@ describe("保存待ちの入力がある項目の削除", () => {
     revision.mockReturnValue(1);
   });
   afterEach(() => {
-    for (const spy of [flush, pending, open, guard, revision]) spy.mockReset();
+    for (const spy of [flush, pending, open, pause, guard, revision])
+      spy.mockReset();
   });
   afterAll(() => {
-    for (const spy of [flush, pending, open, guard, revision])
+    for (const spy of [flush, pending, open, pause, guard, revision])
       spy.mockRestore();
   });
 
@@ -1320,6 +1322,115 @@ describe("保存待ちの入力がある項目の削除", () => {
       expect(toast.error).not.toHaveBeenCalled();
     },
   );
+
+  it("閉じた画面の下書きは、消した時と入れ直す前に、書かれない状態にする", async () => {
+    const order: string[] = [];
+    pause.mockImplementation((_kind, id) => void order.push(`止める ${id}`));
+    vi.mocked(api.deleteNode).mockImplementationOnce(async () => {
+      order.push("削除");
+      return {
+        changeEventUid: "event",
+        maintenanceTransactionId: "transaction",
+        undoJournalId: "journal",
+        deletedIds: ["F", "INNER"],
+      };
+    });
+    vi.mocked(api.createNode).mockImplementation(async (node) => {
+      order.push(`入れ直す ${node.id}`);
+      return node as never;
+    });
+    await expect(remove.章()).resolves.toBe(true);
+    await useGlobalHistoryStore.getState().undo();
+    expect(order).toEqual([
+      "削除",
+      "止める F",
+      "止める INNER",
+      "止める F",
+      "入れ直す F",
+      "止める INNER",
+      "入れ直す INNER",
+    ]);
+  });
+
+  it.each([
+    ["閉じた画面の下書きを保存できなくても、削除する", true],
+    ["開いている画面の入力を保存できなければ、削除しない", false],
+  ])("削除のやり直し：%s", async (_name, draftOnly) => {
+    vi.mocked(api.createNode).mockImplementation(async (node) => node as never);
+    await expect(remove.章()).resolves.toBe(true);
+    await useGlobalHistoryStore.getState().undo();
+    unsaved.add("INNER");
+    if (draftOnly) closed.add("INNER");
+    flush.mockReset().mockRejectedValue(new Error("save"));
+    vi.mocked(api.deleteNode).mockClear();
+
+    await useGlobalHistoryStore.getState().redo();
+
+    expect(flush.mock.calls).toEqual([["tree", "INNER"]]);
+    expect(api.deleteNode).toHaveBeenCalledTimes(draftOnly ? 1 : 0);
+    expect(
+      useTreeStore
+        .getState()
+        .nodes.map(({ id }) => id)
+        .sort(),
+    ).toEqual(draftOnly ? ["A"] : ["A", "F", "INNER"]);
+    expect(vi.mocked(toast.error).mock.calls).toEqual(
+      draftOnly ? [] : [[i18next.t("map.history.draftFlushFailed")]],
+    );
+  });
+
+  it("まとめての削除の途中で木から外れた項目に入力が残っていても、残りを削除する", async () => {
+    flush.mockImplementation(async (_kind, id) => {
+      if (id === "INNER") {
+        useTreeStore.setState(({ nodes }) => ({
+          nodes: nodes.filter((node) => node.id === "A"),
+        }));
+        throw new Error("save");
+      }
+      unsaved.delete(id);
+    });
+    await expect(remove.まとめて()).resolves.toBe(true);
+    expect(vi.mocked(api.deleteNode).mock.calls.map(([id]) => id)).toEqual([
+      "A",
+    ]);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  describe("木に無い保管中の場面", () => {
+    const archived = vi.fn(async () => true);
+    const removeArchived = () =>
+      useTreeStore.getState().deleteNode("KEPT", {
+        withArchivedScene: archived,
+      });
+    beforeEach(() => {
+      unsaved = new Set(["KEPT"]);
+      archived.mockClear();
+    });
+
+    it("保存を済ませてから削除へ進む", async () => {
+      archived.mockImplementationOnce(async () => unsaved.size === 0);
+      await expect(removeArchived()).resolves.toBe(true);
+      expect(flush.mock.calls).toEqual([["tree", "KEPT"]]);
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+
+    it("開いている画面の入力を保存できなければ、削除せずに知らせる", async () => {
+      flush.mockRejectedValue(new Error("save"));
+      await expect(removeArchived()).resolves.toBe(false);
+      expect(archived).not.toHaveBeenCalled();
+      expect(vi.mocked(toast.error).mock.calls).toEqual([
+        [i18next.t("tree.errors.deleteFailed")],
+      ]);
+    });
+
+    it("閉じた画面の下書きは、保存できなくても削除へ進む", async () => {
+      closed.add("KEPT");
+      flush.mockRejectedValue(new Error("save"));
+      await expect(removeArchived()).resolves.toBe(true);
+      expect(archived).toHaveBeenCalledOnce();
+      expect(toast.error).not.toHaveBeenCalled();
+    });
+  });
 
   it("保存を待つ間に章へ移った項目の入力が残っていれば削除しない", async () => {
     flush.mockImplementation(async (_kind, id) => {

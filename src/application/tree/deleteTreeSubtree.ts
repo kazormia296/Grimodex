@@ -71,6 +71,8 @@ export interface DeleteTreeSubtreePorts {
   loadMovedNodes?(ids: readonly string[]): Promise<readonly TreeMovedFields[]>;
   flushPendingAutoSaves(id: string): Promise<void>;
   hasPendingOrFailedAutoSave(id: string): boolean;
+  /** 渡すと、開いている画面の入力だけで止める。閉じた画面の下書きは保存を試みて先へ進む。 */
+  hasUnsavedOpenEditor?(id: string): boolean;
   /** A sticky added or rewritten since the one read before the last delete. */
   hasChangedStickies(id: string): Promise<boolean>;
   /**
@@ -189,11 +191,10 @@ function parentsFirst(nodes: readonly TreeNodeData[]): TreeNodeData[] {
 
 type PendingSavePorts = Pick<
   DeleteTreeSubtreePorts,
-  "flushPendingAutoSaves" | "hasPendingOrFailedAutoSave"
-> & {
-  /** 渡すと、開いている画面の入力だけで止める。閉じた画面の下書きは保存を試みて先へ進む。 */
-  hasUnsavedOpenEditor?: (nodeId: string) => boolean;
-};
+  | "flushPendingAutoSaves"
+  | "hasPendingOrFailedAutoSave"
+  | "hasUnsavedOpenEditor"
+>;
 
 /** 消す全部（章の中も含む）のうち、編集欄に保存待ちの入力が残る項目。 */
 export function pendingTextIds(

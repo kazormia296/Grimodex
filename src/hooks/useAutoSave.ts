@@ -389,20 +389,39 @@ export function hasUnsavedOpenEditorForEntity(
   );
 }
 
+/**
+ * 閉じた画面に残るこの項目の下書きを、選ばれるまで保存しない状態で持つ。
+ * 項目を消して入れ直した後に、下書きがその本文へ黙って書かれないため。
+ */
+export function pauseClosedDraftsForEntity(
+  kind: DocumentKey["kind"],
+  documentId: string,
+): void {
+  for (const autoSave of [...retiringAutoSaves.keys()]) {
+    if (autoSaveTargetsEntity(autoSave, kind, documentId)) autoSave.pause();
+  }
+}
+
+function autoSaveTargetsEntity(
+  autoSave: AutoSave,
+  kind: DocumentKey["kind"],
+  documentId: string,
+): boolean {
+  try {
+    const key = autoSaveDocumentKeyProviders.get(autoSave)?.() ?? null;
+    return key?.kind === kind && documentIdFromKey(key) === documentId;
+  } catch {
+    return false;
+  }
+}
+
 function ownsUnsavedEntityWork(
   autoSave: AutoSave,
   kind: DocumentKey["kind"],
   documentId: string,
 ): boolean {
-  let key: DocumentKey | null;
-  try {
-    key = autoSaveDocumentKeyProviders.get(autoSave)?.() ?? null;
-  } catch {
-    return false;
-  }
   return (
-    key?.kind === kind &&
-    documentIdFromKey(key) === documentId &&
+    autoSaveTargetsEntity(autoSave, kind, documentId) &&
     (autoSavePendingWorkChecks.get(autoSave)?.() ?? true)
   );
 }

@@ -105,6 +105,7 @@ import {
   flushAutoSavesForEntity,
   hasPendingOrFailedAutoSaveForEntity,
   hasUnsavedOpenEditorForEntity,
+  pauseClosedDraftsForEntity,
 } from "@/hooks/useAutoSave";
 import { acquireExclusiveDocumentMutationLease } from "@/features/editor/document/documentSaveCoordinator";
 import { flushCreateUndoTrash } from "./flushCreateUndoTrash";
@@ -1150,13 +1151,15 @@ const pendingTreeSaves = {
 function saveTextBeforeDelete(
   get: () => TreeState,
   ids: readonly string[],
-  closedDraftsTried = false,
+  { closedDraftsTried = false, archived = false } = {},
 ): Promise<boolean> | null {
   const { nodes, projectId } = get();
+  // 保管中の場面は、もともと木に無い。
+  const exists = (id: string) =>
+    archived || get().nodes.some((node) => node.id === id);
   // 閉じた画面に残る下書きと、待つ間に木から外れた項目では止めない。
   const hasUnsavedOpenEditor = (id: string) =>
-    get().nodes.some((node) => node.id === id) &&
-    hasUnsavedOpenEditorForEntity("tree", id);
+    exists(id) && hasUnsavedOpenEditorForEntity("tree", id);
   const ports = { ...pendingTreeSaves, hasUnsavedOpenEditor };
   const unsaved = pendingTextIds(nodes, ids, ports).filter(
     (id) => !closedDraftsTried || hasUnsavedOpenEditor(id),
@@ -1174,7 +1177,7 @@ function saveTextBeforeDelete(
     if (
       get().projectId !== projectId ||
       getWorkspaceBindingRevision() !== revision ||
-      !get().nodes.some((node) => ids.includes(node.id))
+      !ids.some(exists)
     )
       return false;
     if (!saved) toast.error(i18next.t("tree.errors.deleteFailed"));
@@ -1754,7 +1757,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       });
       if (!ok || get().projectId !== startProjectId) return false;
     }
-    const saved = saveTextBeforeDelete(get, [id], options?.closedDraftsTried);
+    const saved = saveTextBeforeDelete(get, [id], {
+      closedDraftsTried: !!options?.confirmed && options.closedDraftsTried,
+      archived: !!options?.withArchivedScene,
+    });
     if (saved && !(await saved)) return false;
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
     const projectId = get().projectId;
@@ -1782,6 +1788,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             ? api.historyWriteContext("redo", forwardReceipt)
             : undefined,
         });
+        for (const deletedId of receipt?.deletedIds ?? [nodeId])
+          pauseClosedDraftsForEntity("tree", deletedId);
         if (!replaying) forwardReceipt = receipt;
         snapshots.clear();
         for (const scene of receipt?.sceneLinkSnapshots ?? [])
@@ -1801,6 +1809,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           }));
       },
       ...pendingTreeSaves,
+      hasUnsavedOpenEditor: (nodeId) =>
+        hasUnsavedOpenEditorForEntity("tree", nodeId),
       hasChangedStickies: (nodeId) =>
         stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
       restorePersisted: async (node, content, snapshot, plannedSortOrder) => {
@@ -1842,6 +1852,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           else restoreState![key] = readable;
           debugLog.warn("tree", `undo ${key} not restorable as is`, node.id);
         }
+        // 削除の間に打たれて閉じた分も、入れ直す本文へは書かせない。
+        pauseClosedDraftsForEntity("tree", node.id);
         const created = await api.createNode(
           {
             id: node.id,

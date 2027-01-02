@@ -8,7 +8,15 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { flushSync } from "react-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { awaitPendingAuthoritativeMutations } from "@/features/concurrency/mutationAuthority";
@@ -162,6 +170,11 @@ afterEach(() => {
   useExternalWriteStore.getState().clear();
   useCompactNavigationStore.getState().reset();
 });
+
+// 件数を数える部品は最初に使う時に読み込む。その時間を、確認を待つ時間に入れない。
+beforeAll(async () => {
+  await import("@/features/tree/deleteRevealCount");
+}, 60_000);
 
 describe("ConnectedMobileWorkspaceSurface", () => {
   it("keeps the phone projection unchanged when scene creation fails", async () => {

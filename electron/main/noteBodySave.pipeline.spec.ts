@@ -89,6 +89,13 @@ type Backend = NapiBackendLike & {
   shutdownWorkspaceLifecycle(): Promise<string>;
 };
 
+/** 画面が開いた時か最後に保存した時の本文。版だけが進んだ時の保存し直しに使う。 */
+interface SceneBodyBaseline {
+  version: number;
+  contentJson: string;
+  unplacedBeatsDoc: string;
+}
+
 interface RendererModules {
   "@/application/project/currentProjectAuthority": {
     publishCurrentProjectId: typeof publishCurrentProjectId;
@@ -177,7 +184,10 @@ interface RendererModules {
       binding: TreeBinding,
       doc: ProseMirrorNode,
       services: undefined,
-      options: { timelapseDocumentIdentity: TimelapseDocument },
+      options: {
+        timelapseDocumentIdentity: TimelapseDocument;
+        sceneBodyBaseline?: SceneBodyBaseline;
+      },
     ): Promise<{ binding: TreeBinding }>;
   };
   "@/features/editor/persistSceneBody": {
@@ -379,11 +389,16 @@ function documentWithSource(
   ]);
 }
 
-async function saveEditor(binding: TreeBinding, doc: ProseMirrorNode) {
+async function saveEditor(
+  binding: TreeBinding,
+  doc: ProseMirrorNode,
+  sceneBodyBaseline?: SceneBodyBaseline,
+) {
   const { saveEditorDocument } = await renderer(
     "@/features/editor/document/saveEditorDocument",
   );
   const saved = await saveEditorDocument(binding, doc, undefined, {
+    ...(sceneBodyBaseline && { sceneBodyBaseline }),
     timelapseDocumentIdentity: {
       projectId: PROJECT,
       domain: "editor",
@@ -750,7 +765,7 @@ it.each(["場面", "メモ", "章", "まとめて"])(
 );
 
 it.each(["版が古い", "一時の失敗"])(
-  "閉じた画面に下書きがある場面（%s）を削除して取り消しても、下書きは本文を置き換えない",
+  "閉じた画面に下書きがある場面（%s）を削除して取り消し、やり直して取り消しても、下書きは本文を置き換えない",
   async (reason) => {
     const tree = await renderer("@/features/tree/api");
     const { useTreeStore } = await renderer("@/features/tree/treeStore");
@@ -777,6 +792,16 @@ it.each(["版が古い", "一時の失敗"])(
       ? loaded
       : await saveEditor(loaded, documentWithSource("保存済み"));
     if (stale) await saveEditor(loaded, documentWithSource("保存済み"));
+    // 製品の画面と同じく、開いた時か最後に保存した時の本文と版を土台に渡す。
+    const [row] = await rows<{ content: string; beats: string }>(
+      "SELECT content, unplaced_beats_doc AS beats FROM tree_nodes WHERE id = ?",
+      [id],
+    );
+    const baseline = {
+      version: base.loadedVersion!,
+      contentJson: stale ? "" : row!.content,
+      unplacedBeatsDoc: row!.beats,
+    };
     await useTreeStore.getState().reloadTreeOrThrow(PROJECT);
     useGlobalHistoryStore.getState().clear();
 
@@ -785,7 +810,7 @@ it.each(["版が古い", "一時の失敗"])(
       autoSave.useAutoSave(
         async () => {
           if (offline) throw new Error("一時の失敗");
-          await saveEditor(base, documentWithSource("下書き"));
+          await saveEditor(base, documentWithSource("下書き"), baseline);
         },
         60_000,
         { documentKey: () => ({ kind: "tree", id, storage: "database" }) },
@@ -811,15 +836,22 @@ it.each(["版が古い", "一時の失敗"])(
 
       expect(await useTreeStore.getState().deleteNode(id)).toBe(true);
       expect(await body()).toEqual([]);
-      await useGlobalHistoryStore.getState().undo();
-      expect(await body()).toEqual(saved);
-
       offline = false;
-      await expect(
-        autoSave.flushAutoSavesForEntity("tree", id),
-      ).rejects.toThrow("scene content conflict");
-      expect(await body()).toEqual(saved);
-      expect(hasDraft()).toBe(true);
+      const history = useGlobalHistoryStore.getState();
+      for (const redo of [false, true]) {
+        if (redo) {
+          await history.redo();
+          expect(await body()).toEqual([]);
+        }
+        await history.undo();
+        expect(await body()).toEqual(saved);
+        // 下書きは、利用者が選ぶまで本文へ書かれずに残る。
+        await expect(
+          autoSave.flushAutoSavesForEntity("tree", id),
+        ).rejects.toThrow("paused");
+        expect(await body()).toEqual(saved);
+        expect(hasDraft()).toBe(true);
+      }
     } finally {
       autoSave.discardAllAutoSaves();
     }

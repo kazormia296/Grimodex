@@ -7,6 +7,9 @@ import {
   flushAllAutoSaves,
   flushAutoSavesForKind,
   hasPendingOrFailedAutoSaveForDocument,
+  hasPendingOrFailedAutoSaveForEntity,
+  hasUnsavedOpenEditorForEntity,
+  pauseClosedDraftsForEntity,
   registerAutoSaveForQuiesce,
   useAutoSave,
   flushDetachedAutoSaves,
@@ -231,6 +234,45 @@ describe("useAutoSave callback freshness", () => {
     expect(codexSave).not.toHaveBeenCalled();
 
     codex.unmount();
+  });
+
+  it("項目の下書きを、開いている画面と閉じた画面で分けて数え、閉じた分だけを止める", async () => {
+    const item = (id: string) => ({
+      documentKey: () => ({ kind: "tree", id, storage: "database" }) as const,
+    });
+    const closedSave = vi.fn().mockRejectedValue(new Error("offline"));
+    const openSave = vi.fn().mockResolvedValue(undefined);
+    const otherSave = vi.fn().mockRejectedValueOnce(new Error("offline"));
+    const closed = renderHook(() => useAutoSave(closedSave, 100, item("s")));
+    const open = renderHook(() => useAutoSave(openSave, 100, item("s")));
+    const other = renderHook(() => useAutoSave(otherSave, 100, item("other")));
+    const settle = () => act(() => vi.advanceTimersByTimeAsync(0));
+    try {
+      expect(hasUnsavedOpenEditorForEntity("tree", "s")).toBe(false);
+      act(() => closed.result.current.schedule());
+      act(() => other.result.current.schedule());
+      expect(hasUnsavedOpenEditorForEntity("tree", "s")).toBe(true);
+      closed.unmount();
+      other.unmount();
+      await settle();
+      expect(closedSave).toHaveBeenCalledOnce();
+      expect(hasPendingOrFailedAutoSaveForEntity("tree", "s")).toBe(true);
+      expect(hasUnsavedOpenEditorForEntity("tree", "s")).toBe(false);
+
+      pauseClosedDraftsForEntity("tree", "s");
+      act(() => open.result.current.schedule());
+      expect(hasUnsavedOpenEditorForEntity("tree", "s")).toBe(true);
+      const flushed = flushAllAutoSaves();
+      await expect(flushed).rejects.toThrow("paused");
+      expect(closedSave).toHaveBeenCalledOnce();
+      expect(openSave).toHaveBeenCalledOnce();
+      expect(otherSave).toHaveBeenCalledTimes(2);
+      expect(hasPendingOrFailedAutoSaveForEntity("tree", "s")).toBe(true);
+      expect(hasPendingOrFailedAutoSaveForEntity("tree", "other")).toBe(false);
+    } finally {
+      discardAllAutoSaves();
+      open.unmount();
+    }
   });
 
   it("explicit document reload discards a failed unmounted AutoSave before global retry", async () => {
