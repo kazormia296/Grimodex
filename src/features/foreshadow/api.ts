@@ -52,7 +52,6 @@ import {
   type OpenForeshadowForContext,
   type SetupLabelInput,
 } from "@/../electron/shared/readDomain/features/foreshadow/readRows";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 
 export { normalizeForeshadowRow } from "./normalizeForeshadowRow";
@@ -747,6 +746,8 @@ export async function getSceneForeshadowContext(
   let sceneExcerptFallback: string | null = null;
   const needsFallback = dedupedSetupRows.some((r) => !r.notes?.trim());
   if (needsFallback) {
+    // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+    const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
     const sceneRows = await db
       .select({ content: treeNodes.content })
       .from(treeNodes)

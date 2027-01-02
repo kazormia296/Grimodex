@@ -249,11 +249,19 @@ describe("createReadExecutors", () => {
     ]);
   });
 
-  it.each(["visible", "failed", "absent", "none"])(
-    "場面の三つの道具は本文の項目だけを一括で読み、ノートのルビは落とす (%s)",
+  it.each(["visible", "failed", "absent", "none", "HTML"])(
+    "場面の三つの道具は本文の項目だけを一括で読み、doc のノートのルビは落とす (%s)",
     async (mode) => {
-      const body = (id: string) =>
-        JSON.stringify({
+      const body = (id: string) => {
+        if (mode === "HTML") {
+          const spans = [id, "hidden", "foreign", "deleted", id]
+            .map(
+              (key) => `<span data-type='mention' data-id='${key}'>旧名</span>`,
+            )
+            .join("");
+          return `<p>${spans}旅立ち<ruby>港<rt>みなと</rt></ruby></p>`;
+        }
+        return JSON.stringify({
           type: "doc",
           content: [
             {
@@ -272,6 +280,7 @@ describe("createReadExecutors", () => {
             },
           ],
         });
+      };
       const visibleCodexNames = vi.fn(async () => {
         if (mode === "failed") throw new Error("unavailable");
         return new Map([
@@ -300,8 +309,9 @@ describe("createReadExecutors", () => {
       });
       const port = mode === "absent" ? undefined : visibleCodexNames;
       const tools = createReadExecutors({ ...ctx, visibleCodexNames: port });
-      const scene = `${mode === "visible" ? "@紺@紺" : ""}旅立ち港`;
-      const note = `${mode === "visible" ? "@茜@茜" : ""}旅立ち`;
+      const named = mode === "visible" || mode === "HTML";
+      const scene = `${named ? "@紺@紺" : ""}旅立ち港`;
+      const note = `${named ? "@茜@茜" : ""}旅立ち`;
       const ids = ["v", "hidden", "foreign", "deleted"];
       const checkReads = (expected: string[]) => {
         if (mode === "none" || !port) {
@@ -320,7 +330,10 @@ describe("createReadExecutors", () => {
       expect
         .soft((await tools.get_thread_scenes({ threadId: "t" })).content)
         .toMatchObject({
-          scenes: [{ excerpt: `${scene}\n` }, { excerpt: `${note}\n` }],
+          scenes: [
+            { excerpt: `${scene}\n` },
+            { excerpt: `${note}${mode === "HTML" ? "港" : ""}\n` },
+          ],
         });
       checkReads([...ids, "w"]);
       const search = makeCtx({
