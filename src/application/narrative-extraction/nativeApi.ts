@@ -346,7 +346,6 @@ export interface GetRunReviewBundleResult {
   readonly plotEvidenceByRevision?: Readonly<
     Record<string, PlotReviewEvidence>
   >;
-  readonly unreadable?: readonly { proposalId: string; code: string }[];
   readonly runId: string;
   readonly projectId: string;
   readonly artifacts: readonly ReviewBundleArtifact[];
