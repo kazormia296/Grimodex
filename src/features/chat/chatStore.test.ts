@@ -15032,6 +15032,57 @@ describe("useChatStore", () => {
             );
         });
 
+        it("途中で切れた要約が 3 つ続いても、送る文は変えず、外れた返答の数を記録する", async () => {
+          const cuts = [
+            summary(1, ["a1"]),
+            summary(2, ["old"]),
+            summary(3, ["a2"]),
+          ].map((row) => ({
+            ...row,
+            summary: row.summary.replace(" -->", " cut=1 -->"),
+          }));
+          save(...cuts);
+          open(["a1", "a2"]);
+          const { copy, sent } = await copyThenSend(agentMode);
+          const recorded = () =>
+            mockBuildSystemPrompt.mock.calls
+              .splice(0)
+              .map(([input]) =>
+                input.contextDecisions
+                  ?.filter(({ reason }) => reason === "missing-from-summary")
+                  .map(({ count }) => count),
+              );
+          expect(recorded()).toEqual([[1], [1]]);
+          expect(copy).toBe(sent);
+          expect(copy).toContain(
+            `[system]\n指示 ${cuts[1]!.summary}\n\n${cuts[2]!.summary}\n\n---\n\n`,
+          );
+          expect(copy).not.toMatch(/1 世代目の要約|返答[12]|missing-from/);
+
+          // 作り直しは、元の送信と同じ文を送る。
+          const reply = useChatStore.getState().messages.at(-1)!;
+          expect(reply.content).toBe("次の返答");
+          mockStreamResponse("作り直した返答");
+          if (agentMode)
+            mockSendAgentMessage.mockResolvedValueOnce({
+              blocks: [{ type: "text", content: "作り直した返答" }],
+              stopReason: "end_turn",
+            });
+          const { calls } = (
+            agentMode ? mockSendAgentMessage : mockSendChatMessageStream
+          ).mock;
+          const before = calls.length;
+          await useChatStore.getState().regenerate(reply.id);
+          expect(calls).toHaveLength(before + 1);
+          expect(
+            calls
+              .at(-1)![0]
+              .map(({ role, content }) => `[${role}]\n${content as string}`)
+              .join("\n\n---\n\n"),
+          ).toBe(sent);
+          expect(recorded()).toEqual([[1]]);
+        });
+
         it("別の窓で捨てられた要約の元の行は、どちらにも並ぶ", async () => {
           save();
           open(["a1"], [marker(first)]);

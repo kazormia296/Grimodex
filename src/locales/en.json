@@ -2384,6 +2384,9 @@
       "decisionTrimmed": "Trimmed by budget",
       "decisionShortened": "Trimmed by budget",
       "decisionExcluded": "Excluded by policy",
+      "decisionNotInSummary": "Not in the summary sent",
+      "olderReplies_one": "{{count}} older reply",
+      "olderReplies_other": "{{count}} older replies",
       "decisionMore": "and {{count}} more",
       "policyHiddenHint": "Some Codex entries that do not reach the AI are set to \"Exclude from AI\". Some others were also left out because of the amount limit.",
       "heading": "Context"

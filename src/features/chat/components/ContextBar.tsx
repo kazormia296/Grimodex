@@ -33,7 +33,11 @@ import type {
   PinnedStickyEntryWithData,
 } from "../chatApi";
 import type { LayerBreakdown } from "../contextBuilder";
-import { codexContextSummary, type ChatContextPlan } from "../context/types";
+import {
+  codexContextSummary,
+  MISSING_FROM_SUMMARY,
+  type ChatContextPlan,
+} from "../context/types";
 import type { ContextWindowUsage } from "@/features/ai-context/contextWindowUsage";
 import type { ContextDecision } from "@/features/ai-context/types";
 import { PromptPreviewModal } from "./PromptPreviewModal";
@@ -152,6 +156,9 @@ interface ContextBarProps {
 }
 
 const isSceneDecision = ({ key }: ContextDecision) => key.startsWith("scene:");
+
+const isMissingReplies = ({ reason }: ContextDecision) =>
+  reason === MISSING_FROM_SUMMARY;
 
 /** 場面の前を切って、末尾を送った行。本文を全部切った時は含まない。 */
 const isShortenedScene = (decision: ContextDecision) =>
@@ -488,7 +495,8 @@ export function ContextBar({
     .sort((left, right) => {
       const statusOrder = { unavailable: 0, trimmed: 1, excluded: 2 } as const;
       return (
-        // 一覧は 8 件までなので、場面を先に出す。
+        // 一覧は 8 件までなので、送っていない返答と場面を先に出す。
+        Number(isMissingReplies(right)) - Number(isMissingReplies(left)) ||
         Number(isSceneDecision(right)) - Number(isSceneDecision(left)) ||
         statusOrder[left.status as keyof typeof statusOrder] -
           statusOrder[right.status as keyof typeof statusOrder] ||
@@ -502,10 +510,13 @@ export function ContextBar({
     trimmed: t("chat.context.decisionTrimmed"),
     excluded: t("chat.context.decisionExcluded"),
   };
+  // 送っていない返答は 1 行にまとめて数を出すので、上の件数の内訳には入れない。
   const decisionLabel = (decision: ContextDecision) =>
-    isShortenedScene(decision)
-      ? decisionLabels.shortened
-      : decisionLabels[decision.status as keyof typeof decisionLabels];
+    isMissingReplies(decision)
+      ? t("chat.context.decisionNotInSummary")
+      : isShortenedScene(decision)
+        ? decisionLabels.shortened
+        : decisionLabels[decision.status as keyof typeof decisionLabels];
   // 同じ言葉になる言語（英語の前の省略と除外）では、件数を 1 つにまとめる。
   const omittedDecisionCounts = [...new Set(Object.values(decisionLabels))]
     .map((label) => ({
@@ -618,13 +629,15 @@ export function ContextBar({
                   <div className="mb-2 text-xs font-medium text-foreground">
                     {t("chat.context.decisionSummaryTitle")}
                   </div>
-                  <div className="mb-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
-                    {omittedDecisionCounts.map(({ label, count }) => (
-                      <span key={label}>
-                        {label}: {count}
-                      </span>
-                    ))}
-                  </div>
+                  {omittedDecisionCounts.length > 0 && (
+                    <div className="mb-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+                      {omittedDecisionCounts.map(({ label, count }) => (
+                        <span key={label}>
+                          {label}: {count}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   <ul className="max-h-64 space-y-1.5 overflow-y-auto text-[11px]">
                     {omittedDecisions.slice(0, 8).map((decision, index) => (
                       <li
@@ -632,18 +645,28 @@ export function ContextBar({
                         className="rounded bg-muted/60 px-2 py-1.5"
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <code className="break-all text-foreground">
-                            {decision.key}
-                          </code>
+                          {isMissingReplies(decision) ? (
+                            <span className="text-foreground">
+                              {t("chat.context.olderReplies", {
+                                count: decision.count ?? 0,
+                              })}
+                            </span>
+                          ) : (
+                            <code className="break-all text-foreground">
+                              {decision.key}
+                            </code>
+                          )}
                           <span className="shrink-0 text-muted-foreground">
                             {decisionLabel(decision)}
                           </span>
                         </div>
-                        <div className="mt-0.5 break-all text-muted-foreground">
-                          {decision.reason} · {decision.tokensBefore}
-                          {" → "}
-                          {decision.tokensAfter} tokens
-                        </div>
+                        {!isMissingReplies(decision) && (
+                          <div className="mt-0.5 break-all text-muted-foreground">
+                            {decision.reason} · {decision.tokensBefore}
+                            {" → "}
+                            {decision.tokensAfter} tokens
+                          </div>
+                        )}
                       </li>
                     ))}
                   </ul>

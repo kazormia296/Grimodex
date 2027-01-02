@@ -1217,6 +1217,7 @@ export async function collectSceneContext(
     request,
     deps.listSummaries,
     diagnostics,
+    contextDecisions,
   );
   deps.markStart(
     `buildSceneCtx.conversationTokenize.${request.messages.length}`,

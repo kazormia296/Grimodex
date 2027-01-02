@@ -51,6 +51,8 @@ export interface ContextDecision {
   reason: string;
   tokensBefore: number;
   tokensAfter: number;
+  /** 1 つの記録にまとめた物の数。 */
+  count?: number;
 }
 
 export interface PlannedContextUsage {
