@@ -392,14 +392,19 @@ export function hasUnsavedOpenEditorForEntity(
 /**
  * 閉じた画面に残るこの項目の下書きを、選ばれるまで保存しない状態で持つ。
  * 項目を消して入れ直した後に、下書きがその本文へ黙って書かれないため。
+ * 走っている途中の保存は止まらないので、その終わりを返す。
  */
 export function pauseClosedDraftsForEntity(
   kind: DocumentKey["kind"],
   documentId: string,
-): void {
-  for (const autoSave of [...retiringAutoSaves.keys()]) {
-    if (autoSaveTargetsEntity(autoSave, kind, documentId)) autoSave.pause();
-  }
+): Promise<void> {
+  const drafts = [...retiringAutoSaves.keys()].filter((autoSave) =>
+    autoSaveTargetsEntity(autoSave, kind, documentId),
+  );
+  for (const draft of drafts) draft.pause();
+  return Promise.allSettled(drafts.map((draft) => draft.flush())).then(
+    () => undefined,
+  );
 }
 
 function autoSaveTargetsEntity(

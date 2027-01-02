@@ -1325,7 +1325,9 @@ describe("保存待ちの入力がある項目の削除", () => {
 
   it("閉じた画面の下書きは、消した時と入れ直す前に、書かれない状態にする", async () => {
     const order: string[] = [];
-    pause.mockImplementation((_kind, id) => void order.push(`止める ${id}`));
+    pause.mockImplementation(async (_kind, id) => {
+      order.push(`止める ${id}`);
+    });
     vi.mocked(api.deleteNode).mockImplementationOnce(async () => {
       order.push("削除");
       return {
@@ -1377,6 +1379,29 @@ describe("保存待ちの入力がある項目の削除", () => {
     expect(vi.mocked(toast.error).mock.calls).toEqual(
       draftOnly ? [] : [[i18next.t("map.history.draftFlushFailed")]],
     );
+  });
+
+  it("削除のやり直し：保存を待つ間に、書き終えた項目へ打たれた時は削除しない", async () => {
+    vi.mocked(api.createNode).mockImplementation(async (node) => node as never);
+    useTreeStore.setState(({ nodes }) => ({
+      nodes: [...nodes, { ...baseNode, id: "LAST", parentId: "F" }],
+    }));
+    unsaved.clear();
+    await expect(remove.章()).resolves.toBe(true);
+    await useGlobalHistoryStore.getState().undo();
+    unsaved = new Set(["INNER", "LAST"]);
+    flush.mockReset().mockImplementation(async (_kind, id) => {
+      unsaved.delete(id);
+      if (unsaved.size === 0) unsaved.add(flush.mock.calls[0]![1]);
+    });
+    vi.mocked(api.deleteNode).mockClear();
+
+    await useGlobalHistoryStore.getState().redo();
+
+    expect(api.deleteNode).not.toHaveBeenCalled();
+    expect(vi.mocked(toast.error).mock.calls).toEqual([
+      [i18next.t("map.history.draftFlushFailed")],
+    ]);
   });
 
   it("まとめての削除の途中で木から外れた項目に入力が残っていても、残りを削除する", async () => {

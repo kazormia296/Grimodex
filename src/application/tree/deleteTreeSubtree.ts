@@ -633,6 +633,15 @@ async function deleteTreeSubtreeWithAuthority(
       // live on in this history only. As in the Undo of a creation, the saves
       // finish before the navigation authority is taken.
       entry.retainOnVersionConflict = false;
+      const refuseUnsaved = () => {
+        // A save can succeed later, so the step stays for another Redo.
+        entry.retainOnVersionConflict = true;
+        toast.error(i18next.t("map.history.draftFlushFailed"));
+        return Object.assign(
+          new Error(`${REDO_CONTENT_CHANGED} version conflict: unsaved`),
+          { historyNoticeHandled: true },
+        );
+      };
       for (const nodeId of descendants(ports.getNodes(), id)) {
         let saved = await savePendingText([nodeId], ports);
         let stickiesChanged = false;
@@ -641,15 +650,7 @@ async function deleteTreeSubtreeWithAuthority(
         } catch {
           saved = false;
         }
-        if (!saved) {
-          // A save can succeed later, so the step stays for another Redo.
-          entry.retainOnVersionConflict = true;
-          toast.error(i18next.t("map.history.draftFlushFailed"));
-          throw Object.assign(
-            new Error(`${REDO_CONTENT_CHANGED} version conflict: unsaved`),
-            { historyNoticeHandled: true },
-          );
-        }
+        if (!saved) throw refuseUnsaved();
         if (stickiesChanged) {
           throw refuseRedoForChangedContent(
             rootType,
@@ -658,6 +659,13 @@ async function deleteTreeSubtreeWithAuthority(
           );
         }
       }
+      // 後の項目を待つ間に、先に書き終えた項目へ打たれた分。
+      if (
+        pendingTextIds(ports.getNodes(), [id], ports).some(
+          ports.hasUnsavedOpenEditor ?? (() => true),
+        )
+      )
+        throw refuseUnsaved();
       const navigationAuthority = ports.tryAcquireNavigationAuthority();
       if (!navigationAuthority) return;
       try {

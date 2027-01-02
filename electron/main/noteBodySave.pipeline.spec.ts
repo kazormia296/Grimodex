@@ -222,7 +222,11 @@ interface RendererModules {
   };
   "@/store/globalHistoryStore": {
     useGlobalHistoryStore: {
-      getState(): { undo(): Promise<void>; clear(): void };
+      getState(): {
+        undo(): Promise<void>;
+        redo(): Promise<void>;
+        clear(): void;
+      };
     };
   };
   "@/lib/quiescenceProviders": {
@@ -764,7 +768,7 @@ it.each(["場面", "メモ", "章", "まとめて"])(
   },
 );
 
-it.each(["版が古い", "一時の失敗"])(
+it.each(["版が古い", "一時の失敗", "削除の後の入力"])(
   "閉じた画面に下書きがある場面（%s）を削除して取り消し、やり直して取り消しても、下書きは本文を置き換えない",
   async (reason) => {
     const tree = await renderer("@/features/tree/api");
@@ -779,7 +783,8 @@ it.each(["版が古い", "一時の失敗"])(
     );
     registerDeleteConfirmGate(async () => true);
     const stale = reason === "版が古い";
-    const id = stale ? "closed-draft-stale" : "closed-draft-failed";
+    const late = reason === "削除の後の入力";
+    const id = `closed-draft-${stale ? "stale" : late ? "late" : "failed"}`;
     await tree.createNode({
       id,
       projectId: PROJECT,
@@ -805,7 +810,7 @@ it.each(["版が古い", "一時の失敗"])(
     await useTreeStore.getState().reloadTreeOrThrow(PROJECT);
     useGlobalHistoryStore.getState().clear();
 
-    let offline = !stale;
+    let offline = reason === "一時の失敗";
     const editor = renderHook(() =>
       autoSave.useAutoSave(
         async () => {
@@ -826,16 +831,20 @@ it.each(["版が古い", "一時の失敗"])(
     const saved = [JSON.stringify(documentWithSource("保存済み").toJSON())];
     const hasDraft = () =>
       autoSave.hasPendingOrFailedAutoSaveForEntity("tree", id);
-    try {
+    const leaveDraft = async () => {
       expect(editor.result.current.schedule()).toBe(true);
       editor.unmount();
       await expect(
         autoSave.flushAutoSavesForEntity("tree", id),
       ).rejects.toThrow();
+    };
+    try {
+      if (!late) await leaveDraft();
       expect(await body()).toEqual(saved);
 
       expect(await useTreeStore.getState().deleteNode(id)).toBe(true);
       expect(await body()).toEqual([]);
+      if (late) await leaveDraft();
       offline = false;
       const history = useGlobalHistoryStore.getState();
       for (const redo of [false, true]) {

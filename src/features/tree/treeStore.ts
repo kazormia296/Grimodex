@@ -1789,7 +1789,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             : undefined,
         });
         for (const deletedId of receipt?.deletedIds ?? [nodeId])
-          pauseClosedDraftsForEntity("tree", deletedId);
+          void pauseClosedDraftsForEntity("tree", deletedId);
         if (!replaying) forwardReceipt = receipt;
         snapshots.clear();
         for (const scene of receipt?.sceneLinkSnapshots ?? [])
@@ -1853,7 +1853,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           debugLog.warn("tree", `undo ${key} not restorable as is`, node.id);
         }
         // 削除の間に打たれて閉じた分も、入れ直す本文へは書かせない。
-        pauseClosedDraftsForEntity("tree", node.id);
+        await pauseClosedDraftsForEntity("tree", node.id);
         const created = await api.createNode(
           {
             id: node.id,

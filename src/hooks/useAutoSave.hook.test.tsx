@@ -236,6 +236,32 @@ describe("useAutoSave callback freshness", () => {
     codex.unmount();
   });
 
+  it("閉じた画面の下書きを止めた時に、走っている途中の保存の終わりを待てる", async () => {
+    let finish!: () => void;
+    const save = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const closed = renderHook(() =>
+      useAutoSave(save, 100, {
+        documentKey: () => ({ kind: "tree", id: "s", storage: "database" }),
+      }),
+    );
+    const settle = () => act(() => vi.advanceTimersByTimeAsync(0));
+    act(() => closed.result.current.schedule());
+    closed.unmount();
+    await settle();
+    const stopped = vi.fn();
+    const waiting = pauseClosedDraftsForEntity("tree", "s").then(stopped);
+    await settle();
+    expect(stopped).not.toHaveBeenCalled();
+    finish();
+    await waiting;
+    expect(save).toHaveBeenCalledOnce();
+  });
+
   it("項目の下書きを、開いている画面と閉じた画面で分けて数え、閉じた分だけを止める", async () => {
     const item = (id: string) => ({
       documentKey: () => ({ kind: "tree", id, storage: "database" }) as const,
@@ -259,7 +285,7 @@ describe("useAutoSave callback freshness", () => {
       expect(hasPendingOrFailedAutoSaveForEntity("tree", "s")).toBe(true);
       expect(hasUnsavedOpenEditorForEntity("tree", "s")).toBe(false);
 
-      pauseClosedDraftsForEntity("tree", "s");
+      await pauseClosedDraftsForEntity("tree", "s");
       act(() => open.result.current.schedule());
       expect(hasUnsavedOpenEditorForEntity("tree", "s")).toBe(true);
       const flushed = flushAllAutoSaves();
