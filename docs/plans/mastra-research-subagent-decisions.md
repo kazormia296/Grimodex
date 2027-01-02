@@ -18,7 +18,7 @@
 | 上限の後 | 文を足し、以後の送信は道具を空にする（親の回と同じ）。chat は道具を残す形だが、新しい方式は親に合わせる |
 | 進み具合 | 道具の呼び出しの前に +1。分母は調べ役の道具の上限 |
 | 道具名の入力（runtime） | 省略時は今と同じ。調べ役は読み取りの 24 件だけを宣言・定義する。wire は今も bindings の定義だけ |
-| 版が分からない読み（2027-01-02 の判断） | 調べ役の結果で版が一つでも分からなければ、以後の書込みを止める。`durableMemoryHistory.ts` の `codexReads` にだけ足す。`M4_READ_TOOL_NAMES`・`durableReadTools` には足さない（子が自分を呼べない・履歴の置換の対象を変えない）。再開の履歴では `MASTRA_MEMORY_REENTRY_UNVERIFIABLE` |
+| 版が分からない読み（2027-01-02 の判断） | 調べ役の結果で版が一つでも分からなければ、以後の書込みを止める。`durableMemoryHistory.ts` の `codexReads` にだけ足す。`M4_READ_TOOL_NAMES`・`durableReadTools` には足さない（子が自分を呼べない・履歴の置換の対象を変えない）。子の読みが一つでも失敗して配列が無い時も同じ（DR-A3R-32 決定 3）。再開の履歴では `MASTRA_MEMORY_REENTRY_UNVERIFIABLE` |
 
 ## owner／lifecycle の表（GDX-PRECHECK-001）
 
@@ -29,7 +29,7 @@
 | 受付を閉じる条件 | 親の回 | 親と同じ（停止・強制中断・制限・作品の置き場・AI 方針） | 次の送信を始めない |
 | 始めた直後 | 親の回 | 送信前の `assertSendAllowed` で止まれば監査の行を作らない | 監査の開始後、送信前に止まれば終わりの行を 1 つ書く（`cancel`）。強制中断の時は owner が書く。技術判断（2026-12-24）：利用者の停止は loop が書く（送信の前は `cancel` で理由は `stopped`。送信の中は Native の停止を 1 回呼び、終わりは complete・fail の規則で loop が書く） |
 | 動いている物 | 親の回が持つ調べ役 | Native の送信または読みの道具（DB・画面への問い合わせ） | いずれか 1 件 |
-| 取消し | 親の回 | 利用者の停止は送信中なら Native の停止で切る。強制中断は signal で送信を切り、終わりの行は登録された実行について owner が書く（調べ役は書かない） | 読みの途中で止めても次の送信を始めない |
+| 取消し | 親の回 | 利用者の停止は送信中なら Native の停止で切る。強制中断は待つのをやめ、届いた応答は捨てる（Native の停止は呼ばない。通信は終わるまで続く）。終わりの行は登録された実行について owner が書く（調べ役は書かない） | 読みの途中で止めても次の送信を始めない |
 | 待ちの上限 | 親の回 | 送信は Native の上限。画面の問い合わせは 10 秒（`electron/shared/mastraAgentTurnWire.ts:150`）。DB の読みは Main の読みを使い、既存の上限（`db_execute`・`fts_search` 10 秒、意味検索 5 分。`electron/shared/ipcCallerTimeouts.ts:32-37`）に従う。`list_open_foreshadows` の読みには上限が無い | 強制中断 30 秒（`electron/main/mastraTurnOwner.ts:180`）・終了 5 秒（`:178`）は既存の値 |
 | 終わりの証拠 | 親の回 | 監査の終わりの行が 1 つと、送信中の数 0 | 停止の要求だけでは証拠にしない |
 | error・timeout・onClosed の持ち主 | 親の回（main の turn owner） | 調べ役の失敗は `run_research` の失敗として親の道具の結果へ返す（元の失敗の文ではなく、読みの失敗の固定文）。画面が閉じた時は `forceAbort(turn, "sender-gone")`（`electron/main/mastraTurnOwner.ts:1355`） | 時間切れは道具の失敗 |
