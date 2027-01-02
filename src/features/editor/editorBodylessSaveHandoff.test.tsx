@@ -628,7 +628,7 @@ afterEach(async () => {
 
 const KINDS: Kind[] = ["codex", "snippet", "event"];
 
-describe("分割ペインで同期した Phase 本文の出所", () => {
+describe("分割ペインで同期した Phase 本文の出所", { timeout: 60_000 }, () => {
   const sourceText = "継承した本文";
   const baseText = "start.";
   const suffix = "[追記]";
@@ -949,13 +949,17 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
 
   async function openDraftChoice(d: Doc) {
     const view = renderPhase(d);
-    const restore = await waitFor(() => {
-      const choice = (
-        h.titles.at(-1) as { loadFailure?: { choice?: React.ReactNode } }
-      )?.loadFailure?.choice;
-      expect(choice).toBeTruthy();
-      return choice;
-    });
+    // 面の読込みは、混んだ機械では既定の 1 秒に収まらない。
+    const restore = await waitFor(
+      () => {
+        const choice = (
+          h.titles.at(-1) as { loadFailure?: { choice?: React.ReactNode } }
+        )?.loadFailure?.choice;
+        expect(choice).toBeTruthy();
+        return choice;
+      },
+      { timeout: 10_000 },
+    );
     render(restore);
     return view;
   }
@@ -977,7 +981,9 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
       .mockRejectedValueOnce(new Error("save failed"));
     act(() => append(editor));
     view.unmount();
-    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    await waitFor(() => expect(update).toHaveBeenCalledOnce(), {
+      timeout: 10_000,
+    });
 
     await openDraftChoice(d);
     h.inheritedPhase!.contextModeOverride = "hidden";
@@ -985,7 +991,7 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
       await usePhaseStore.getState().loadPhasesForEntry(d.id);
     });
     fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
-    await screen.findByRole("dialog", notice);
+    await screen.findByRole("dialog", notice, { timeout: 10_000 });
     choose("cancel");
     await expect(flushAllAutoSaves()).rejects.toThrow();
     expect(update).toHaveBeenCalledOnce();
@@ -1015,7 +1021,9 @@ describe("分割ペインで同期した Phase 本文の出所", () => {
       await usePhaseStore.getState().loadPhasesForEntry(d.id);
     });
     fireEvent.click(screen.getByText(i18next.t("sceneLoad.openSavedBody")));
-    await waitFor(() => expect(h.titles.at(-1)?.documentKey).toEqual(key));
+    await waitFor(() => expect(h.titles.at(-1)?.documentKey).toEqual(key), {
+      timeout: 10_000,
+    });
     const editor = h.editors[0] as TiptapEditor;
     act(() => append(editor));
     await save(d);
@@ -2344,8 +2352,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
   /** 項目の詳細欄（中央との本文の受け渡しを持つ実際の配線）を開く。 */
   async function openHost() {
     const view = render(<CodexHost />);
-    await waitFor(() =>
-      expect(view.getByDisplayValue("s0")).toBeInTheDocument(),
+    await waitFor(
+      () => expect(view.getByDisplayValue("s0")).toBeInTheDocument(),
+      { timeout: 10_000 },
     );
     await sleep(150);
     return view;
@@ -2382,6 +2391,11 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     return opened;
   }
 
+  /**
+   * 保持を選ぶ。書込みは非同期で、中央を閉じた後は 1 秒の debounce も挟むので、
+   * 混んだ機械では下の固定の待ちの間に終わらないことがある。書かれた値は、
+   * 呼び手が waitFor で待つ。
+   */
   async function keepMine(view: ReturnType<typeof render>) {
     const button = await waitFor(() => view.getByTestId("external-edit-keep"), {
       timeout: 8_000,
@@ -2412,7 +2426,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     expect(summaryValue(view)).toBe("meta");
     typeSummary(view, "meta2");
     await keepMine(view);
-    expect(h.phase!.summaryOverride).toBe("meta2");
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta2"), {
+      timeout: 10_000,
+    });
     expect(summaryValue(view)).toBe("meta2");
     expect(body()).toContain("[T1]");
   });
@@ -2426,7 +2442,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     expect(summaryValue(view)).toBe("meta");
     typeSummary(view, "meta2");
     await keepMine(view);
-    expect(h.phase!.summaryOverride).toBe("meta2");
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta2"), {
+      timeout: 10_000,
+    });
     expect(body()).toContain("[T1]");
   });
 
@@ -2441,7 +2459,9 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
       timeout: 8_000,
     });
     await keepMine(again);
-    expect(h.phase!.summaryOverride).toBe("meta");
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta"), {
+      timeout: 10_000,
+    });
     expect(body()).toContain("[T1]");
   });
 

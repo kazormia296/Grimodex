@@ -38,6 +38,11 @@ import {
   type WriteScenario,
 } from "../test-fixtures/mastraDurableStepProtocol.js";
 
+// fixture の子は混んだ機械で 1 回に 1 分近くかかるので、子の上限は固まった時にだけ切れる長さにする。
+// 1 試験で子を 2 回起こす物があるので、試験の上限は子 2 回分より長くする。
+const CHILD_STALL_MS = 120_000;
+vi.setConfig({ testTimeout: 300_000 });
+
 const runChild = promisify(execFile);
 afterAll(async () => {
   (await loadMastraForTest()).guard.restore();
@@ -74,7 +79,7 @@ async function runTurn(
   ) {
     const child = fork(fixture, [dir, mode, scenario], {
       execArgv: ["--import", "tsx"],
-      timeout: 45_000,
+      timeout: CHILD_STALL_MS,
       killSignal: "SIGKILL",
     });
     let killedAtBoundary = false;
@@ -91,7 +96,7 @@ async function runTurn(
     await runChild(
       process.execPath,
       ["--import", "tsx", fixture, dir, mode, scenario],
-      { timeout: 45_000, killSignal: "SIGKILL" },
+      { timeout: CHILD_STALL_MS, killSignal: "SIGKILL" },
     );
   }
   return {
@@ -240,7 +245,8 @@ describe("unfinished tool response", () => {
   beforeAll(async () => {
     root = await mkdtemp(path.join(os.tmpdir(), "grimodex-partial-"));
     cut = await runTurn(root, "interrupt", "partial");
-  }, 60_000);
+    // 子の上限より長くして、止まった子はその上限で失敗させる。
+  }, 180_000);
   afterAll(async () => {
     if (root) await rm(root, { recursive: true, force: true });
   });

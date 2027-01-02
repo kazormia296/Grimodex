@@ -25,6 +25,11 @@ const loading = vi.hoisted(() => {
   };
 });
 
+// 読込み中の操作を見るので先読みはしない。遅延 module の 1 回目の読込みは混んだ
+// 機械では 1 秒を超えるので、各待ちを 10 秒にし、試験の上限も合わせて延ばす。
+vi.setConfig({ testTimeout: 60_000 });
+const slow = { timeout: 10_000 };
+
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
@@ -53,7 +58,10 @@ describe("Toolbar Layers cold loading", () => {
       });
       expect(loading.requested).not.toHaveBeenCalled();
       fireEvent.click(trigger);
-      await waitFor(() => expect(loading.requested).toHaveBeenCalledOnce());
+      await waitFor(
+        () => expect(loading.requested).toHaveBeenCalledOnce(),
+        slow,
+      );
       expect(trigger).toHaveAttribute("aria-expanded", "true");
       fireEvent.keyDown(document, { key: "Escape" });
       expect(trigger).toHaveAttribute("aria-expanded", "false");
@@ -64,12 +72,15 @@ describe("Toolbar Layers cold loading", () => {
       expect(trigger).toHaveAttribute("aria-expanded", "false");
 
       await act(async () => loading.release());
-      await waitFor(() => expect(loading.resolved).toHaveBeenCalledOnce());
+      await waitFor(
+        () => expect(loading.resolved).toHaveBeenCalledOnce(),
+        slow,
+      );
       expect(screen.queryByTestId("layers-popover")).toBeNull();
       expect(trigger).toHaveAttribute("aria-expanded", "false");
 
       fireEvent.click(trigger);
-      const popover = await screen.findByTestId("layers-popover");
+      const popover = await screen.findByTestId("layers-popover", {}, slow);
       fireEvent.mouseDown(popover);
       expect(trigger).toHaveAttribute("aria-expanded", "true");
       fireEvent.keyDown(document, { key: "Escape" });

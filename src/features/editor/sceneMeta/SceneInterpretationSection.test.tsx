@@ -1,6 +1,14 @@
 // @vitest-environment happy-dom
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   cleanup,
   act,
@@ -105,6 +113,14 @@ vi.mock("@/features/chronicle/api", () => ({
   listEvents: (...args: unknown[]) => listEvents(...args),
 }));
 
+// パネルは遅延読込み。混んだ機械では最初の読込みが試験の中の待ちに収まらないので、
+// 先に読み込んでおく。待ちは 10 秒にし、試験の上限も合わせて延ばす。
+vi.setConfig({ testTimeout: 60_000 });
+const slow = { timeout: 10_000 };
+beforeAll(async () => {
+  await import("./SceneInterpretationPanel");
+}, 120_000);
+
 const SCENES: Readonly<Record<string, string>> = {
   s1: "朝の教室",
   s2: "放課後の屋上",
@@ -158,7 +174,7 @@ function renderSection(
 
 async function openSection() {
   fireEvent.click(screen.getByRole("button", { name: /この場面の解釈/ }));
-  await waitFor(() => expect(list).toHaveBeenCalled());
+  await waitFor(() => expect(list).toHaveBeenCalled(), slow);
 }
 
 beforeEach(async () => {
@@ -212,7 +228,7 @@ const failed = {
 } as const;
 
 async function card() {
-  return screen.findByTestId("scene-interpretation-card");
+  return screen.findByTestId("scene-interpretation-card", {}, slow);
 }
 
 function deferred<T>() {
@@ -338,8 +354,10 @@ describe("Scene interpretation batch import", () => {
             ? screen.getByTestId("scene-interpretation-reapprove")
             : screen.getByRole("button", { name: label }),
         );
-        await waitFor(() =>
-          expect(list).toHaveBeenCalledTimes(operation === "batch" ? 3 : 2),
+        await waitFor(
+          () =>
+            expect(list).toHaveBeenCalledTimes(operation === "batch" ? 3 : 2),
+          slow,
         );
         expect(refreshReview).toHaveBeenCalledTimes(
           scope?.projectId === "proj" && scope.runId === "run1" ? 1 : 0,
@@ -449,6 +467,7 @@ describe("Scene interpretation batch import", () => {
       });
       const view = render(<SceneInterpretationSection {...props} />);
       await openSection();
+      await screen.findAllByTestId("scene-interpretation-card", {}, slow);
       fireEvent.click(button());
       await waitFor(() => expect(apply).toHaveBeenCalledExactlyOnceWith(ref));
       if (away === "collapsed") fireEvent.click(toggle());
@@ -1316,7 +1335,12 @@ describe("Scene interpretation card operations", () => {
     reapprove.mockReturnValue(pending.promise);
     renderSection();
     await openSection();
-    const ra7 = screen.getByTestId("scene-interpretation-reapprove");
+    // 呼出しを待っただけでは描画が済んでいないことがあるので、出るまで待つ。
+    const ra7 = await screen.findByTestId(
+      "scene-interpretation-reapprove",
+      {},
+      slow,
+    );
     const button = screen.getByRole("button", { name: "承認して年表に入れる" });
     const release = tryAcquireChronicleAction("proj");
     try {
@@ -1406,7 +1430,9 @@ describe("Scene interpretation card operations", () => {
     reapprove.mockReturnValue(pending.promise);
     const view = renderSection();
     await openSection();
-    fireEvent.click(screen.getByTestId("scene-interpretation-reapprove"));
+    fireEvent.click(
+      await screen.findByTestId("scene-interpretation-reapprove", {}, slow),
+    );
     const isCurrent = reapprove.mock.calls[0][2] as () => boolean;
     expect(isCurrent()).toBe(true);
     view.unmount();

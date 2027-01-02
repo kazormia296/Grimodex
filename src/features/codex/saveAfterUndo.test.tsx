@@ -4,6 +4,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
   act,
   cleanup,
+  configure,
   fireEvent,
   render,
   screen,
@@ -78,6 +79,30 @@ import { useCodexStore } from "./codexStore";
 import { usePhaseStore } from "./phaseStore";
 import { buildSceneTimeIndex } from "./context/sceneTimeIndex";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+
+// 混んだ機械では、手順の途中で概要（1 秒）や本文（2 秒）の自動保存が先に走り、版が
+// 1 つ進む。それが困る試験だけ delayMs を入れて時間での発火を遠ざけ、保存は flush()
+// で起こす。null の間は製品の間隔のまま。
+const autoSaveHold = vi.hoisted(() => ({ delayMs: null as number | null }));
+vi.mock("@/hooks/useAutoSave", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useAutoSave")>();
+  return {
+    ...actual,
+    useAutoSave: (
+      saveFn: Parameters<typeof actual.useAutoSave>[0],
+      delayMs?: number,
+      lifecycle?: Parameters<typeof actual.useAutoSave>[2],
+    ) => actual.useAutoSave(saveFn, autoSaveHold.delayMs ?? delayMs, lifecycle),
+  };
+});
+const holdAutoSaveTimers = () => {
+  autoSaveHold.delayMs = 60 * 60 * 1000;
+};
+
+// 混んだ機械では画面の読込みと保存の反映が既定の 1 秒と 5 秒を超えるので、
+// 待ちと試験の上限を延ばす。固定の時間だけ待つ箇所の長さは変わらない。
+configure({ asyncUtilTimeout: 10_000 });
+vi.setConfig({ testTimeout: 60_000 });
 
 const projectId = "project-1";
 const workspacePath = "/undo-test.gdx";
@@ -396,6 +421,7 @@ afterEach(() => {
   useTabStore.setState(useTabStore.getInitialState());
   db.close();
   Reflect.deleteProperty(window, "grimodex");
+  autoSaveHold.delayMs = null;
 });
 
 const nameInput = () =>
@@ -1503,6 +1529,7 @@ it.each([
   "readings",
   "summary",
 ] as const)("an unversioned write preserves a draft in %s", async (field) => {
+  holdAutoSaveTimers();
   await open("central");
   if (field === "aliases")
     await click(screen.getByTestId("aliases-add-button"));
@@ -1571,6 +1598,7 @@ it.each(["central", "summary"] as const)(
 );
 
 it("an unversioned phase title save advances a dirty base editor and the detail form", async () => {
+  holdAutoSaveTimers();
   insert(codexEntryPhases, {
     id: "phase-1",
     entryId: entry.id,
