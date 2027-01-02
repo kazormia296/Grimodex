@@ -381,7 +381,7 @@ describe("Mastra renderer turn admission", () => {
     expect(shouldUse({ ...input, agentOff: true, tools: [] })).toBe(base);
   });
 
-  it("門が閉じた後は指定先だけある openai-compatible も従来経路に戻す", () => {
+  it("門が閉じた後は指定先だけある openai-compatible も従来経路へ回す", () => {
     expect(
       chatTurnMastraEngine.shouldUse({
         ...eligibility,
