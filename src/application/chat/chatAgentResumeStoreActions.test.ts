@@ -643,7 +643,7 @@ it.each(["停止", "会話切替", "公開設定の変更"])(
 );
 
 it.each(["未受理", "送信失敗", "会話切替", "回の解放", "公開設定の変更"])(
-  "Mastra の再開を旧 loop へ戻すのは未受理の時だけ（%s）",
+  "Mastra の再開から旧 loop へ切り替えるのは未受理の時だけ（%s）",
   async (event) => {
     const { resume, start, runtime, chat } = await setupMastra();
     let allowed: boolean | undefined;
