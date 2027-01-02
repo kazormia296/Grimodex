@@ -665,11 +665,15 @@ it("調べ役の送信が失敗した回は、同じ回の書込みを断り、�
 it.each([
   {
     case: "引数が不正",
+    index: 0,
+    summary: "run_research requires a non-empty 'task'.",
     tools: [research(), writes[0]!],
     replies: [calls(research("bad", "")), calls(writes[0]!), response("done")],
   },
   {
     case: "宣言していない道具",
+    index: 0,
+    summary: "Tool not available this turn: run_research",
     tools: [writes[0]!],
     replies: [
       calls(research("undeclared")),
@@ -679,6 +683,9 @@ it.each([
   },
   {
     case: "同じ返答の五回目",
+    index: 4,
+    summary:
+      "Research sub-agent limit reached (4 per turn). Summarize with the information you already have.",
     tools: [research(), writes[0]!],
     replies: [
       calls(
@@ -696,13 +703,16 @@ it.each([
   },
 ])(
   "調べ役が子の始まる前に失敗した回（$case）は、同じ回の書込みを断る",
-  async ({ tools, replies }) => {
+  async ({ tools, replies, index, summary }) => {
     const { memoryOwner } = memory();
     const h = harness(replies, tools, {
       memoryOwner,
       memoryRunRecorder: { resolveMastraMemoryRun: () => "trusted" },
     });
-    expect((await h.run()).finalText).toBe("done");
+    const result = await h.run();
+    expect(result.finalText).toBe("done");
+    // どの理由で子の前に断られたかを、その呼出しの結果の文で確かめる。
+    expect(result.toolCallRecords[index]!.resultSummary).toBe(summary);
     expect(h.writer).not.toHaveBeenCalled();
     const lastResults = h.sent
       .at(-1)!
