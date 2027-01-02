@@ -155,6 +155,47 @@ describe("SceneNode synopsis persistence", () => {
     expect(hasUnsavedOpenSynopsisForNode("scene-1")).toBe(false);
   });
 
+  it("あらすじの保存が終わる前に別の場面へ替わっても、打った場面だけに保存する", async () => {
+    let finish!: () => void;
+    const first = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const second = vi.fn().mockResolvedValue(undefined);
+    const other = makeSceneNode(second);
+    const scenes = (nodes: Node[]) => (
+      <div style={{ width: 600, height: 400 }}>
+        <ReactFlow nodes={nodes} edges={[]} nodeTypes={nodeTypes} />
+      </div>
+    );
+    const field = () =>
+      screen.findByPlaceholderText<HTMLTextAreaElement>(
+        "このシーンで何が起きる？",
+      );
+    const view = render(scenes([makeSceneNode(first)]));
+    fireEvent.doubleClick(await screen.findByText("Original synopsis"));
+    fireEvent.change(await field(), { target: { value: "One typed" } });
+    view.rerender(
+      scenes([
+        {
+          ...other,
+          id: "scene:scene-2",
+          data: { ...other.data, treeNodeId: "scene-2", synopsis: "Two" },
+        },
+      ]),
+    );
+    fireEvent.doubleClick(await screen.findByText("Two"));
+    const next = await field();
+    expect(next).toHaveValue("Two");
+    fireEvent.change(next, { target: { value: `${next.value} more` } });
+    finish();
+    await act(() => flushPendingSynopsisSaves());
+    expect(first.mock.calls).toEqual([["One typed"]]);
+    expect(second.mock.calls).toEqual([["Two more"]]);
+  });
+
   it("does not persist a cancelled synopsis draft", async () => {
     const onSynopsisChange = vi.fn().mockResolvedValue(undefined);
     const view = renderScene(onSynopsisChange);

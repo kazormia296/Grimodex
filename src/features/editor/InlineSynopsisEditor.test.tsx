@@ -351,6 +351,56 @@ describe("InlineSynopsisEditor — alwaysEditing mode", () => {
     });
   });
 
+  describe.each(["あらすじ", "狙い"])(
+    "%sを打ち、保存が終わる前に別の場面へ替わった時",
+    (kind) => {
+      const field = () => screen.getByRole<HTMLTextAreaElement>("textbox");
+      function typeAndSwitch() {
+        const write = deferred<void>();
+        const save = vi.fn((_nodeId: string, _text: string) =>
+          Promise.resolve(),
+        );
+        save.mockReturnValueOnce(write.promise);
+        updateSynopsis.mockImplementation(save);
+        const at = (nodeId: string, text: string) => (
+          <InlineSynopsisEditor
+            nodeId={nodeId}
+            synopsis={text}
+            alwaysEditing
+            onSave={
+              kind === "狙い" ? (value) => save(nodeId, value) : undefined
+            }
+          />
+        );
+        const view = render(at("s1", "One"));
+        fireEvent.change(field(), { target: { value: "One typed" } });
+        view.rerender(at("s2", "Two"));
+        return { save, write };
+      }
+
+      it("欄には、替わった場面の文を見せる", () => {
+        typeAndSwitch();
+        expect(field()).toHaveValue("Two");
+      });
+
+      it("続けて打った文だけを、替わった場面に保存する", async () => {
+        const { save, write } = typeAndSwitch();
+        fireEvent.change(field(), {
+          target: { value: `${field().value} more` },
+        });
+        write.resolve();
+        await act(async () => {
+          await flushPendingSynopsisSavesForNode("s1");
+          await flushPendingSynopsisSavesForNode("s2");
+        });
+        expect(save.mock.calls).toEqual([
+          ["s1", "One typed"],
+          ["s2", "Two more"],
+        ]);
+      });
+    },
+  );
+
   it("別の場面に替わって同じ場面に来ても、前の入力を開いている欄の物として数えない", async () => {
     updateSynopsis.mockRejectedValue(new Error("disk"));
     const at = (nodeId: string) => (

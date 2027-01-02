@@ -85,14 +85,22 @@ export const InlineSynopsisEditor = forwardRef<
   const composingRef = useRef(false);
   const synopsisRef = useRef(synopsis);
   const mountedRef = useRef(false);
-  /** 欄を開いた回数。別の場面に替わって同じ場面に来た時も、前の欄の入力と分ける。 */
-  const openCountRef = useRef(0);
+  const shownSaveKeyRef = useRef(saveKey);
   const activeSaveKeyRef = useRef(saveKey);
   synopsisRef.current = synopsis;
   activeSaveKeyRef.current = saveKey;
 
   // Sync when synopsis changes externally (also in alwaysEditing mode for AI-generated values)
   useEffect(() => {
+    if (shownSaveKeyRef.current !== saveKey) {
+      // 別の場面に替わった。前の場面の入力はその場面の保存に任せ、この欄の物とは数えない。
+      shownSaveKeyRef.current = saveKey;
+      saveOwnerRef.current = Symbol(saveKey);
+      latestScheduledValueRef.current = null;
+      hasQueuedSaveRef.current = false;
+      setEditText(synopsis ?? "");
+      return;
+    }
     const shouldSyncExternalValue =
       !isEditing || (alwaysEditing && !hasQueuedSaveRef.current);
     if (shouldSyncExternalValue) {
@@ -131,7 +139,6 @@ export const InlineSynopsisEditor = forwardRef<
   // synchronously and exposes it to strict lifecycle quiescence.
   useEffect(() => {
     mountedRef.current = true;
-    openCountRef.current++;
     return () => {
       mountedRef.current = false;
       void flushPendingSynopsisSave(saveKey).catch(() => {});
@@ -183,14 +190,14 @@ export const InlineSynopsisEditor = forwardRef<
       }
       latestScheduledValueRef.current = trimmed;
       hasQueuedSaveRef.current = true;
-      const openCount = openCountRef.current;
+      const owner = saveOwnerRef.current;
       schedulePendingSynopsisSave({
         key: saveKey,
-        owner: saveOwnerRef.current,
+        owner,
         value: trimmed,
         persist,
         onError: reportSaveFailure,
-        isOpen: () => mountedRef.current && openCountRef.current === openCount,
+        isOpen: () => mountedRef.current && saveOwnerRef.current === owner,
       });
     },
     [persist, reportSaveFailure, saveKey],
