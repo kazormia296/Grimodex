@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Loader2, Sparkles } from "lucide-react";
@@ -12,6 +12,11 @@ import {
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  assertAiOperationAuthorityCurrent,
+  captureAiOperationAuthority,
+  type AiOperationAuthority,
+} from "@/features/ai-audit/projectScope";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { loadSceneContents } from "@/features/tree/api";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -47,14 +52,55 @@ export async function loadPlotThreadExtractionScenes(
  * Phase 4a: 既存本文（章/フォルダ）から LLM でプロットスレッド候補を抽出し、
  * 確認のうえ一括取り込み（1 undo）するウィザード。
  */
-export function PlotThreadExtractDialog({
-  open,
-  onOpenChange,
-}: {
+interface PlotThreadExtractDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-}) {
+}
+
+export function PlotThreadExtractDialog(props: PlotThreadExtractDialogProps) {
+  const projectId = useTreeStore((s) => s.projectId);
+  const workspace = useWorkspaceStore((s) => s.activeWorkspacePath);
+  return (
+    <ExtractionDialog key={JSON.stringify([projectId, workspace])} {...props} />
+  );
+}
+
+/** 始めた時の作品と作業場が開いているか。切替の途中でも、替わる前なら真。 */
+function isSameDestination(operation: AiOperationAuthority) {
+  return (
+    getCurrentProjectId() === operation.projectId &&
+    useWorkspaceStore.getState().activeWorkspacePath ===
+      operation.expectedWorkspacePath
+  );
+}
+
+/** 送信と書込みを続けてよいか。切替の途中は続けない。 */
+function canContinue(operation: AiOperationAuthority) {
+  try {
+    assertAiOperationAuthorityCurrent(operation, getCurrentProjectId());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ExtractionDialog({
+  open,
+  onOpenChange,
+}: PlotThreadExtractDialogProps) {
   const { t } = useTranslation();
+  // A → B → A と戻っても、古い取り込みで新しい窓を閉じない。
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const isCurrent = (operation: AiOperationAuthority) =>
+    mounted.current && canContinue(operation);
+
   const nodes = useTreeStore((s) => s.nodes);
   const threads = usePlotThreadStore((s) => s.threads);
   const importPlotThreads = usePlotThreadStore((s) => s.importPlotThreads);
@@ -73,9 +119,10 @@ export function PlotThreadExtractDialog({
   const [folderId, setFolderId] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [candidates, setCandidates] = useState<PlotThreadProposal[] | null>(
-    null,
-  );
+  const [extraction, setCandidates] = useState<{
+    operation: AiOperationAuthority;
+    candidates: PlotThreadProposal[];
+  } | null>(null);
   const [importResult, setImportResult] =
     useState<PlotThreadImportResult | null>(null);
   const preparedImportRef = useRef<{
@@ -99,22 +146,39 @@ export function PlotThreadExtractDialog({
     setCandidates(null);
     setImportResult(null);
     preparedImportRef.current = null;
+    let operation: AiOperationAuthority | undefined;
     try {
+      operation = captureAiOperationAuthority(
+        useTreeStore.getState().projectId,
+        "plot_thread_propose",
+      );
       // DB content を読む前に編集中シーンの未 flush 保存を確定（stale 本文回避）。
       const activeId = useTreeStore.getState().activeSceneId;
       if (activeId) await saveScene(activeId);
+      if (!isCurrent(operation)) return;
 
       const sceneNodes = useTreeStore
         .getState()
         .nodes.filter((n) => n.nodeType === "scene" && n.parentId === folderId)
         .sort((a, b) => (a.sortOrder < b.sortOrder ? -1 : 1));
       const scenes = await loadPlotThreadExtractionScenes(sceneNodes);
-      const result = await proposePlotThreads({
-        scenes,
-        existingThreads: threads.map((th) => ({ name: th.name })),
-      });
-      setCandidates(result);
+      if (!isCurrent(operation)) return;
+      const candidates = await proposePlotThreads(
+        {
+          scenes,
+          existingThreads: threads.map((th) => ({ name: th.name })),
+        },
+        operation,
+      );
+      if (!isCurrent(operation)) return;
+      setCandidates({ operation, candidates });
     } catch {
+      if (
+        operation
+          ? !canContinue(operation)
+          : useWorkspaceStore.getState().workspaceSwitchInProgress
+      )
+        return;
       toast.error(t("plotThread.extract.failed", "抽出に失敗しました"));
     } finally {
       setAnalyzing(false);
@@ -122,9 +186,10 @@ export function PlotThreadExtractDialog({
   };
 
   const handleImport = async () => {
-    if (!candidates || candidates.length === 0 || importing) return;
-    const projectId = getCurrentProjectId();
-    if (!projectId) return;
+    if (!extraction?.candidates.length || importing) return;
+    const { operation, candidates } = extraction;
+    if (!isCurrent(operation)) return;
+    const { projectId } = operation;
     setImporting(true);
     try {
       let prepared = preparedImportRef.current;
@@ -160,13 +225,17 @@ export function PlotThreadExtractDialog({
         preparedImportRef.current = prepared;
       }
       const result = await importPlotThreads(projectId, prepared.proposals);
-      setImportResult(result);
+      // 知らせは窓を閉じた後も出す。窓を変えるのは、この窓が残っている時だけ。
+      const sameDestination = isSameDestination(operation);
+      const visible = mounted.current && sameDestination;
+      if (visible) setImportResult(result);
       const complete =
         !result.aborted &&
         result.skipped.length === 0 &&
         result.failed.length === 0;
       if (complete) {
         preparedImportRef.current = null;
+        if (!sameDestination) return;
         toast.success(
           t(
             "plotThread.extract.imported",
@@ -176,7 +245,7 @@ export function PlotThreadExtractDialog({
             },
           ),
         );
-        onOpenChange(false);
+        if (visible) onOpenChange(false);
       } else {
         toast.warning(
           t(
@@ -188,9 +257,19 @@ export function PlotThreadExtractDialog({
               failed: result.failed.length,
             },
           ),
+          // 途中まで入った事は、切り替えた後でも知らせる。
+          result.aborted
+            ? {
+                description: t(
+                  "plotThread.extract.importAborted",
+                  "プロジェクトまたはワークスペースが切り替わったため、取り込みを中断しました。",
+                ),
+              }
+            : undefined,
         );
       }
     } catch {
+      if (!isSameDestination(operation)) return;
       toast.error(
         t("plotThread.extract.importFailed", "取り込みを完了できませんでした"),
       );
@@ -199,6 +278,7 @@ export function PlotThreadExtractDialog({
     }
   };
 
+  const candidates = extraction?.candidates ?? null;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg">

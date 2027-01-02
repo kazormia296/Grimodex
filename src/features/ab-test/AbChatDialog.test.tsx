@@ -17,6 +17,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
@@ -38,6 +39,7 @@ import {
   writeChatInputDraft,
 } from "@/features/chat/chatInputDraftStorage";
 import { useChatStore } from "@/features/chat/chatStore";
+import type { ChatSummary } from "@/features/chat/chatTypes";
 import { codexPhaseRead } from "@/features/chat/context/sources/codexPhaseRead.testSupport";
 import { ChatInput } from "@/features/chat/components/ChatInput";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -66,6 +68,7 @@ const mocks = vi.hoisted(() => ({
   details: vi.fn(),
   relations: vi.fn(),
   cacheHit: vi.fn(),
+  summaries: vi.fn<() => Promise<ChatSummary[]>>(async () => []),
 }));
 
 vi.mock("@/features/ai-audit/api", async (original) => ({
@@ -82,7 +85,7 @@ vi.mock("@/features/chat/chatApi", async (original) => ({
   listPinnedCodexEntries: mocks.pins,
   listPinnedSnippetEntries: async () => [],
   listPinnedStickyEntries: async () => [],
-  listSummaries: async () => [],
+  listSummaries: mocks.summaries,
 }));
 vi.mock("@/features/project/contextAtoms", async (original) => ({
   ...(await original()),
@@ -499,6 +502,58 @@ describe("チャット比較の実行直前の照合", () => {
       ).toEqual([0, 1]);
       expect(build).toHaveBeenCalledOnce();
       expect(mocks.error).not.toHaveBeenCalled();
+    });
+
+    it("前の会話の題名と番号の行を、両方の AI に 1 回だけ送る", async () => {
+      const link = i18next.t("chat.linkedSessionReference", {
+        title: "灰色の塔の結末",
+        sessionId: "chat-before",
+      });
+      const before = useChatStore.getState();
+      onTestFinished(() =>
+        useChatStore.setState({
+          messages: before.messages,
+          agentMode: before.agentMode,
+          ragEnabled: before.ragEnabled,
+        }),
+      );
+      useChatStore.setState({
+        agentMode: false,
+        ragEnabled: false,
+        messages: (
+          [
+            ["system", link],
+            ["user", "前の依頼"],
+            ["assistant", "前の返答"],
+          ] as const
+        ).map(([role, content]) => ({
+          id: role,
+          sessionId: "chat-a",
+          role,
+          content,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        })),
+      });
+      const { run } = await openComparison();
+      fireEvent.click(run);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+      expect(build).toHaveBeenCalledTimes(2);
+      const built = await Promise.all(
+        build.mock.results.map(({ value }) => value),
+      );
+      // 送る文は、同じ入力の複写（ふつうの送信と同じ中身）と同じ。
+      const [draft, options] = build.mock.calls[0];
+      const copy = await useChatStore
+        .getState()
+        .buildPromptForCopy(draft, options);
+      expect(built).toEqual([copy, copy]);
+      expect(mocks.dispatch.mock.calls.map(([messages]) => messages)).toEqual([
+        [{ role: "user", content: copy }],
+        [{ role: "user", content: copy }],
+      ]);
+      expect(copy.split(`[system]\n${link}\n`)).toHaveLength(2);
+      expect(copy.split("灰色の塔の結末")).toHaveLength(2);
+      expect(copy).toContain("前の返答");
     });
 
     it("各枠で実行後の保存状態と文脈を照合する", async () => {
@@ -1254,6 +1309,115 @@ describe("チャット比較の実行直前の照合", () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  describe.each([
+    ["畳んだ返答がある", 1],
+    ["畳んだ返答がない", 0],
+  ])("項目の会話で文脈を組めない時（%s）", (_, isSummarized) => {
+    beforeEach(() => {
+      const before = useChatStore.getState();
+      useChatStore.setState({
+        chatScope: "codex",
+        scopeAnchorId: entry.id,
+        activeSceneId: "",
+        agentMode: false,
+        ragEnabled: false,
+        messages: (
+          [
+            ["user", "前の依頼"],
+            ["assistant", "前の返答"],
+          ] as const
+        ).map(([role, content]) => ({
+          id: role,
+          sessionId: "chat-a",
+          role,
+          content,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          isSummarized: role === "assistant" ? isSummarized : 0,
+        })),
+      });
+      mocks.summaries.mockResolvedValue([
+        {
+          id: "first",
+          sessionId: "chat-a",
+          summary: "前の返答の要約",
+          sourceMessageIds: ["assistant"],
+          sourceMsgCount: 1,
+          generation: 1,
+          createdAt: "2026-01-02T00:00:00.000Z",
+        },
+      ]);
+      mocks.entries.mockRejectedValue(new Error("読取失敗"));
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      return () => {
+        const logged = [...log.mock.calls];
+        log.mockRestore();
+        mocks.summaries.mockResolvedValue([]);
+        useChatStore.setState({
+          scopeAnchorId: before.scopeAnchorId,
+          agentMode: before.agentMode,
+          ragEnabled: before.ragEnabled,
+          messages: before.messages,
+        });
+        // 項目の読取りで止まり、別の理由で失敗していない。
+        expect(logged).toContainEqual([
+          "[buildPromptForCopy] context fetch failed:",
+          expect.objectContaining({
+            name: "ContextPlanningError",
+            message: "読取失敗",
+          }),
+        ]);
+      };
+    });
+
+    it("複写は、返答が欠けた文を成功にしない", async () => {
+      const write = vi
+        .spyOn(navigator.clipboard, "writeText")
+        .mockResolvedValue();
+      onTestFinished(() => write.mockRestore());
+      render(<ChatInput onSend={async () => false} />);
+      const send = screen.getByTestId("chat-send");
+      await waitFor(() => expect(send).toBeEnabled());
+      fireEvent.contextMenu(send);
+      if (isSummarized) {
+        await waitFor(() =>
+          expect(mocks.error).toHaveBeenCalledExactlyOnceWith(
+            i18next.t("chat.copyFailed"),
+          ),
+        );
+        expect(write).not.toHaveBeenCalled();
+        expect(mocks.success).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => expect(mocks.success).toHaveBeenCalledOnce());
+        expect(write).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining("前の返答"),
+        );
+        expect(mocks.error).not.toHaveBeenCalled();
+      }
+    });
+
+    it("A/B は、返答が欠けた文を送らない", async () => {
+      render(<ChatInput onSend={async () => false} />);
+      const open = screen.getByRole("button", { name: "A/B" });
+      await waitFor(() => expect(open).toBeEnabled());
+      fireEvent.click(open);
+      if (isSummarized) {
+        await waitFor(() =>
+          expect(mocks.error).toHaveBeenCalledExactlyOnceWith(
+            i18next.t("abTest.buildPromptFailed"),
+          ),
+        );
+        expect(screen.queryByRole("button", { name: "比較を実行" })).toBeNull();
+        expect(mocks.dispatch).not.toHaveBeenCalled();
+      } else {
+        fireEvent.click(
+          await screen.findByRole("button", { name: "比較を実行" }),
+        );
+        await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledTimes(2));
+        expect(JSON.stringify(mocks.dispatch.mock.calls)).toContain("前の返答");
+      }
+    });
   });
 
   it("呼び直しが失敗した場合は実行せず、再度確認できる", async () => {

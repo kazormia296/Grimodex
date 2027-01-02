@@ -21,6 +21,7 @@ import {
 } from "./mastraWriteToolDefinitions.js";
 import { SOURCE_CHAT_MESSAGE_TOOLS } from "./sourceChatMessageTools.js";
 import {
+  HOLD_EVENT_STICKIES,
   RESERVE_REPLY_ROW,
   hasMastraAgentTurnForbiddenKey,
   isMastraAgentTurnCommand,
@@ -1538,13 +1539,38 @@ describe("MP-5 UI question and answer wire", () => {
     expect(MASTRA_AGENT_WRITE_TOOL_NAMES).not.toContain(RESERVE_REPLY_ROW);
   });
 
-  it("返答の行の返事は、成功か失敗の文だけを持つ", () => {
+  it("付箋の控えの依頼は、出来事の ID だけを受け付ける", () => {
+    const parse = (args: unknown, extra: Record<string, unknown> = {}) =>
+      parseMastraAgentTurnQuestionPayload(
+        question({ toolName: HOLD_EVENT_STICKIES, args, ...extra }),
+      );
+    expect(parse({ eventId: "event-1" })).toMatchObject({ ok: true });
+    for (const args of [
+      {},
+      { eventId: "" },
+      { eventId: " event-1" },
+      { eventId: 1 },
+      { eventId: "event-1", note: "本文" },
+    ])
+      expect(parse(args)).toEqual({ ok: false, issue: "args" });
+    expect(parse({ eventId: "event-1" }, { authorization: {} })).toMatchObject({
+      ok: false,
+    });
+    // AI に見せる道具には含めない。
+    expect(MASTRA_UI_TOOL_NAMES).not.toContain(HOLD_EVENT_STICKIES);
+    expect(MASTRA_AGENT_WRITE_TOOL_NAMES).not.toContain(HOLD_EVENT_STICKIES);
+  });
+
+  it.each([
+    ["返答の行", RESERVE_REPLY_ROW],
+    ["付箋の控え", HOLD_EVENT_STICKIES],
+  ])("%sの返事は、成功か失敗の文だけを持つ", (_, name) => {
     const parse = (fields: Record<string, unknown>) =>
       parseMastraAgentTurnAnswerRequest({
         requestId: REQUEST_ID,
         result: {
           toolCallId: "call-1",
-          name: RESERVE_REPLY_ROW,
+          name,
           content: null,
           summary: "",
           tokensUsed: 0,

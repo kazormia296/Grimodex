@@ -8,6 +8,12 @@ import { beginTimelapseGenesisBarrier } from "@/features/timelapse/genesisBarrie
 import type { AiTreePlan } from "@/features/tree/aiScaffold/types";
 import { executeTool } from "./toolExecutors";
 import { PROTECTED_TOOLS } from "./toolWriteAuthorization";
+import { canonicalAgentToolInputDigest } from "@/../electron/main/agentToolInputDigest";
+import {
+  emptyIdCases,
+  GRANT,
+  nullInputCases,
+} from "@/../electron/shared/agentWriteNullInput.testSupport";
 
 const m = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -114,9 +120,9 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleCodexIndex: m.index,
   scheduleEventIndex: m.index,
 }));
-// 項目の作成から 2.5 秒後に DB を読む予約。動かすと、遅い時に後の試験の呼び出しへ混ざる。
+// 項目の作成・更新から 2.5 秒後に DB を読む予約。動かすと、遅い時に後の試験の呼び出しへ混ざる。
 vi.mock("@/features/codex/mentionBackfill", () => ({
-  scheduleMentionBackfillAfterCreate: m.index,
+  scheduleMentionBackfill: m.index,
 }));
 vi.mock("@/features/ime/scheduler", () => ({
   scheduleImeExportRefresh: m.index,
@@ -391,6 +397,21 @@ function run(name: string, turn = context(), params = fixtures[name][1]) {
   return executeTool(name, "call", params, grant, turn);
 }
 
+it.each([
+  ["update_codex_entry", "name"],
+  ["update_foreshadow", "title"],
+  ["update_event", "title"],
+] as const)("%s は空の %s を書く前に断る", async (name, field) => {
+  const result = await executeTool(
+    name,
+    "call",
+    { ...fixtures[name][1], [field]: " " },
+    grant,
+  );
+  expect(result.error).toBe(`${field} must not be empty`);
+  expect(m.invoke).not.toHaveBeenCalled();
+});
+
 type Guard = { allow(): boolean; cancelledValue: unknown };
 function dispatch(
   name: string,
@@ -444,6 +465,29 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+
+it.each([...nullInputCases, ...emptyIdCases])(
+  "$tool の $field の null・空文字の扱い（$input）",
+  async ({ tool, input, legacy }) => {
+    dispatch(tool, async () => {});
+    const result = await executeTool(tool, "call", input, grant, context());
+    const refused = legacy !== null && legacy !== GRANT;
+    expect(result.error ?? null).toBe(refused ? legacy : null);
+    expect(sent).toHaveBeenCalledTimes(refused ? 0 : 1);
+    if (refused) return;
+    // Main の許可の照合と同じ比べ方。
+    const { payload } = sent.mock.calls[0]![1];
+    expect(
+      canonicalAgentToolInputDigest(
+        tool,
+        payload,
+        false,
+        "model",
+        "effective",
+      ) === canonicalAgentToolInputDigest(tool, input, true),
+    ).toBe(legacy === null);
+  },
+);
 
 it("書込み台帳と入力が過不足なく一致する", () => {
   expect(Object.keys(fixtures).sort()).toEqual(

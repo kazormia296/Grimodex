@@ -205,6 +205,7 @@ export async function judgeCandidates(
     ov.endpointId,
   );
   void recordAiUsage({
+    projectId,
     surface: "codex_judgment",
     tokensIn: response.inputTokens,
     tokensOut: response.outputTokens,

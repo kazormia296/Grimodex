@@ -401,9 +401,24 @@ export interface ReserveReplyRowArgs {
   readonly tool: SourceChatMessageToolName;
 }
 
+/** Main から画面への内部の依頼。削除する出来事の付箋を、取り消しのために控える。AI には見せない。 */
+export const HOLD_EVENT_STICKIES = "hold_event_stickies";
+export interface HoldEventStickiesArgs {
+  readonly eventId: string;
+}
+
+/** AI の道具ではない、Main から画面への依頼。返事は成功か失敗の文だけ。 */
+export type MastraAgentTurnScreenRequestName =
+  | typeof RESERVE_REPLY_ROW
+  | typeof HOLD_EVENT_STICKIES;
+const isScreenRequest = (
+  name: unknown,
+): name is MastraAgentTurnScreenRequestName =>
+  name === RESERVE_REPLY_ROW || name === HOLD_EVENT_STICKIES;
+
 export type MastraAgentTurnQuestionToolName =
   | MastraUiToolName
-  | typeof RESERVE_REPLY_ROW
+  | MastraAgentTurnScreenRequestName
   | "apply_ai_tree_plan"
   | "propose_scene_body";
 
@@ -1343,6 +1358,9 @@ function hasMastraUiToolArgumentBounds(
   if (toolName === RESERVE_REPLY_ROW) {
     return sameKeys(entries, ["tool"]) && isSourceChatMessageTool(args.tool);
   }
+  if (toolName === HOLD_EVENT_STICKIES) {
+    return sameKeys(entries, ["eventId"]) && isQuestionWireId(args.eventId);
+  }
   if (toolName === "apply_ai_tree_plan") {
     return (
       questionKeyIssue(entries, ["kind", "ops"]) === null &&
@@ -1462,11 +1480,11 @@ export function parseMastraAgentTurnQuestionPayload(
   if (isWriteQuestion !== entries.has("authorization")) {
     return questionFail("args");
   }
-  const isReservation = toolName === RESERVE_REPLY_ROW;
+  const forScreen = isScreenRequest(toolName);
   if (
     !(MASTRA_UI_TOOL_NAMES as readonly unknown[]).includes(toolName) &&
     !isWriteQuestion &&
-    !isReservation
+    !forScreen
   ) {
     return questionFail("tool-name");
   }
@@ -1492,7 +1510,7 @@ export function parseMastraAgentTurnQuestionPayload(
   if (
     !authValid ||
     (!isWriteQuestion &&
-      !isReservation &&
+      !forScreen &&
       (!tool ||
         (toolName === SHOW_PAGE
           ? !parseChatPageInput(args).ok
@@ -1611,7 +1629,7 @@ function isMastraAgentTurnUiToolResult(
   if (
     !isQuestionWireId(entries.get("toolCallId")) ||
     (!(MASTRA_UI_TOOL_NAMES as readonly unknown[]).includes(name) &&
-      name !== RESERVE_REPLY_ROW &&
+      !isScreenRequest(name) &&
       name !== "apply_ai_tree_plan" &&
       name !== "propose_scene_body") ||
     !isBoundedQuestionJson(content, {
@@ -1635,7 +1653,7 @@ function isMastraAgentTurnUiToolResult(
   ) {
     return false;
   }
-  if (name === RESERVE_REPLY_ROW) {
+  if (isScreenRequest(name)) {
     return (
       content === null &&
       !["undoId", "settingProposal", "figure", "page"].some((key) =>

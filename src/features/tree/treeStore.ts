@@ -48,6 +48,7 @@ import {
   readScenePhase,
   recomputeCodexSceneOrder,
 } from "@/features/codex/phaseProjection";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { cmpKeys, generateKeyBetween } from "./fractionalIndex";
 import { hasRegisteredSourceRoot } from "@/features/external-mount/api";
@@ -61,8 +62,11 @@ import { notifyTreePlacementFailure } from "@/application/tree/treePlacement";
 import { createTreeNode } from "@/application/tree/createTreeNode";
 import {
   deleteTreeSubtree,
+  findDeleteReadFailure,
   type DeleteTreeSubtreePorts,
   type TreeRestoredFields,
+  pendingTextIds,
+  savePendingText,
 } from "@/application/tree/deleteTreeSubtree";
 import { requestOpenEditorDocument } from "@/application/editor/editorNavigationRegistry";
 import {
@@ -73,6 +77,7 @@ import {
 import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
+  getWorkspaceBindingRevision,
 } from "@/runtime/workspaceIdentity";
 import {
   hasExternalEditConflictForCenterTab,
@@ -99,7 +104,16 @@ import { tryAcquireTreeTopologyMutationLease } from "@/application/tree/treeTopo
 import {
   flushAutoSavesForEntity,
   hasPendingOrFailedAutoSaveForEntity,
+  hasUnsavedOpenEditorForEntity,
+  pauseClosedDraftsForEntity,
 } from "@/hooks/useAutoSave";
+import {
+  flushPendingSynopsisSavesForNode,
+  hasPendingSynopsisSaveForNode,
+  hasUnsavedOpenSynopsisForNode,
+  holdClosedSynopsisFailures,
+  settleAndHoldClosedSynopses,
+} from "@/features/editor/pendingSynopsisSaves";
 import { acquireExclusiveDocumentMutationLease } from "@/features/editor/document/documentSaveCoordinator";
 import { flushCreateUndoTrash } from "./flushCreateUndoTrash";
 
@@ -218,6 +232,11 @@ export type ChronicleDatePatch = Partial<
 /** Permit carried by a draft queued before lifecycle quiescence. */
 export interface TreeNodeMutationOptions {
   preexistingDraft?: boolean;
+}
+
+interface SynopsisWriteOptions extends TreeNodeMutationOptions {
+  /** 項目の今の値がこれと違えば、書かずに版の食い違いとして失敗する。 */
+  expected?: string | null;
 }
 
 const CHRONICLE_DATE_KEYS = [
@@ -832,12 +851,18 @@ interface TreeState {
     ids: readonly string[],
     options?: DeleteNodeOptions,
   ) => Promise<boolean>;
+  /** 行が無く、何も書けなかった時は false。 */
   updateSynopsis: (
     id: string,
     synopsis: string,
-    options?: TreeNodeMutationOptions,
-  ) => Promise<void>;
-  updateIntent: (id: string, intent: string) => Promise<void>;
+    options?: SynopsisWriteOptions,
+  ) => Promise<boolean | void>;
+  /** 行が無く、何も書けなかった時は false。 */
+  updateIntent: (
+    id: string,
+    intent: string,
+    options?: SynopsisWriteOptions,
+  ) => Promise<boolean | void>;
   setStatus: (id: string, status: SceneStatus) => Promise<void>;
   moveNode: (
     id: string | readonly string[],
@@ -987,10 +1012,17 @@ export function nextSortOrder(
 function updateNodeWithMutationOptions(
   id: string,
   patch: Parameters<typeof api.updateNode>[1],
-  options?: TreeNodeMutationOptions,
+  options?: SynopsisWriteOptions,
 ): ReturnType<typeof api.updateNode> {
-  return options?.preexistingDraft === true
-    ? api.updateNode(id, patch, { preexistingDraft: true })
+  const field = "intent" in patch ? "intent" : "synopsis";
+  const writeOptions = {
+    ...(options?.preexistingDraft === true && { preexistingDraft: true }),
+    ...(options?.expected !== undefined && {
+      expectedFields: { [field]: options.expected },
+    }),
+  };
+  return Object.keys(writeOptions).length > 0
+    ? api.updateNode(id, patch, writeOptions)
     : api.updateNode(id, patch);
 }
 
@@ -1128,6 +1160,64 @@ async function persistChronicleDate(
         redo: () => replayChronicleDate(id, redoPatch, undoPatch),
       });
     }
+  });
+}
+
+/** 削除の前に書き終える入力：本文と、あらすじ・狙い。 */
+const pendingTreeSaves = {
+  async flushPendingAutoSaves(id: string) {
+    try {
+      await flushAutoSavesForEntity("tree", id);
+    } finally {
+      await flushPendingSynopsisSavesForNode(id);
+    }
+  },
+  hasPendingOrFailedAutoSave: (id: string) =>
+    hasPendingOrFailedAutoSaveForEntity("tree", id) ||
+    hasPendingSynopsisSaveForNode(id),
+  hasUnsavedOpenEditor: (id: string) =>
+    hasUnsavedOpenEditorForEntity("tree", id) ||
+    hasUnsavedOpenSynopsisForNode(id),
+};
+
+/**
+ * 打った直後の削除でも取り消しで最後の入力まで入るように、控えを読む前に保存を済ませる。
+ * 保存待ちが無ければ null。false なら削除を始めない（知らせはここで出す）。
+ */
+function saveTextBeforeDelete(
+  get: () => TreeState,
+  ids: readonly string[],
+  { closedDraftsTried = false, archived = false } = {},
+): Promise<boolean> | null {
+  const { nodes, projectId } = get();
+  // 保管中の場面は、もともと木に無い。
+  const exists = (id: string) =>
+    archived || get().nodes.some((node) => node.id === id);
+  // 閉じた画面に残る下書きと、待つ間に木から外れた項目では止めない。
+  const hasUnsavedOpenEditor = (id: string) =>
+    exists(id) && pendingTreeSaves.hasUnsavedOpenEditor(id);
+  const ports = { ...pendingTreeSaves, hasUnsavedOpenEditor };
+  const unsaved = pendingTextIds(nodes, ids, ports).filter(
+    (id) => !closedDraftsTried || hasUnsavedOpenEditor(id),
+  );
+  if (unsaved.length === 0) return null;
+  // 提案の差分が保留中なら、保存も始めずに今ある案内で止める。
+  if (guardInlineAiPending()) return Promise.resolve(false);
+  const revision = getWorkspaceBindingRevision();
+  return savePendingText(unsaved, ports).then((finished) => {
+    // 待つ間に別の項目や、後から中へ移った項目へ打たれた分も、残っていれば始めない。
+    const saved =
+      finished &&
+      !pendingTextIds(get().nodes, ids, ports).some(hasUnsavedOpenEditor);
+    // 待つ間に作品か作業場が変わったか、対象がもう木に無ければ、消さず、知らせも出さない。
+    if (
+      get().projectId !== projectId ||
+      getWorkspaceBindingRevision() !== revision ||
+      !ids.some(exists)
+    )
+      return false;
+    if (!saved) toast.error(i18next.t("tree.errors.deleteFailed"));
+    return saved;
   });
 }
 
@@ -1578,7 +1668,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       );
       return { nodes, scenes: computeScenes(nodes) };
     });
-    if (!useGlobalHistoryStore.getState().isReplaying) {
+    // 行が無ければ何も書けていないので、取り消せる操作として積まない。
+    if (persisted && !useGlobalHistoryStore.getState().isReplaying) {
       useGlobalHistoryStore.getState().push({
         kind: "scenes",
         label: i18next.t("tree.undo.renamed"),
@@ -1648,6 +1739,30 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       // 確認の間に作品が変わっていたら、確認の結果で別の作品を消さない。
       if (!ok || get().projectId !== startProjectId) return false;
     }
+    if (ids.length > 1) {
+      // 1 つでも入力を保存できないか本文を読めなければ、どれも消さない。1 つだけの時は
+      // deleteNode が確かめる。
+      const saved = saveTextBeforeDelete(get, ids);
+      if (saved && !(await saved)) return false;
+      const revision = getWorkspaceBindingRevision();
+      const failure = await findDeleteReadFailure(get().nodes, ids, {
+        checkRows: api.checkTreeNodeRestoreRows,
+        loadRestoreSnapshot: api.loadTreeNodeRestoreSnapshot,
+        loadSceneContent: api.loadSceneContent,
+      });
+      // 読む間に作品か作業場が変わっていたら、別の作品を消さず、知らせも出さない。
+      if (
+        get().projectId !== startProjectId ||
+        getWorkspaceBindingRevision() !== revision
+      )
+        return false;
+      if (failure) {
+        toast.error(i18next.t("tree.errors.deleteFailed"), {
+          description: String(failure.error),
+        });
+        return false;
+      }
+    }
     let allDone = true;
     for (const id of ids) {
       // 前の項目の配下として消えた id は、今の木に無ければ飛ばす（もう消えている）。
@@ -1656,6 +1771,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       const done = await get().deleteNode(id, {
         confirmed: APPROVED_BY_GATE,
         projectId: startProjectId,
+        closedDraftsTried: ids.length > 1,
       });
       if (!done) allDone = false;
     }
@@ -1678,6 +1794,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       });
       if (!ok || get().projectId !== startProjectId) return false;
     }
+    const saved = saveTextBeforeDelete(get, [id], {
+      closedDraftsTried: !!options?.confirmed && options.closedDraftsTried,
+      archived: !!options?.withArchivedScene,
+    });
+    if (saved && !(await saved)) return false;
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
     const projectId = get().projectId;
     const stickies = createOwnerStickyMemory(projectId);
@@ -1704,6 +1825,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             ? api.historyWriteContext("redo", forwardReceipt)
             : undefined,
         });
+        for (const deletedId of receipt?.deletedIds ?? [nodeId]) {
+          void pauseClosedDraftsForEntity("tree", deletedId);
+          holdClosedSynopsisFailures(deletedId);
+        }
         if (!replaying) forwardReceipt = receipt;
         snapshots.clear();
         for (const scene of receipt?.sceneLinkSnapshots ?? [])
@@ -1722,13 +1847,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             version,
           }));
       },
-      flushPendingAutoSaves: (nodeId) =>
-        flushAutoSavesForEntity("tree", nodeId),
-      hasPendingOrFailedAutoSave: (nodeId) =>
-        hasPendingOrFailedAutoSaveForEntity("tree", nodeId),
+      ...pendingTreeSaves,
       hasChangedStickies: (nodeId) =>
         stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
       restorePersisted: async (node, content, snapshot, plannedSortOrder) => {
+        // 削除の間に打たれて閉じた分も、入れ直す本文へは書かせない。
+        await pauseClosedDraftsForEntity("tree", node.id);
+        await settleAndHoldClosedSynopses(node.id);
         // The external-file link comes back only while no other node points at
         // the same file: a reconcile between the delete and the Undo makes a
         // node for a file that has none, and two Scenes on one file are refused
@@ -1846,6 +1971,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       },
       afterRestore: async () => {
         if (!restoredScene) return;
+        // 入れ直した場面の言及の行は、本文を走査して揃える。
+        scheduleMentionBackfill(projectId);
         const result = { skippedLinks: skippedLinks.splice(0), linksExpired };
         restoredScene = false;
         linksExpired = false;
@@ -1907,6 +2034,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       { synopsis },
       options,
     );
+    if (persisted) holdClosedSynopsisFailures(id, "synopsis", synopsis);
     const forwardReceipt = api.treeWriteReceipt(persisted);
     let synopsisAfterWrite =
       persisted?.synopsis === undefined ? synopsis : persisted.synopsis;
@@ -1922,7 +2050,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           : n,
       ),
     }));
-    if (!useGlobalHistoryStore.getState().isReplaying) {
+    // 行が無ければ何も書けていないので、取り消せる操作として積まない。
+    if (persisted && !useGlobalHistoryStore.getState().isReplaying) {
       useGlobalHistoryStore.getState().push({
         kind: "scenes",
         label: i18next.t("tree.undo.synopsisUpdated"),
@@ -1975,11 +2104,17 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         },
       });
     }
+    return persisted !== undefined;
   },
 
-  async updateIntent(id, intent) {
+  async updateIntent(id, intent, options) {
     const oldIntent = get().nodes.find((n) => n.id === id)?.intent ?? null;
-    const persisted = await api.updateNode(id, { intent });
+    const persisted = await updateNodeWithMutationOptions(
+      id,
+      { intent },
+      options,
+    );
+    if (persisted) holdClosedSynopsisFailures(id, "intent", intent);
     const forwardReceipt = api.treeWriteReceipt(persisted);
     let intentAfterWrite =
       persisted?.intent === undefined ? intent : persisted.intent;
@@ -1995,7 +2130,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           : n,
       ),
     }));
-    if (!useGlobalHistoryStore.getState().isReplaying) {
+    // 行が無ければ何も書けていないので、取り消せる操作として積まない。
+    if (persisted && !useGlobalHistoryStore.getState().isReplaying) {
       useGlobalHistoryStore.getState().push({
         kind: "scenes",
         label: i18next.t("tree.undo.intentUpdated"),
@@ -2048,6 +2184,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         },
       });
     }
+    return persisted !== undefined;
   },
 
   async setStatus(id, status) {

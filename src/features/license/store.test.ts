@@ -12,6 +12,7 @@ import type { LicenseStateDto } from "./types";
 const mockInvoke = vi.mocked(invoke);
 
 const INITIAL = {
+  hasPriorActivation: false,
   licensingEnabled: false,
   status: "disabled",
   trialDaysRemaining: null,
@@ -61,6 +62,21 @@ describe("license/store", () => {
     expect(s.licensingEnabled).toBe(true);
     expect(s.trialDaysRemaining).toBe(12);
     expect(s.initialized).toBe(true);
+  });
+
+  it("再取得した応答に認証記録がなければお礼の表示を解除する", async () => {
+    const disabled = {
+      ...trialDto(),
+      licensingEnabled: false,
+      status: "disabled",
+      trialDaysRemaining: null,
+    };
+    mockInvoke.mockResolvedValueOnce({ ...disabled, hasPriorActivation: true });
+    await useLicenseStore.getState().refresh();
+    expect(useLicenseStore.getState().hasPriorActivation).toBe(true);
+    mockInvoke.mockResolvedValueOnce(disabled);
+    await useLicenseStore.getState().refresh();
+    expect(useLicenseStore.getState().hasPriorActivation).toBe(false);
   });
 
   it("refresh 失敗は reject せず fail-open 状態を維持する", async () => {

@@ -33,6 +33,10 @@ vi.mock("@/features/codex/typeApi", () => ({
   createCodexType: vi.fn(),
 }));
 
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfill: vi.fn(),
+}));
+
 vi.mock("@/features/tree/api", () => ({
   createNode: vi.fn(async () => ({})),
   listNodes: vi.fn(async () => []),
@@ -69,6 +73,8 @@ import {
   saveSceneContent,
   updateNode,
 } from "@/features/tree/api";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { db } from "@/db/client";
 import {
   importCodexEntries,
@@ -610,6 +616,35 @@ describe("importChapters", () => {
     expect(mockSaveSceneContent).not.toHaveBeenCalled();
   });
 
+  it("全部の場面を書き終えた後に、取り込みを始めた作品へ言及の照合を 1 回だけ予約する", async () => {
+    const schedule = vi.mocked(scheduleMentionBackfill);
+    const scene = (id: string) => ({ id, title: id, body: "朝が来た。" });
+    mockCreateNode.mockImplementation(async (node) => {
+      // 予約は、どの書込みよりも後。途中の 1 件の失敗では変わらない。
+      expect(schedule).not.toHaveBeenCalled();
+      if (node.id === "b") throw new Error("DB");
+      // 最後の書込みと同時に、画面の作品が替わる。
+      if (node.id === "d") publishCurrentProjectId("other");
+      return {} as never;
+    });
+    try {
+      const result = await importChapters(destination, [
+        makeChapter({ id: "one", scenes: [scene("a"), scene("b")] }),
+        makeChapter({ id: "two", scenes: [scene("c"), scene("d")] }),
+      ]);
+      expect(result.sceneIds).toEqual(["a", "c", "d"]);
+      expect(schedule.mock.calls).toEqual([[destination.projectId]]);
+    } finally {
+      publishCurrentProjectId(null);
+    }
+  });
+
+  it("場面を 1 つも書かなかった取り込みでは予約しない", async () => {
+    await importChapters(destination, [makeChapter({ scenes: [] })]);
+    expect(mockCreateNode).toHaveBeenCalledTimes(1);
+    expect(scheduleMentionBackfill).not.toHaveBeenCalled();
+  });
+
   it("空入力のときはエラーなく0を返す", async () => {
     const result = await importChapters(destination, []);
     expect(result.imported).toBe(0);
@@ -643,7 +678,7 @@ describe("importMemoNote", () => {
     mockListNodes.mockResolvedValue([]);
   });
 
-  it("note ノードを作成し contextMode を suppress に設定する", async () => {
+  it("contextMode が suppress の note ノードを、1 回の書込みで作成する", async () => {
     await importMemoNote(destination, "メモリ/脚注", "メモリ本文\n\n脚注本文");
 
     expect(mockCreateNode).toHaveBeenCalledTimes(1);
@@ -658,13 +693,11 @@ describe("importMemoNote", () => {
     expect(doc.content[1]!.content?.[0]?.text).toBe("脚注本文");
 
     // AI 文脈への自動注入を防ぐ contract — 退避メモの存在意義そのもの
-    expect(mockUpdateNode).toHaveBeenCalledWith(
-      "memo-1",
-      { contextMode: "suppress" },
-      expect.objectContaining({
-        writeContext: expect.objectContaining({ origin: "import" }),
-      }),
-    );
+    expect(arg.contextMode).toBe("suppress");
+    expect(mockCreateNode.mock.calls[0]![1]).toMatchObject({
+      writeContext: { origin: "import" },
+    });
+    expect(mockUpdateNode).not.toHaveBeenCalled();
   });
 
   it("既存ルートノードの末尾より後ろの sortOrder で追加する", async () => {

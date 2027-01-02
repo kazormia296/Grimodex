@@ -543,7 +543,7 @@ describe("nullable metadata undo", () => {
   async function expectNullRestored(
     field: "synopsis" | "intent" | "status",
     value: string,
-    update: () => Promise<void>,
+    update: () => Promise<unknown>,
   ) {
     vi.mocked(api.updateNode)
       .mockResolvedValueOnce(persistedAt("2024-01-01T00:00:01Z"))

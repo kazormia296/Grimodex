@@ -46,6 +46,7 @@ export type AgentApprovalRunHandle = Pick<
 > & {
   /** 応答の観測後、Mastra が開始時に切り出す呼び出しだけに付ける。 */
   readonly detached?: true;
+  readonly beforeApproval?: (expiresAtMs: number) => Promise<void>;
 };
 
 export interface AgentApprovalRequest {
@@ -701,6 +702,7 @@ export function createAgentApprovalExchange<
       return { kind: "refused", reason: "port_failed" };
     }
 
+    if (request.detached && request.signal.aborted) return { kind: "aborted" };
     let prepared: PreparedAgentApprovalCapability<TGrant> | null;
     try {
       prepared = dependencies.prepareCapability(request, target, humanApproval);
@@ -863,6 +865,16 @@ export function createAgentApprovalExchange<
       return result === "port_failed"
         ? { kind: "refused", reason: "port_failed" }
         : { kind: "rejected" };
+    }
+    if (captured.detached && captured.run.beforeApproval) {
+      if (captured.signal.aborted) return { kind: "aborted" };
+      try {
+        await captured.run.beforeApproval(
+          settlement.acceptedAtMs + AGENT_APPROVAL_CAPABILITY_TTL_MS,
+        );
+      } catch {
+        return supersede(captured, live);
+      }
     }
     return finishApproval(
       captured,

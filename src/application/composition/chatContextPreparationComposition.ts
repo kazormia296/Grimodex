@@ -20,10 +20,10 @@ import { markEnd, markStart } from "@/lib/perfLog";
 import { mentionIdsInDocs } from "@/lib/prosemirror";
 import {
   copyBodySource,
-  documentBody,
   joinBodies,
   trimmedBody,
 } from "@/features/chat/context/chatBodySources";
+import { documentBody } from "@/features/chat/context/chatDocumentBody";
 import { readCodexNames } from "@/../electron/shared/readDomain/core/chronicleReaders";
 import { db } from "@/db/client";
 import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
@@ -797,6 +797,14 @@ async function fillSelectedNoteBodies(
   }
 }
 
+/** 先に選んだ要約がある時は、それを使って読み直さない。 */
+const chosenSummaries = (input: ChatContextPreparationInput) => {
+  const summaries = input.omitUnboundedConversationContext
+    ? []
+    : input.conversationSummaries;
+  return summaries && { listSummaries: async () => [...summaries] };
+};
+
 async function prepareCapturedScene(
   input: ChatContextPreparationInput,
   captured: CapturedSceneContext,
@@ -919,9 +927,9 @@ async function prepareCapturedScene(
             {
               ...sourceDeps,
               ...(input.omitUnboundedConversationContext && {
-                listSummaries: async () => [],
                 fetchChatRecall: async () => [],
               }),
+              ...chosenSummaries(input),
               completeSceneBodies: async (context) => {
                 // 開いているノートを選んだ場合も、見出し・本文は L4 のノートだけに置く。
                 if (currentNoteMentioned)
@@ -1036,6 +1044,7 @@ async function prepareCapturedNonScene(
         collectContext: (sourceRequest, deps) =>
           collectNonSceneContext(sourceRequest, {
             ...deps,
+            ...chosenSummaries(input),
             async completeSceneBodies(context) {
               if (noteIds.size) {
                 await fillSelectedNoteBodies(
@@ -1977,6 +1986,7 @@ function createProductionNonSceneSourceDeps(
       }),
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
+    listSummaries: chatApi.listSummaries,
     listContextDetails: listContextDetailsByEntryIds,
     loadMapBoardMarkdown: (sourceRequest, entries, visibility) =>
       loadMapBoardMarkdown(

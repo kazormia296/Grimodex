@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const response = vi.hoisted(() => ({
+  holdStickies: vi.fn(async () => {}),
   listen: vi.fn(),
   answer: vi.fn(),
   help: {
@@ -27,6 +28,9 @@ vi.mock("@/features/chat/agent/chatFigureTools", () => ({
   showPageTool: response.showPageTool,
 }));
 vi.mock("./chatAgentToolHandlers", () => response.chatAgent);
+vi.mock("./mastraWriteCompletion", () => ({
+  holdEventStickies: response.holdStickies,
+}));
 vi.mock("@/features/chat/agent/toolExecutors", () => response.toolExecutors);
 vi.mock("@/features/commands/commandContext", () => ({
   getRegisteredCommandContext: () => ({ phoneWorkspace: false }),
@@ -42,6 +46,7 @@ vi.mock("@/features/chat/agent/askUser", () => ({
 }));
 
 import {
+  HOLD_EVENT_STICKIES,
   RESERVE_REPLY_ROW,
   type MastraAgentTurnQuestionPayload,
 } from "@/../electron/shared/mastraAgentTurnWire";
@@ -579,6 +584,92 @@ describe("registerMastraAgentTurnResponder", () => {
       },
     });
     unregister();
+  });
+
+  describe("削除する出来事の付箋の依頼", () => {
+    const ask = () =>
+      receive({
+        turnId: "turn-1",
+        requestId: "req-1",
+        toolCallId: "tool-1",
+        toolName: HOLD_EVENT_STICKIES,
+        args: { eventId: "event-1" },
+        deadlineAt: Date.now() + 10_000,
+      });
+    const register = (assertAuthority: () => void = () => {}) =>
+      registerMastraAgentTurnResponder(
+        "turn-1",
+        assertAuthority,
+        {} as never,
+        { projectId: "project-1", currentSceneId: null },
+        // 別の会話を表示していても控える。
+        () => false,
+      );
+    const result = {
+      toolCallId: "tool-1",
+      name: HOLD_EVENT_STICKIES,
+      content: null,
+      summary: "",
+      tokensUsed: 0,
+    };
+
+    it("控えてから成功を返す", async () => {
+      let finish!: () => void;
+      response.holdStickies.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const unregister = await register();
+      ask();
+      await vi.waitFor(() =>
+        expect(response.holdStickies).toHaveBeenCalledExactlyOnceWith(
+          "turn-1",
+          "project-1",
+          "event-1",
+        ),
+      );
+      expect(response.answer).not.toHaveBeenCalled();
+      finish();
+      await vi.waitFor(() =>
+        expect(response.answer).toHaveBeenCalledExactlyOnceWith({
+          requestId: "req-1",
+          result,
+        }),
+      );
+      unregister();
+    });
+
+    it("控えられなければ失敗を返す", async () => {
+      response.holdStickies.mockRejectedValueOnce(new Error("no receiver"));
+      const unregister = await register();
+      ask();
+      await vi.waitFor(() =>
+        expect(response.answer).toHaveBeenCalledExactlyOnceWith({
+          requestId: "req-1",
+          result: {
+            ...result,
+            error: "the sticky notes of the event could not be kept for undo",
+          },
+        }),
+      );
+      unregister();
+    });
+
+    it("作品や作業場が替わった後は控えない", async () => {
+      const unregister = await register(() => {
+        throw new Error("changed");
+      });
+      ask();
+      await vi.waitFor(() =>
+        expect(response.answer).toHaveBeenCalledExactlyOnceWith({
+          requestId: "req-1",
+          refusal: "authority-revoked",
+        }),
+      );
+      expect(response.holdStickies).not.toHaveBeenCalled();
+      unregister();
+    });
   });
 
   describe("出典に使う返答の行の依頼", () => {

@@ -228,6 +228,49 @@ async fn owner_and_caller_mismatch_do_not_consume_authority() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn result_methods_reject_unknown_dispatch_owner() -> anyhow::Result<()> {
+    let r = start().await?;
+    let owner = "unregistered";
+    for error in [
+        r.backend
+            .record_post_effect_dispatch_result(
+                owner.into(),
+                r.key.clone(),
+                "authorization".into(),
+                json!({"kind":"success", "rawResponse":"{}", "detectedModel":"test"}),
+            )
+            .await
+            .unwrap_err(),
+        r.backend
+            .save_post_effect_dispatch_scene_result(
+                owner.into(),
+                r.key.clone(),
+                json!({"effectType":"review","live":false,"data":{"findings":[]}}),
+            )
+            .await
+            .unwrap_err(),
+        r.backend
+            .record_post_effect_failure(owner.into(), None, "worker".into(), "failed".into())
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(!error.reason.contains(owner));
+        assert_eq!(kind(error), "owner_invalid");
+    }
+    assert!(r
+        .db
+        .read_ai_audit_snapshot("default-project", None, None, None)?
+        .events
+        .is_empty());
+    r.worker.send("exited".into()).unwrap();
+    assert_eq!(
+        recovered(&r.backend, &r.db, &r.owner, &r.id).await?,
+        "failed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_result_and_finish_need_both_exit_and_close() -> anyhow::Result<()> {
     let r = start().await?;
     let (_, close) = r.consume().await;

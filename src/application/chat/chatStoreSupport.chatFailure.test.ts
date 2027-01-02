@@ -112,6 +112,7 @@ describe("chatFailure: 上限超過の文を当てる文と当てない文", () 
     "AI_CONTEXT_WINDOW_EXCEEDED",
     "AI context window exceeded by 1,429 tokens",
     "context_length_exceeded",
+    "required focus context exceeds the available budget",
   ])("%s は、Mastra と直接の経路の両方で上限超過の文", (message) => {
     expect(chatFailure(new Error(message), true)).toEqual({
       msg: text(),

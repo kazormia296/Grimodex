@@ -25,7 +25,8 @@ import {
   listCodexTypes,
   createCodexType,
 } from "@/features/codex/typeApi";
-import { createNode, listNodes, updateNode } from "@/features/tree/api";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
+import { createNode, listNodes } from "@/features/tree/api";
 import {
   assertImportDestinationCurrent,
   assertImportWorkspaceCurrent,
@@ -257,7 +258,7 @@ export async function importMemoNote(
 
   const content = fieldValueToProseMirror(body);
   assertImportDestinationCurrent(destination);
-  const node = await createNode(
+  await createNode(
     {
       id: crypto.randomUUID(),
       projectId: destination.projectId,
@@ -265,13 +266,8 @@ export async function importMemoNote(
       title,
       sortOrder,
       content,
+      contextMode: "suppress",
     },
-    { writeContext: createCanonicalWriteContext("import") },
-  );
-  assertImportWorkspaceCurrent(destination);
-  await updateNode(
-    node.id,
-    { contextMode: "suppress" },
     { writeContext: createCanonicalWriteContext("import") },
   );
 }
@@ -713,6 +709,10 @@ export async function importTree(
   }
 
   await insertNodes(roots, null);
+  // 取り込んだ場面の言及は、全部を書き終えた後の 1 回の走査で揃える。
+  if (createdSceneIds.length > 0) {
+    scheduleMentionBackfill(destination.projectId);
+  }
 
   if (imported > 0) {
     // 取り込み先は今開いている作品なので、末尾につなぐ形で正しい。

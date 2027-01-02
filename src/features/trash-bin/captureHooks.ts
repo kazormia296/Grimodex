@@ -14,7 +14,7 @@ import type {
   LinkSnapshot,
 } from "../../../electron/shared/ipcContract.js";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";

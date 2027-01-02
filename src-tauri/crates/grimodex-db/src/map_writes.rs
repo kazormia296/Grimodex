@@ -908,6 +908,7 @@ fn promote_sticky(tx: &Transaction<'_>, payload: &MapWritePayload) -> anyhow::Re
                     updated_at
                 ],
             )?;
+            grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(tx, project_id)?;
             ("codex".to_string(), None, Some(new_entity_id), None)
         }
         _ => anyhow::bail!("unsupported sticky promotion target '{target_type}'"),
@@ -1130,6 +1131,7 @@ fn extract_frame_to_codex(tx: &Transaction<'_>, payload: &MapWritePayload) -> an
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![codex_id, project_id, codex_type, title, content, created_at, updated_at],
     )?;
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(tx, project_id)?;
     for sticky_id in &payload.sticky_ids {
         tx.execute(
             "UPDATE authorship_spans
@@ -2132,6 +2134,87 @@ mod tests {
         assert!(apply_map_write(&db, payload).is_err());
     }
 
+    fn body_mention_generation(db: &Database) -> Option<String> {
+        let rows = db
+            .execute(
+                "SELECT value FROM project_settings WHERE project_id = ?1 AND key = ?2",
+                &[
+                    json!("p1"),
+                    json!(grimodex_core::body_mention_index::BODY_MENTION_GENERATION_KEY),
+                ],
+                "all",
+            )
+            .expect("read the body mention generation");
+        rows.first()
+            .and_then(|row| row["value"].as_str())
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn creating_a_codex_entry_from_the_map_renews_the_body_mention_generation() {
+        for fields in [
+            json!({
+                "kind": "promote-sticky",
+                "targetType": "codex",
+                "newEntityId": "codex-map",
+                "body": "{}",
+                "positionId": "position-1",
+                "stickyId": "sticky-1",
+            }),
+            json!({
+                "kind": "extract-frame-to-codex",
+                "codexId": "codex-map",
+                "content": "{}",
+                "frameId": "frame-1",
+                "stickyIds": ["sticky-1"],
+                "positions": [{
+                    "id": "position-codex",
+                    "boardId": "board-1",
+                    "nodeRefType": "codex",
+                    "codexEntryId": "codex-map",
+                    "x": 0,
+                    "y": 0,
+                    "pinned": 0,
+                    "zIndex": 0,
+                    "createdAt": "now",
+                    "updatedAt": "now"
+                }],
+            }),
+        ] {
+            let db = fixture();
+            db.execute(
+                "INSERT INTO map_frames (id, board_id, title, x, y, width, height)
+                 VALUES ('frame-1', 'board-1', 'Arc', 0, 0, 400, 300)",
+                &[],
+                "run",
+            )
+            .expect("seed frame");
+            assert_eq!(body_mention_generation(&db), None);
+            let mut payload = json!({
+                "requestId": "req-generation",
+                "sessionId": "session-map",
+                "eventUid": "event-generation",
+                "projectId": "p1",
+                "boardId": "board-1",
+                "title": "Arc",
+                "codexType": "character",
+                "createdAt": "now",
+                "updatedAt": "now"
+            });
+            payload
+                .as_object_mut()
+                .expect("payload object")
+                .extend(fields.as_object().expect("fields object").clone());
+            let kind = payload["kind"].clone();
+            apply_map_write(
+                &db,
+                serde_json::from_value(payload).expect("decode payload"),
+            )
+            .expect("create the entry");
+            assert!(body_mention_generation(&db).is_some(), "{kind}");
+        }
+    }
+
     #[test]
     fn feed_append_failure_rolls_back_map_domain_mutation() {
         let db = fixture();
@@ -2183,6 +2266,7 @@ mod tests {
             Ok(())
         })
         .expect("verify rollback");
+        assert_eq!(body_mention_generation(&db), None);
     }
 
     fn seed_codex_edge(db: &Database) {

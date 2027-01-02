@@ -173,10 +173,11 @@ export async function proposeEvents(
   });
 
   const ov = resolveRoleSendOverride("chronicle_extract");
+  const projectId = requireAuditProjectId(useTreeStore.getState().projectId);
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
     {
-      projectId: requireAuditProjectId(useTreeStore.getState().projectId),
+      projectId,
       pathId: "chronicle_extract",
     },
     undefined,
@@ -188,6 +189,7 @@ export async function proposeEvents(
     ov.endpointId,
   );
   void recordAiUsage({
+    projectId,
     surface: "chronicle_extract",
     // 実際に送ったモデル/プロバイダ（経路 override）を台帳へ。未指定だと
     // recordAiUsage 側が既定チャットモデルへフォールバックし台帳が嘘になる。

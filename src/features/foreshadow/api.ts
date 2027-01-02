@@ -44,13 +44,14 @@ import { deriveLabel } from "./deriveLabel";
 import { normalizeForeshadowRow } from "./normalizeForeshadowRow";
 import {
   buildForeshadowsWithLabels,
+  indexForeshadowPlacements,
+  isForeshadowHiddenFromAi,
   normalizeSetupLabelInput,
   normalizeSetupRow,
   openForeshadowsFromWire,
   type OpenForeshadowForContext,
   type SetupLabelInput,
 } from "@/../electron/shared/readDomain/features/foreshadow/readRows";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 
 export { normalizeForeshadowRow } from "./normalizeForeshadowRow";
@@ -427,8 +428,7 @@ export interface SceneForeshadowInfo {
  * - Native（Tauri / Electron）：`foreshadow_list_open_for_context` を `{ projectId }` だけで 1 回 invoke し、
  *   戻りをそのまま返す（snake_case・真偽は 0/1・時刻は epoch ms。secret 値では絞らない）。
  * - それ以外（browser-mock・試験）：Drizzle で同じ 2 つの list を camelCase・boolean・Date のまま返す。
- *   文と順は従来のまま（foreshadows を未回収・未放棄・project で select し、0 件なら setups の select を
- *   打たずに空の 2 list を返す）。
+ *   未回収・未放棄の伏線があれば、AI 用の集計に使う仕掛けを読む。
  */
 export async function readOpenForeshadowWire(
   projectId: string,
@@ -459,7 +459,14 @@ export async function readOpenForeshadowWire(
 
   if (rows.length === 0) return { foreshadows: [], setups: [] };
 
-  const ids = rows.map((r) => r.id);
+  const { setups, hidden } = await readAiSetupLabels(rows.map((r) => r.id));
+  return {
+    foreshadows: rows.filter((r) => !hidden(r.id, projectId)),
+    setups,
+  };
+}
+
+async function readAiSetupLabels(ids: string[]) {
   const setups = await db
     .select({
       foreshadowId: foreshadowSetups.foreshadowId,
@@ -468,11 +475,22 @@ export async function readOpenForeshadowWire(
       strength: foreshadowSetups.strength,
       aiStrength: foreshadowSetups.aiStrength,
       aiReasoning: foreshadowSetups.aiReasoning,
+      nodeType: treeNodes.nodeType,
+      contextMode: treeNodes.contextMode,
+      archivedAt: treeNodes.archivedAt,
+      nodeProjectId: treeNodes.projectId,
     })
     .from(foreshadowSetups)
+    .leftJoin(treeNodes, eq(foreshadowSetups.sceneId, treeNodes.id))
     .where(inArray(foreshadowSetups.foreshadowId, ids));
-
-  return { foreshadows: rows, setups };
+  const { placements, setupSceneIds } = indexForeshadowPlacements(setups);
+  return {
+    setups: setups
+      .filter((row) => setupSceneIds.has(row.sceneId))
+      .map(normalizeSetupLabelInput),
+    hidden: (id: string, projectId: string) =>
+      isForeshadowHiddenFromAi(placements.get(id) ?? [], projectId),
+  };
 }
 
 /** 回収済みを含む全件の伏線 wire（`{foreshadows, setups}`）。共有 core が tool の結果を組み立てる。 */
@@ -597,7 +615,7 @@ export async function getSceneForeshadowContext(
     return buildSceneForeshadowContextFromBundle(res);
   }
 
-  const [setupRows, payoffRows] = await Promise.all([
+  let [setupRows, payoffRows] = await Promise.all([
     db
       .select({
         foreshadowId: foreshadowSetups.foreshadowId,
@@ -646,38 +664,25 @@ export async function getSceneForeshadowContext(
     ]),
   ];
   let labelById = new Map<string, DerivedLabel>();
-  let allSetups: Array<{
-    foreshadowId: string;
-    sceneId: string;
-    isOrphan: boolean;
-    strength: ForeshadowStrength | null;
-    aiStrength: ForeshadowStrength | null;
-    aiReasoning: string | null;
-  }> = [];
+  let allSetups: SetupLabelInput[] = [];
   if (foreshadowIds.length > 0) {
-    const [fRows, setupsRows] = await Promise.all([
+    const [fRows, { setups, hidden }] = await Promise.all([
       db
         .select()
         .from(foreshadows)
         .where(inArray(foreshadows.id, foreshadowIds)),
-      db
-        .select({
-          foreshadowId: foreshadowSetups.foreshadowId,
-          sceneId: foreshadowSetups.sceneId,
-          isOrphan: foreshadowSetups.isOrphan,
-          strength: foreshadowSetups.strength,
-          aiStrength: foreshadowSetups.aiStrength,
-          aiReasoning: foreshadowSetups.aiReasoning,
-        })
-        .from(foreshadowSetups)
-        .where(inArray(foreshadowSetups.foreshadowId, foreshadowIds)),
+      readAiSetupLabels(foreshadowIds),
     ]);
-    allSetups = setupsRows as typeof allSetups;
+    const hiddenIds = new Set(
+      fRows.filter((r) => hidden(r.id, r.projectId)).map((r) => r.id),
+    );
+    setupRows = setupRows.filter((r) => !hiddenIds.has(r.foreshadowId));
+    payoffRows = payoffRows.filter((r) => !hiddenIds.has(r.id));
+    allSetups = setups;
     labelById = new Map(
-      buildForeshadowsWithLabels(
-        fRows as ForeshadowRow[],
-        allSetups as SetupLabelInput[],
-      ).map((l) => [l.id, l.label]),
+      buildForeshadowsWithLabels(fRows as ForeshadowRow[], allSetups).map(
+        (l) => [l.id, l.label],
+      ),
     );
   }
 
@@ -741,6 +746,8 @@ export async function getSceneForeshadowContext(
   let sceneExcerptFallback: string | null = null;
   const needsFallback = dedupedSetupRows.some((r) => !r.notes?.trim());
   if (needsFallback) {
+    // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
+    const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
     const sceneRows = await db
       .select({ content: treeNodes.content })
       .from(treeNodes)
@@ -1310,19 +1317,21 @@ function isValidCandidate(candidate: unknown): candidate is ProposedSetup {
 
 const loadPromptInputs = () => import("./aiPromptInputs");
 
+function foreshadowDispatchGuard(canSend?: () => boolean) {
+  if (!canSend) return;
+  if (!canSend()) throw new Error("send-authority-lost");
+  return { allow: canSend, cancellationReason: "send-authority-lost" };
+}
+
 export async function proposePastSetups(
   req: ProposeRequest,
+  canSend?: () => boolean,
 ): Promise<ProposedSetup[]> {
   // 分析・提案系の LLM 呼び出し — kouetsu views と同じく analysis で gate する
   // (presentation から独立した correctness 層、policyGuard.ts 参照)。
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return [];
-  let _project;
-  try {
-    _project = await getProject(useTreeStore.getState().projectId);
-  } catch {
-    // ignore
-  }
-  const _lang = _project?.language ?? "ja";
+  const project = await getProject(useTreeStore.getState().projectId);
+  const _lang = project?.language ?? "ja";
   await ensurePromptsForLanguage(_lang);
 
   const { proposalInput } = await loadPromptInputs();
@@ -1336,6 +1345,7 @@ export async function proposePastSetups(
     {
       projectId: requireAuditProjectId(useTreeStore.getState().projectId),
       pathId: "foreshadow_propose_past_setups",
+      ipcDispatchGuard: foreshadowDispatchGuard(canSend),
     },
     undefined, // thinkingParams
     undefined, // systemCacheSegments
@@ -1367,26 +1377,23 @@ export async function proposePastSetups(
 
 export interface EvaluateStrengthRequest {
   setupId: string;
-  setupExcerpt: string;
+  sceneId: string;
+  content: string;
   foreshadowIntent: string;
 }
 
 export async function evaluateSetupStrength(
   req: EvaluateStrengthRequest,
+  canSend?: () => boolean,
 ): Promise<AiEvaluation | null> {
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return null;
-  let _project;
-  try {
-    _project = await getProject(useTreeStore.getState().projectId);
-  } catch {
-    // ignore
-  }
-  const lang = _project?.language ?? "ja";
+  const project = await getProject(useTreeStore.getState().projectId);
+  const lang = project?.language ?? "ja";
   await ensurePromptsForLanguage(lang);
   const { strengthInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
     lang,
-  ).foreshadow.buildEvaluateSetupStrengthPrompt(await strengthInput(req));
+  ).foreshadow.buildEvaluateSetupStrengthPrompt(await strengthInput(req, lang));
 
   const ovEval = resolveRoleSendOverride("foreshadow_evaluate_setup_strength");
   const response = await sendChatMessageWithThinking(
@@ -1394,6 +1401,7 @@ export async function evaluateSetupStrength(
     {
       projectId: requireAuditProjectId(useTreeStore.getState().projectId),
       pathId: "foreshadow_evaluate_setup_strength",
+      ipcDispatchGuard: foreshadowDispatchGuard(canSend),
     },
     undefined, // thinkingParams
     undefined, // systemCacheSegments
@@ -1488,15 +1496,12 @@ export async function auditChapter(
   ).foreshadow.buildAuditChapterPrompt(await auditInput(req, nonEmptyScenes));
 
   const ovAudit = resolveRoleSendOverride("foreshadow_audit_chapter");
-  if (canSend && !canSend()) throw new Error("send-authority-lost");
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
     {
       projectId: requireAuditProjectId(useTreeStore.getState().projectId),
       pathId: "foreshadow_audit_chapter",
-      ipcDispatchGuard: canSend
-        ? { allow: canSend, cancellationReason: "send-authority-lost" }
-        : undefined,
+      ipcDispatchGuard: foreshadowDispatchGuard(canSend),
     },
     undefined, // thinkingParams
     undefined, // systemCacheSegments

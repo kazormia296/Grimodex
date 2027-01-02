@@ -305,17 +305,42 @@ describe("list_open_foreshadows", () => {
     ]);
   });
 
+  it("includeSettled は手動のみを数え、除外・アーカイブの仕掛けを数えない", async () => {
+    const { executors } = makeCtx({
+      answers: {
+        placements: [
+          ["f1", 0, "p1", null, "note", "suppress", "manual"],
+          ["f1", 0, "p1", null, "note", "hidden", "hidden"],
+          ["f1", 0, "p1", "2026-01-01", "scene", null, "archived"],
+        ],
+      },
+      foreshadowListWithLabels: async () => ({
+        foreshadows: [nativeForeshadow({ payoff_confirmed: 1 })],
+        setups: ["manual", "hidden", "archived"].map((scene_id) =>
+          nativeSetup({ scene_id }),
+        ),
+      }),
+    });
+    const result = await executors.list_open_foreshadows({
+      includeSettled: true,
+    });
+    expect(result.content).toMatchObject([
+      { id: "f1", setupCount: 1, settled: true },
+    ]);
+  });
+
   it("includeSettled projects only active rows, puts settled rows last, and marks them", async () => {
     const { executors, foreshadowOpen, foreshadowListWithLabels, captured } =
       makeCtx({
         answers: {
           placements: [
-            "open-light",
-            "settled-light",
-            "open-critical-old",
-            "settled-critical",
-            "open-critical-new",
-          ].map(withoutSetup),
+            withoutSetup("open-light"),
+            withoutSetup("settled-light"),
+            withoutSetup("open-critical-old"),
+            ["settled-critical", 0, "p1", null, "scene", null, "n1"],
+            ["settled-critical", 1, "p1", null, "scene", null, "n2"],
+            withoutSetup("open-critical-new"),
+          ],
         },
         foreshadowListWithLabels: async () => ({
           foreshadows: [
@@ -500,6 +525,19 @@ describe("list_open_foreshadows", () => {
     expect(result.summary).toBe("1 open foreshadowing items");
     expect(foreshadowOpen).toHaveBeenCalledWith({ projectId: "p1" });
     expect(foreshadowListWithLabels).not.toHaveBeenCalled();
+  });
+
+  it("includeSettled は場面 ID がない仕掛けを 0 件として返さない", async () => {
+    const { executors } = makeCtx({
+      answers: { placements: [["f1", 0, "p1", null, "scene", null, "n1"]] },
+      foreshadowListWithLabels: async () => ({
+        foreshadows: [nativeForeshadow()],
+        setups: [nativeSetup()],
+      }),
+    });
+    await expect(
+      executors.list_open_foreshadows({ includeSettled: true }),
+    ).rejects.toThrow(/foreshadow_list_with_labels/);
   });
 
   it("fails closed on a malformed wire instead of answering '0 open foreshadowing items'", async () => {

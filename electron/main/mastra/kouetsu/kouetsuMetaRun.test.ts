@@ -1,27 +1,34 @@
 import { describe, expect, it } from "vitest";
 
-import { parseKouetsuMeta, runKouetsuMeta } from "./kouetsuMetaRun.js";
+import { runKouetsuMeta } from "./kouetsuMetaRun.js";
+import { parseKouetsuReply } from "./kouetsuSceneResult.js";
 
-describe("parseKouetsuMeta", () => {
+describe("parseKouetsuReply: meta_structure", () => {
   it("レンズと指標を保持し、保存する種類の選別は Rust に残す", () => {
     const lenses = [
       { lens_type: "plot_structure", finding: "構成", metrics: { count: 2 } },
       { lens_type: "pacing", severity: "warning", metrics: null },
       { lens_type: "other" },
     ];
-    expect(parseKouetsuMeta(`結果: ${JSON.stringify({ lenses })}`)).toEqual({
+    expect(
+      parseKouetsuReply(
+        "meta_structure",
+        `結果: ${JSON.stringify({ lenses })}`,
+      ),
+    ).toEqual({
       lenses,
     });
   });
 
   it.each([
-    { finding: "A" },
-    { lens_type: "pacing", metrics: [] },
-    { lens_type: "pacing", finding: 1 },
-  ])("レンズの行の型を検査する: %j", (row) => {
-    expect(() => parseKouetsuMeta(JSON.stringify({ lenses: [row] }))).toThrow(
-      "invalid_result",
-    );
+    [{ finding: "A" }, { finding: "A", lens_type: "" }],
+    [{ lens_type: "pacing", metrics: [] }, { lens_type: "pacing" }],
+    [{ lens_type: "pacing", finding: 1 }, { lens_type: "pacing" }],
+  ])("レンズ名を補い、型が違う欄だけを外す: %j", (row, expected) => {
+    const raw = JSON.stringify({ lenses: [row] });
+    expect(parseKouetsuReply("meta_structure", raw)).toEqual({
+      lenses: [expected],
+    });
   });
 });
 

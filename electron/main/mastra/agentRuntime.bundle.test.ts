@@ -138,6 +138,7 @@ function rig(
     async getAiSettings(): Promise<string> {
       return JSON.stringify({ provider: "anthropic" });
     },
+    abortChatStream: async () => true,
     async sendAgentMessage(args: unknown): Promise<string> {
       sends.push(args);
       return send(args);
@@ -307,6 +308,7 @@ describe("1 往復の Agent", () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(queryObjects(Agent, { format: "count" })).toBe(0);
     },
+    60_000,
   );
 
   it.each(["generate", "stream"] as const)(

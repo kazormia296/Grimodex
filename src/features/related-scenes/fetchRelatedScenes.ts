@@ -1,5 +1,5 @@
 import { loadSceneContent } from "@/features/tree/api";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToSavedQueryText } from "@/lib/prosemirror";
 import {
   semanticSearch,
   type SemanticSearchHit,
@@ -78,7 +78,7 @@ export async function fetchRelatedPastScenes(
   if (!projectId || !sceneId) return [];
 
   const json = await loadSceneContent(sceneId).catch(() => "");
-  const body = prosemirrorToText(json ?? "");
+  const body = prosemirrorToSavedQueryText(json ?? "");
   const query = buildSemanticRecallQuery({ userMessage: "", sceneBody: body });
   if (!query.trim()) return [];
 

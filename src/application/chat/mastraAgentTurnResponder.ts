@@ -1,6 +1,9 @@
 import {
+  HOLD_EVENT_STICKIES,
   MASTRA_AGENT_TURN_ANSWER_TEXT_UTF16_MAX,
   RESERVE_REPLY_ROW,
+  type HoldEventStickiesArgs,
+  type MastraAgentTurnScreenRequestName,
   type ReserveReplyRowArgs,
   type MastraAgentTurnAnswerRequest,
   type MastraAgentTurnQuestionPayload,
@@ -72,7 +75,8 @@ function errorResult(
   };
 }
 
-function rowResult(
+/** Main から画面への依頼の返事。成功か失敗の文だけを返す。 */
+function screenResult(
   question: MastraAgentTurnQuestionPayload,
   error: string | undefined,
 ): MastraAgentTurnUiToolResult {
@@ -147,7 +151,9 @@ function isRecordWithUndoId(value: unknown): value is { undoId: string } {
 async function loadHandler(
   name: Exclude<
     MastraAgentTurnQuestionToolName,
-    "apply_ai_tree_plan" | "propose_scene_body" | typeof RESERVE_REPLY_ROW
+    | "apply_ai_tree_plan"
+    | "propose_scene_body"
+    | MastraAgentTurnScreenRequestName
   >,
   askUserContext: AskUserContext,
   scope?: DisplayScope,
@@ -236,7 +242,7 @@ export async function registerMastraAgentTurnResponder(
 
     if (question.toolName === RESERVE_REPLY_ROW) {
       if (!reserveReplyRow)
-        return sendAnswer(question, rowResult(question, "unavailable"));
+        return sendAnswer(question, screenResult(question, "unavailable"));
       let failed: Awaited<ReturnType<ReserveReplyRow>>;
       try {
         failed = await reserveReplyRow(
@@ -246,7 +252,20 @@ export async function registerMastraAgentTurnResponder(
       } catch {
         return sendAnswer(question, "authority-revoked");
       }
-      return sendAnswer(question, rowResult(question, failed?.error));
+      return sendAnswer(question, screenResult(question, failed?.error));
+    }
+
+    if (question.toolName === HOLD_EVENT_STICKIES) {
+      const { eventId } = question.args as unknown as HoldEventStickiesArgs;
+      let error: string | undefined;
+      try {
+        if (!scope) throw new Error("Missing turn scope");
+        const { holdEventStickies } = await import("./mastraWriteCompletion");
+        await holdEventStickies(turnId, scope.projectId, eventId);
+      } catch {
+        error = "the sticky notes of the event could not be kept for undo";
+      }
+      return sendAnswer(question, screenResult(question, error));
     }
 
     const uiOperation = isUiOperationTool(question.toolName);

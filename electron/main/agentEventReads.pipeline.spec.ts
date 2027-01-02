@@ -7,8 +7,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   type Envelope,
   IPC,
+  MASTRA_AGENT_TURN_QUESTION_EVENT,
+  MASTRA_AGENT_WRITE_COMPLETED_EVENT,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
+import { HOLD_EVENT_STICKIES } from "../shared/mastraAgentTurnWire.js";
 
 const mocks = vi.hoisted(() => {
   const target = (id: number) => ({
@@ -87,13 +90,24 @@ const renderer = (specifier: string): Promise<Record<string, any>> =>
 const PROJECT = "default-project";
 let root = "";
 let source = "";
+/** 付箋の保存を、これが終わるまで Main に届けない。 */
+let stickySave: Promise<void> | undefined;
 let restoreNetwork = () => {};
 let backend: Backend | undefined;
 
 function dispatchToMain(channel: string, ...args: unknown[]) {
   const handler = mocks.handlers.get(channel);
   if (!handler) throw new Error(`IPC ハンドラーがありません: ${channel}`);
-  return handler({ sender: mocks.sender }, ...args);
+  const send = () => handler({ sender: mocks.sender }, ...args);
+  return args[0] === "editor_sticky_update" && stickySave
+    ? stickySave.then(send)
+    : send();
+}
+
+/** Main から画面への通知を、preload の受け口に届ける。 */
+function sendToScreen(channel: string, payload: unknown): boolean {
+  mocks.rendererEvents.get(IPC.event)!({}, channel, payload);
+  return true;
 }
 
 async function open(workspace: string): Promise<void> {
@@ -127,6 +141,8 @@ const script: {
   beforeVersion?: () => Promise<unknown>;
 } = { steps: [], sent: [] };
 let serial = 0;
+/** Main が画面に頼んだ事の名前。 */
+const questions: string[] = [];
 /** 承認を始めた回数を見る。 */
 let begin: { mockClear(): void };
 
@@ -224,8 +240,12 @@ beforeAll(async () => {
       ),
     agentAuthorityRequestId: ipc.agentAuthorityRequestId,
     bindWriteCapability: ipc.consumeAndBindAgentAuthorityCapability,
-    sendWriteCompleted: () => true,
-    sendQuestion: () => true,
+    sendWriteCompleted: (_, receipt) =>
+      sendToScreen(MASTRA_AGENT_WRITE_COMPLETED_EVENT, receipt),
+    sendQuestion: (_, question) => {
+      questions.push(question.toolName);
+      return sendToScreen(MASTRA_AGENT_TURN_QUESTION_EVENT, question);
+    },
   });
   ipc.registerIpcRouter(
     backend,
@@ -352,6 +372,15 @@ const legacy: Run = async (steps, tokenBudget = 1_000_000) => {
 const mastra: Run = async (steps, tokenBudget = 1_000_000) => {
   const { turnId, session, reply, n } = await newTurn();
   const { startMastraAgentTurn } = await renderer("@/lib/mastraAgentTurn");
+  const { registerMastraAgentTurnResponder } = await renderer(
+    "@/application/chat/mastraAgentTurnResponder",
+  );
+  const unregister = await registerMastraAgentTurnResponder(
+    turnId,
+    () => undefined,
+    {},
+    { projectId: PROJECT, currentSceneId: null },
+  );
   script.steps = [...steps];
   const outcome = await startMastraAgentTurn({
     turnId,
@@ -396,7 +425,7 @@ const mastra: Run = async (steps, tokenBudget = 1_000_000) => {
         userQuestionLimitMessage: "questions",
       },
     },
-  });
+  }).finally(unregister);
   expect(outcome).toMatchObject({ kind: "completed" });
   return results();
 };
@@ -473,6 +502,42 @@ const otherAi = (id: string, fields: object) => async () => {
   await legacy([[detail(id)], [update(id, fields)]]);
   script.steps = steps;
 };
+const body = (text: string) =>
+  JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+/** 画面の store で、出来事の付箋を置き、直し、並べる。 */
+async function stickies(eventId: string) {
+  const key = { kind: "chronicle-event", id: eventId };
+  const { loadEditorStickies, useEditorStickyStore } = await renderer(
+    "@/features/editor/stickies/editorStickyStore",
+  );
+  const { listEditorStickies } = await renderer(
+    "@/features/editor/stickies/editorStickyApi",
+  );
+  await loadEditorStickies(PROJECT, key);
+  const store = useEditorStickyStore.getState();
+  return {
+    add: async (text: string, fields: object) =>
+      (await store.create(PROJECT, key, { body: body(text), ...fields }))
+        .id as string,
+    edit: (id: string, text: string) =>
+      store.update(id, PROJECT, key, { body: body(text) }),
+    /** 版と時刻は復元で変わるので除く。 */
+    list: async () =>
+      (
+        (await listEditorStickies(PROJECT, key)) as Record<string, unknown>[]
+      ).map(
+        ({
+          version: _version,
+          createdAt: _created,
+          updatedAt: _updated,
+          ...note
+        }) => note,
+      ),
+  };
+}
 const succeeded = (reply: string | undefined) =>
   expect(reply).not.toMatch(/^Error:/);
 
@@ -652,6 +717,64 @@ describe.each([
       expect(replies[1]).toBe(readFirst(id));
       expect(await event(id)).toMatchObject({ note: "別の AI" });
     }
+  });
+
+  it("削除した出来事の付箋を、作者の取り消しで復元する", async () => {
+    const id = await aiEvent();
+    const notes = await stickies(id);
+    const first = await notes.add("付箋の本文", {
+      colorSlot: 2,
+      inlineOffset: 12,
+      blockOffset: 34,
+    });
+    await notes.add("もう 1 枚", { inlineOffset: 5, blockOffset: 6 });
+    const before = await notes.list();
+    expect(before).toHaveLength(2);
+
+    // 画面で保存を待っている変更も控える。削除が始まるまで、保存は届かない。
+    let save!: () => void;
+    stickySave = new Promise((resolve) => {
+      save = resolve;
+    });
+    const saving = notes.edit(first, "直した本文");
+    questions.length = 0;
+    const replies = await run([
+      [detail(id)],
+      {
+        before: () => {
+          const release = () => setTimeout(save, 50);
+          if (!asksAuthor) release();
+          else
+            void vi
+              .waitFor(() => expect(questions).toHaveLength(1), 30_000)
+              .then(release, release);
+        },
+        calls: [remove(id)],
+      },
+    ]).finally(() => {
+      save();
+      stickySave = undefined;
+    });
+    await saving;
+    expect(questions).toEqual(asksAuthor ? [HOLD_EVENT_STICKIES] : []);
+    succeeded(replies[1]);
+    expect(await event(id)).toBeNull();
+    expect(await notes.list()).toEqual([]);
+
+    const expected = before.map((note) =>
+      note.id === first ? { ...note, body: body("直した本文") } : note,
+    );
+    const { useGlobalHistoryStore: history } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    await history.getState().undo();
+    expect(await event(id)).not.toBeNull();
+    expect(await notes.list()).toEqual(expected);
+
+    await history.getState().redo();
+    expect(await event(id)).toBeNull();
+    await history.getState().undo();
+    expect(await notes.list()).toEqual(expected);
   });
 
   it("上限で切れた詳細は、全部を読んだ事にしない", async () => {
