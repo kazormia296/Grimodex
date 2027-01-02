@@ -347,6 +347,12 @@ async function boot({
 }
 
 describe("index.ts の Mastra turn owner", () => {
+  it("承認の切り出しは製品で開かず、組み立てからも指定しない", async () => {
+    const h = await boot();
+    expect(h.owners.DETACHED_APPROVAL_OPEN).toBe(false);
+    expect(h.options.detachedApprovalOpen).toBeUndefined();
+  });
+
   it("同じ起動情報と閉じた門を loader、owner、IPC で共有し、計画の道具を渡さない", async () => {
     const h = await boot();
     expect(h.gate.MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN).toBe(false);

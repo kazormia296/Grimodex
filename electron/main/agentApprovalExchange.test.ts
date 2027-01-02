@@ -202,6 +202,43 @@ function makeFixture(
   };
 }
 
+it.each([true, false])(
+  "回答後の列待ちは切り出しだけ。受付時刻は動かさない: %s",
+  async (detached) => {
+    let now = 0;
+    const f = makeFixture({ now: () => now });
+    if (detached) f.port.createRunningRun("run-1", "run-1", "mastra");
+    await f.appendToolCall();
+    const beforeApproval = vi.fn(async () => {
+      expect(f.dependencies.readTarget).toHaveBeenCalledOnce();
+      expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+      now += 40_000;
+    });
+    const completion = f.exchange.request({
+      ...f.request,
+      run: {
+        ...f.request.run,
+        ...(detached && { detached: true }),
+        recordDetachedApprovalFailure: vi.fn(),
+        beforeApproval,
+      },
+    });
+    await f.pendingEntered;
+    expect(beforeApproval).not.toHaveBeenCalled();
+    expect(
+      f.exchange.resolve({
+        interactionId: f.pendingInfo!.interactionId,
+        senderId: f.request.senderId,
+        projectId: f.request.projectId,
+        decision: "approved",
+      }),
+    ).toBe("accepted");
+    await expect(completion).resolves.toMatchObject({ kind: "approved" });
+    expect(beforeApproval).toHaveBeenCalledTimes(detached ? 1 : 0);
+    expect(f.activationTtls).toEqual([detached ? 20_000 : 60_000]);
+  },
+);
+
 async function participantApproval() {
   const sqlite = new DatabaseSync(":memory:");
   onTestFinished(() => sqlite.close());
