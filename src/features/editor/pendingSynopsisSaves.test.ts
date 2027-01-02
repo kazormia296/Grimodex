@@ -891,7 +891,9 @@ describe("選んだ文で置き換える前に、持ち主が持つ自分の入�
   const chosen = { value: "選んだ文" };
 
   /** 持ち主 F の「甲」が保存できず、別の欄（G）の「乙」の保存で、F の保留に移った状態を作る。 */
-  async function holdOwnFailure(persistOwn: ReturnType<typeof vi.fn>) {
+  async function holdOwnFailure(
+    persistOwn: Parameters<typeof schedulePendingSynopsisSave>[0]["persist"],
+  ) {
     const owner = Symbol("F");
     schedulePendingSynopsisSave({
       key,
