@@ -372,19 +372,63 @@ export function hasPendingOrFailedAutoSaveForEntity(
     ...activeAutoSaves.keys(),
     ...retiringAutoSaves.keys(),
   ]);
-  return [...instances].some((autoSave) => {
-    let key: DocumentKey | null;
-    try {
-      key = autoSaveDocumentKeyProviders.get(autoSave)?.() ?? null;
-    } catch {
-      return false;
-    }
-    return (
-      key?.kind === kind &&
-      documentIdFromKey(key) === documentId &&
-      (autoSavePendingWorkChecks.get(autoSave)?.() ?? true)
-    );
-  });
+  return [...instances].some((autoSave) =>
+    ownsUnsavedEntityWork(autoSave, kind, documentId),
+  );
+}
+
+/** 上と同じ判定を、開いている画面だけで行う。閉じた画面に残る下書きは数えない。 */
+export function hasUnsavedOpenEditorForEntity(
+  kind: DocumentKey["kind"],
+  documentId: string,
+): boolean {
+  return [...activeAutoSaves.keys()].some(
+    (autoSave) =>
+      !retiringAutoSaves.has(autoSave) &&
+      ownsUnsavedEntityWork(autoSave, kind, documentId),
+  );
+}
+
+/**
+ * 閉じた画面に残るこの項目の下書きを、選ばれるまで保存しない状態で持つ。
+ * 項目を消して入れ直した後に、下書きがその本文へ黙って書かれないため。
+ * 走っている途中の保存は止まらないので、その終わりを返す。
+ */
+export function pauseClosedDraftsForEntity(
+  kind: DocumentKey["kind"],
+  documentId: string,
+): Promise<void> {
+  const drafts = [...retiringAutoSaves.keys()].filter((autoSave) =>
+    autoSaveTargetsEntity(autoSave, kind, documentId),
+  );
+  for (const draft of drafts) draft.pause();
+  return Promise.allSettled(drafts.map((draft) => draft.flush())).then(
+    () => undefined,
+  );
+}
+
+function autoSaveTargetsEntity(
+  autoSave: AutoSave,
+  kind: DocumentKey["kind"],
+  documentId: string,
+): boolean {
+  try {
+    const key = autoSaveDocumentKeyProviders.get(autoSave)?.() ?? null;
+    return key?.kind === kind && documentIdFromKey(key) === documentId;
+  } catch {
+    return false;
+  }
+}
+
+function ownsUnsavedEntityWork(
+  autoSave: AutoSave,
+  kind: DocumentKey["kind"],
+  documentId: string,
+): boolean {
+  return (
+    autoSaveTargetsEntity(autoSave, kind, documentId) &&
+    (autoSavePendingWorkChecks.get(autoSave)?.() ?? true)
+  );
 }
 
 /**
