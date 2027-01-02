@@ -827,6 +827,85 @@ describe("runAgentLoop — 窓の超過", () => {
 });
 
 // ── dispatch 宣言ゲート (security review F-2) ────────────────────────────────
+describe("runAgentLoop — 引数を読めなかった呼び出し", () => {
+  const MESSAGE =
+    "The tool input must be an object. Send a JSON object with fields from the tool schema.";
+  const call = (id: string, name: string, unreadable = false) => ({
+    type: "tool_use" as const,
+    id,
+    name,
+    input: {},
+    ...(unreadable ? { inputUnreadable: true as const } : {}),
+  });
+
+  it.each(["search_codex", "update_event", "ask_user"])(
+    "%s を空の引数で実行せず、読める呼び出しと、直して送り直した呼び出しだけを実行する",
+    async (name) => {
+      const sendToLLM = vi
+        .fn<AgentLoopOptions["sendToLLM"]>()
+        .mockResolvedValueOnce({
+          blocks: [call("bad", name, true), call("good", name)],
+          stopReason: "tool_use",
+        })
+        .mockResolvedValueOnce({
+          blocks: [call("fixed", name)],
+          stopReason: "tool_use",
+        })
+        .mockResolvedValueOnce(endResponse());
+      const executeTool = vi.fn<AgentLoopOptions["executeTool"]>(
+        async (toolName, toolCallId) =>
+          toolResult({ name: toolName, toolCallId }),
+      );
+      const res = await runAgentLoop(
+        baseOptions({ tools: [tool(name)], sendToLLM, executeTool }),
+      );
+      expect(executeTool.mock.calls.map(([, id]) => id)).toEqual([
+        "good",
+        "fixed",
+      ]);
+      expect(res.toolCallRecords.map((r) => r.resultSummary)).toEqual([
+        MESSAGE,
+        "ok",
+        "ok",
+      ]);
+      const next = sendToLLM.mock.calls[1]![0];
+      expect(
+        next.filter((message) => message.role === "tool_result"),
+      ).toMatchObject([
+        { toolUseId: "bad", content: `Error: ${MESSAGE}`, isError: true },
+        { toolUseId: "good" },
+        { toolUseId: "fixed" },
+      ]);
+      // 印は、次の送信にも道具の記録にも残さない。
+      expect(JSON.stringify([next, res])).not.toContain("inputUnreadable");
+    },
+  );
+
+  it.each(["length", "content_filter", "error"])(
+    "途中で切れた応答（%s）の道具は 1 つも実行しない",
+    async (stopReason) => {
+      const executeTool = vi.fn(async () => toolResult());
+      const sendToLLM = vi.fn(async () => ({
+        blocks: [
+          { type: "text" as const, content: "途中の本文" },
+          call("closed", "search_codex"),
+          call("cut", "search_codex", true),
+        ],
+        stopReason: stopReason as AgentLLMResponse["stopReason"],
+      }));
+      const res = await runAgentLoop(baseOptions({ sendToLLM, executeTool }));
+      expect(executeTool).not.toHaveBeenCalled();
+      expect(sendToLLM).toHaveBeenCalledOnce();
+      expect(res).toMatchObject({
+        finalText: "途中の本文",
+        outputTruncated: stopReason === "length",
+        endedEarly: true,
+        toolCallRecords: [],
+      });
+    },
+  );
+});
+
 describe("runAgentLoop — declared-tools dispatch gate", () => {
   // 実際の脅威を直接固定: get_scene は EXECUTORS に存在する実ツールだが、
   // このターンで宣言していなければ実行されてはならない（未実装名だと既存の

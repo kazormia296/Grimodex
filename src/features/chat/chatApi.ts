@@ -1,5 +1,4 @@
 import { replaceChatSystem, type ChatSendContext } from "./chatSendContext";
-import type { AiAuditJsonObject } from "@/features/ai-audit/types";
 import { db } from "@/db/client";
 import {
   chatSessions,
@@ -156,6 +155,7 @@ import type {
 } from "./agent/agentTypes";
 import type { ThinkingParams } from "./agent/modelLimits";
 import {
+  auditedAgentResponse,
   toChatMessageResult,
   type ChatMessageResult,
 } from "./chatMessageResult";
@@ -230,7 +230,7 @@ export async function sendAgentMessage(
       );
       if (typeof response === "symbol") return response;
       await auditRuntime.completeAiAuditExecution(audit, {
-        response: response as unknown as AiAuditJsonObject,
+        response: auditedAgentResponse(response),
         usage: {
           inputTokens: response.inputTokens ?? null,
           outputTokens: response.outputTokens ?? null,

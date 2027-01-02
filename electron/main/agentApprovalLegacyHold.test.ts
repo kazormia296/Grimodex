@@ -429,6 +429,7 @@ describe("legacy approval hold", () => {
             { ...protectedCall("bad-input"), input: [] },
             { ...protectedCall("class-instance"), input: new Date(0) },
             protectedCall(""),
+            { ...protectedCall("unreadable"), inputUnreadable: true },
           ],
         },
       },

@@ -103,6 +103,7 @@ beforeEach(() => {
 });
 
 describe("createEventTool", () => {
+  // 引数の欄が空・null で届いた呼び出しも {} になる。必須の引数が無いので、ここで断る。
   it("title 必須", async () => {
     const r = await createEventTool({});
     expect(r.error).toBe("title is required");

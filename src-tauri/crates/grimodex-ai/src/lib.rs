@@ -3292,6 +3292,14 @@ pub enum ResponseBlock {
         id: String,
         name: String,
         input: serde_json::Value,
+        /// 提供元が返した引数を object として読めなかった。`input` は空の object で、実行してはいけない。
+        /// 読めた時は key ごと出さない。
+        #[serde(
+            rename = "inputUnreadable",
+            default,
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        input_unreadable: bool,
     },
     Thinking {
         content: String,
@@ -3453,7 +3461,12 @@ fn parse_anthropic_response(result: &serde_json::Value) -> anyhow::Result<ChatRe
                     let id = block["id"].as_str().unwrap_or("").to_string();
                     let name = block["name"].as_str().unwrap_or("").to_string();
                     let input = block["input"].clone();
-                    blocks.push(ResponseBlock::ToolUse { id, name, input });
+                    blocks.push(ResponseBlock::ToolUse {
+                        id,
+                        name,
+                        input,
+                        input_unreadable: false,
+                    });
                 }
                 Some("thinking") => {
                     let content = block["thinking"].as_str().unwrap_or("").to_string();
@@ -3524,6 +3537,7 @@ struct HermesToolCall {
     id: String,
     name: String,
     input: serde_json::Value,
+    input_unreadable: bool,
 }
 
 /// `<tag>…</tag>` ブロックをすべて除去。閉じタグ無しは以降を打ち切り
@@ -3574,16 +3588,24 @@ fn strip_hermes_tool_blocks(text: &str) -> String {
     collapse_blank_lines(&stripped).trim().to_string()
 }
 
-/// `arguments` / `input` を object へ正規化 (object も stringified JSON も許容)。
-fn coerce_args(raw: &serde_json::Value) -> serde_json::Value {
-    let empty = || serde_json::Value::Object(Default::default());
-    match raw {
-        serde_json::Value::Object(_) => raw.clone(),
-        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
-            .ok()
-            .filter(|v| v.is_object())
-            .unwrap_or_else(empty),
-        _ => empty(),
+/// ツール呼び出しの引数を読む (object も stringified JSON も許容)。
+/// 無い・空・null は「引数なし」で空の object。object として読めない物は (空の object, true) を返し、
+/// 呼び手が実行を断れるようにする (黙って空の引数で実行しない)。
+pub(crate) fn read_tool_args(raw: &serde_json::Value) -> (serde_json::Value, bool) {
+    use serde_json::Value;
+    let empty = |unreadable| (Value::Object(Default::default()), unreadable);
+    let parsed = match raw {
+        Value::String(s) if s.trim().is_empty() => Value::Null,
+        Value::String(s) => match serde_json::from_str(s) {
+            Ok(value) => value,
+            Err(_) => return empty(true),
+        },
+        other => other.clone(),
+    };
+    match parsed {
+        Value::Object(_) => (parsed, false),
+        Value::Null => empty(false),
+        _ => empty(true),
     }
 }
 
@@ -3622,10 +3644,12 @@ fn parse_hermes_tool_calls(content: &str, allowed: &[String]) -> (String, Vec<He
         } else {
             &obj["input"]
         };
+        let (input, input_unreadable) = read_tool_args(raw_args);
         calls.push(HermesToolCall {
             id: format!("hermes-{}", calls.len()),
             name: name.to_string(),
-            input: coerce_args(raw_args),
+            input,
+            input_unreadable,
         });
     }
     (stripped, calls)
@@ -3783,11 +3807,13 @@ fn parse_openai_response(
     opts: &ParseOpenAIOptions,
 ) -> anyhow::Result<ChatResponse> {
     let choice = &result["choices"][0];
-    let finish_reason = choice["finish_reason"].as_str().unwrap_or("stop");
-    let mut stop_reason = if finish_reason == "tool_calls" {
-        "tool_use"
-    } else {
-        "end_turn"
+    // 途中で切れた応答（length／content_filter）と、提供元が失敗した応答（error）は、そのまま伝える。
+    // 呼び手は tool_use の時だけ道具を実行するので、これらの応答の native の tool_calls は 1 つも実行しない
+    // （引数が届く前に切れた呼び出しは、引数なしの呼び出しと見分けられない）。
+    let mut stop_reason = match choice["finish_reason"].as_str() {
+        Some("tool_calls") => "tool_use",
+        Some(cut @ ("length" | "content_filter" | "error")) => cut,
+        _ => "end_turn",
     }
     .to_string();
 
@@ -3849,15 +3875,18 @@ fn parse_openai_response(
             {
                 continue;
             }
-            let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
-            let input: serde_json::Value = serde_json::from_str(args_str)
-                .unwrap_or(serde_json::Value::Object(Default::default()));
-            blocks.push(ResponseBlock::ToolUse { id, name, input });
+            let (input, input_unreadable) = read_tool_args(&tc["function"]["arguments"]);
+            blocks.push(ResponseBlock::ToolUse {
+                id,
+                name,
+                input,
+                input_unreadable,
+            });
             native_tool_uses += 1;
         }
         // 全 tool_call が drop され ToolUse が 0 になったら、tool_use 昇格を取り消す
         // (finish_reason="tool_calls" 由来の stop_reason="tool_use" を end_turn に戻す)。
-        if native_tool_uses == 0 {
+        if native_tool_uses == 0 && stop_reason == "tool_use" {
             stop_reason = "end_turn".to_string();
         }
     } else if opts.resolved_protocol == ResolvedToolProtocol::Hermes {
@@ -3865,14 +3894,18 @@ fn parse_openai_response(
         if !stripped.is_empty() {
             blocks.push(ResponseBlock::Text { content: stripped });
         }
-        if !calls.is_empty() {
+        // 提供元が失敗した応答は、本文のツール呼び出しも実行しない。
+        if !calls.is_empty() && stop_reason != "error" {
             // finish_reason が "stop" でも、本文ツール呼び出しがあれば tool_use 扱い。
+            // 途中で切れた応答も同じ：閉じタグまで届いた呼び出しは引数も全部届いているので実行する
+            // （native と違い、届いたかどうかを閉じタグで見分けられる）。
             stop_reason = "tool_use".to_string();
             for c in calls {
                 blocks.push(ResponseBlock::ToolUse {
                     id: c.id,
                     name: c.name,
                     input: c.input,
+                    input_unreadable: c.input_unreadable,
                 });
             }
         }
@@ -7611,9 +7644,9 @@ mod tests {
         resp.blocks
             .iter()
             .filter_map(|b| match b {
-                ResponseBlock::ToolUse { id, name, input } => {
-                    Some((id.clone(), name.clone(), input.clone()))
-                }
+                ResponseBlock::ToolUse {
+                    id, name, input, ..
+                } => Some((id.clone(), name.clone(), input.clone())),
                 _ => None,
             })
             .collect()
@@ -7848,6 +7881,156 @@ mod tests {
         assert_eq!(tus.len(), 1);
         assert_eq!(tus[0].1, "search_codex");
         assert_eq!(resp.stop_reason, "tool_use");
+    }
+
+    /// 道具を 1 件呼ぶ応答。`arguments` は提供元が返した形のまま渡す。
+    fn native_call_json(finish_reason: &str, arguments: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "choices": [{
+                "finish_reason": finish_reason,
+                "message": {
+                    "content": "途中の本文",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": { "name": "search_codex", "arguments": arguments }
+                    }]
+                }
+            }],
+            "usage": {}
+        })
+    }
+
+    /// renderer と main に渡る形で見る。
+    fn wire(resp: &ChatResponse) -> serde_json::Value {
+        serde_json::to_value(resp).unwrap()
+    }
+
+    #[test]
+    fn openai_finish_reason_keeps_cut_and_failed_endings() {
+        for (finish_reason, expected) in [
+            ("length", "length"),
+            ("content_filter", "content_filter"),
+            ("error", "error"),
+            ("stop", "end_turn"),
+            ("function_call", "end_turn"),
+        ] {
+            let json = serde_json::json!({
+                "choices": [{
+                    "finish_reason": finish_reason,
+                    "message": { "content": "途中の本文" }
+                }],
+                "usage": {}
+            });
+            let resp = parse_openai_response(&json, &ParseOpenAIOptions::default()).unwrap();
+            assert_eq!(resp.stop_reason, expected, "{finish_reason}");
+            assert_eq!(collect_text(&resp), "途中の本文");
+        }
+    }
+
+    #[test]
+    fn openai_cut_reply_never_asks_to_run_native_tools() {
+        for reason in ["length", "content_filter", "error"] {
+            for block_mutating in [false, true] {
+                for arguments in ["{\"query\":\"a\"}", "{\"query\":\"a"] {
+                    let json = native_call_json(reason, serde_json::json!(arguments));
+                    let resp = parse_openai_response(&json, &native_opts(block_mutating)).unwrap();
+                    assert_eq!(resp.stop_reason, reason);
+                }
+            }
+            // 低信頼で全部落とした時も、切れた印を残す。
+            let mut json = native_tool_calls_json(&[("c1", "create_event")]);
+            json["choices"][0]["finish_reason"] = serde_json::json!(reason);
+            let resp = parse_openai_response(&json, &native_opts(true)).unwrap();
+            assert_eq!(resp.stop_reason, reason);
+        }
+    }
+
+    #[test]
+    fn hermes_cut_reply_runs_only_closed_calls() {
+        let closed =
+            "<tool_call>{\"name\":\"search_codex\",\"arguments\":{\"query\":\"a\"}}</tool_call>";
+        let open = "<tool_call>{\"name\":\"search_codex\",\"argum";
+        for (finish_reason, content, stop_reason, calls) in [
+            ("length", format!("本文\n{open}"), "length", 0),
+            ("length", format!("{closed}\n{open}"), "tool_use", 1),
+            // 提供元が失敗した応答は、閉じた呼び出しも実行しない。
+            ("error", format!("本文\n{closed}"), "error", 0),
+        ] {
+            let json = serde_json::json!({
+                "choices": [{ "finish_reason": finish_reason, "message": { "content": content } }],
+                "usage": {}
+            });
+            let resp = parse_openai_response(&json, &hermes_opts(&["search_codex"])).unwrap();
+            assert_eq!(resp.stop_reason, stop_reason);
+            assert_eq!(collect_tool_uses(&resp).len(), calls);
+        }
+    }
+
+    #[test]
+    fn native_tool_arguments_separate_empty_from_unreadable() {
+        let object = serde_json::json!({ "query": "a" });
+        for (arguments, input, unreadable) in [
+            (
+                serde_json::json!("{\"query\":\"a\"}"),
+                object.clone(),
+                false,
+            ),
+            (object.clone(), object.clone(), false),
+            (serde_json::json!("{}"), serde_json::json!({}), false),
+            (serde_json::json!(""), serde_json::json!({}), false),
+            (serde_json::json!("null"), serde_json::json!({}), false),
+            (serde_json::Value::Null, serde_json::json!({}), false),
+            (
+                serde_json::json!("{\"query\":\"a"),
+                serde_json::json!({}),
+                true,
+            ),
+            (serde_json::json!("[1]"), serde_json::json!({}), true),
+            (serde_json::json!("\"a\""), serde_json::json!({}), true),
+            (serde_json::json!([1]), serde_json::json!({}), true),
+        ] {
+            let json = native_call_json("tool_calls", arguments.clone());
+            let resp = wire(&parse_openai_response(&json, &native_opts(false)).unwrap());
+            let call = &resp["blocks"][1];
+            assert_eq!(resp["stopReason"], "tool_use", "{arguments}");
+            assert_eq!(call["input"], input, "{arguments}");
+            // 読めた呼び出しには、鍵ごと出さない。
+            let mark = unreadable.then_some(serde_json::json!(true));
+            assert_eq!(call.get("inputUnreadable"), mark.as_ref(), "{arguments}");
+        }
+    }
+
+    #[test]
+    fn hermes_tool_arguments_separate_empty_from_unreadable() {
+        for (body, input, unreadable) in [
+            (
+                r#""arguments":{"query":"a"}"#,
+                serde_json::json!({ "query": "a" }),
+                false,
+            ),
+            (
+                r#""arguments":"{\"query\":\"a\"}""#,
+                serde_json::json!({ "query": "a" }),
+                false,
+            ),
+            (r#""arguments":{}"#, serde_json::json!({}), false),
+            (r#""note":1"#, serde_json::json!({}), false),
+            (r#""arguments":"{\"query\":""#, serde_json::json!({}), true),
+            (r#""arguments":[1]"#, serde_json::json!({}), true),
+        ] {
+            let content = format!(r#"<tool_call>{{"name":"search_codex",{body}}}</tool_call>"#);
+            let json = serde_json::json!({
+                "choices": [{ "finish_reason": "stop", "message": { "content": content } }],
+                "usage": {}
+            });
+            let resp =
+                wire(&parse_openai_response(&json, &hermes_opts(&["search_codex"])).unwrap());
+            let call = &resp["blocks"][0];
+            assert_eq!(call["input"], input, "{body}");
+            let mark = unreadable.then_some(serde_json::json!(true));
+            assert_eq!(call.get("inputUnreadable"), mark.as_ref(), "{body}");
+        }
     }
 
     #[test]
