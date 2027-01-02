@@ -201,10 +201,7 @@ export declare class Backend {
    * IPC and contains no user data.
    */
   getNativeBuildCapabilities(): Promise<string>
-  /**
-   * 常時exportするライセンス状態IPC。feature無効buildでは共有crateが
-   * exact disabled DTOを返し、license.jsonには一切触れない。
-   */
+  /** 認証無効時も、お礼の表示用に端末の認証記録の有無だけを読み取る。 */
   getLicenseState(): Promise<string>
   /** Polar activate → atomic license.json更新。HTTP await中にfile lockは保持しない。 */
   activateLicense(key: string): Promise<string>

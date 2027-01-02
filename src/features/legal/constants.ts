@@ -5,4 +5,4 @@
  * ユーザーの権利・義務に実質的な影響を及ぼす改訂時、ユーザーに再同意を
  * 求める（規約 §7.3 に基づく）。
  */
-export const EULA_VERSION = "2.0";
+export const EULA_VERSION = "2.1";

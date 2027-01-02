@@ -1452,7 +1452,6 @@
         "description": "Not a terms document — words from the developer (Japanese only)"
       },
       "licensingEnabled": "Licensing enabled",
-      "licensingDisabled": "No licensing (beta)",
       "npmPackages": "npm Packages",
       "rustCrates": "Rust Crates"
     },
@@ -5950,6 +5949,7 @@
   "license": {
     "writeBlocked": "Editing is locked without a valid license (reading, search, and export remain available)",
     "settings": {
+      "betaThanks": "Thank you for helping us beta test Grimodex.",
       "statusLabel": "License status",
       "status": {
         "trial": "Trial — {{days}} days left (only days you write count)",

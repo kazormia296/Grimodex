@@ -429,7 +429,7 @@ jobs:
           APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
         run: printf '%s' "$APPLE_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/authkey.p8"
 
-      - name: Build licensed native runtime and MCP sidecar
+      - name: Build freeware native runtime and MCP sidecar
         run: pnpm electron:native:release
 
       - name: Electron unit tests

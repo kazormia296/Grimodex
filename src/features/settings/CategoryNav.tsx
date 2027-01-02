@@ -2,7 +2,11 @@ import { useId } from "react";
 import { motion } from "motion/react";
 import { DURATIONS, EASINGS, useReducedMotion } from "@/lib/animation";
 import { cn } from "@/lib/utils";
-import { SETTINGS_CATEGORIES, type SettingsCategory } from "./types";
+import {
+  licenseCategoryMode,
+  SETTINGS_CATEGORIES,
+  type SettingsCategory,
+} from "./types";
 import { useLicenseStore } from "@/features/license/store";
 import { UpdateDot } from "@/features/updater/UpdateDot";
 
@@ -26,10 +30,9 @@ export function CategoryNav({
 }: CategoryNavProps) {
   const navId = useId();
   const reduced = useReducedMotion();
-  // licensing 無効ビルド (ベータ) では License カテゴリを出さない (設計書 §9.1)。
-  const licensingEnabled = useLicenseStore((s) => s.licensingEnabled);
+  const licenseMode = useLicenseStore(licenseCategoryMode);
   const categories = SETTINGS_CATEGORIES.filter(
-    ({ id }) => id !== "license" || licensingEnabled,
+    ({ id }) => id !== "license" || licenseMode !== null,
   );
   return (
     <nav

@@ -152,7 +152,7 @@ test("uses non-open-source metadata for first-party JavaScript and Rust packages
   assert.match(archPackage, /\/usr\/share\/licenses\/\$\{pkgname\}\/LICENSE/);
 });
 
-test("bundles the proprietary notice and forces Terms v2.0 re-consent", async () => {
+test("bundles the proprietary notice and forces Terms v2.1 re-consent", async () => {
   const [builder, constants, termsJa, termsEn, about] = await Promise.all([
     read("electron-builder.yml"),
     read("src/features/legal/constants.ts"),
@@ -167,11 +167,11 @@ test("bundles the proprietary notice and forces Terms v2.0 re-consent", async ()
       new RegExp(`^  - ${bundledFile.replace(".", "\\.")}$`, "m"),
     );
   }
-  assert.match(constants, /EULA_VERSION = "2\.0"/);
-  assert.match(termsJa, /バージョン: v2\.0/);
+  assert.match(constants, /EULA_VERSION = "2\.1"/);
+  assert.match(termsJa, /バージョン: v2\.1/);
   assert.match(termsJa, /第一者ソースコードはプロプライエタリ/);
   assert.match(termsJa, /公式 Grimodex バイナリ/);
-  assert.match(termsEn, /Version: v2\.0/);
+  assert.match(termsEn, /Version: v2\.1/);
   assert.match(
     termsEn,
     /first-party source code of the Software is proprietary/,
