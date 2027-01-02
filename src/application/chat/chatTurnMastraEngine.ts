@@ -227,7 +227,8 @@ function shouldUse(input: EligibilityInput): boolean {
     input.gateClosedObserved ||
     input.pendingStart ||
     input.hasAttachments ||
-    input.toolProtocol === "hermes" ||
+    (input.toolProtocol === "hermes" &&
+      (!MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN || input.agentOff)) ||
     (input.publicWebSearch && input.tools.length > 0)
   ) {
     return false;

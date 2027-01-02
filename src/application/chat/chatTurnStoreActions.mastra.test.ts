@@ -381,6 +381,18 @@ describe("Mastra renderer turn admission", () => {
     expect(shouldUse({ ...input, agentOff: true, tools: [] })).toBe(base);
   });
 
+  it("門が開いても Agent オフと native 専用の提供元では Hermes を断る", () => {
+    mastraMocks.agentOffOpen = true;
+    onTestFinished(() => {
+      mastraMocks.agentOffOpen = false;
+    });
+    const input = { ...eligibility, toolProtocol: "hermes" };
+    const { shouldUse } = chatTurnMastraEngine;
+    expect(shouldUse({ ...input, agentOff: true, tools: [] })).toBe(false);
+    expect(shouldUse({ ...input, provider: "ollama" })).toBe(false);
+    expect(shouldUse({ ...input, gateClosedObserved: true })).toBe(false);
+  });
+
   it("門が閉じた後は指定先だけある openai-compatible も従来経路へ回す", () => {
     expect(
       chatTurnMastraEngine.shouldUse({
@@ -3500,6 +3512,43 @@ describe("Mastra の道具だけの返答の保存", () => {
     expect(useChatStore.getState().error).toBe(
       i18next.t("aiVisibility.unconfirmed"),
     );
+  });
+
+  it.each(["閉", "開"])("門が%sの時の Hermes の送信先", async (gate) => {
+    mastraMocks.agentOffOpen = gate === "開";
+    onTestFinished(() => {
+      mastraMocks.agentOffOpen = false;
+    });
+    useAiSettingsStore.setState({
+      settings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "openrouter",
+        model: "test-hermes",
+        toolProtocolMode: "hermes",
+      },
+    });
+    await send();
+    if (gate === "閉") {
+      expect(mastraMocks.start).not.toHaveBeenCalled();
+      expect(legacy.runAgentLoop).toHaveBeenCalledOnce();
+      expect(
+        vi.mocked(legacy.runAgentLoop).mock.calls[0]![0].messages.at(-1),
+      ).toMatchObject({ role: "user", content: "first" });
+      return;
+    }
+    expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+    expect(mastraMocks.start).toHaveBeenCalledOnce();
+    const request = mastraMocks.start.mock.calls[0]![0];
+    expect(request.route).toMatchObject({
+      provider: "openrouter",
+      resolvedToolProtocol: "hermes",
+    });
+    expect(
+      parseMastraAgentTurnStartRequest({
+        ...request,
+        writerSessionId: "writer",
+      }),
+    ).toMatchObject({ ok: true });
   });
 
   it.each([
