@@ -2602,7 +2602,7 @@ async function applyExternalContent(
     }),
   );
   assertMountAuthorityCurrent(isCurrent);
-  await updateNode(nodeId, {
+  const touched = await updateNode(nodeId, {
     sourceMtime: sourceMtime ?? new Date().toISOString(),
   });
   assertMountAuthorityCurrent(isCurrent);
@@ -2655,7 +2655,8 @@ async function applyExternalContent(
     sceneId: nodeId,
     docJsonStr: pmJson,
     sceneVersion: contentVersion,
-    sceneUpdatedAt: contentUpdatedAt,
+    // ファイルの時刻の書込みで進んだ後の値。走査はこの版のままの時だけ書く。
+    sceneUpdatedAt: touched?.updatedAt ?? contentUpdatedAt,
   });
   const chatState = useChatStore.getState();
   if (chatState.activeSceneId === nodeId) {

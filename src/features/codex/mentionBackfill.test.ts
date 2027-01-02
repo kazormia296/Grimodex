@@ -130,7 +130,7 @@ beforeEach(() => {
     .mockImplementation(async (_id, _body, _entries, assertCanWrite) => {
       assertCanWrite?.();
     });
-  writeMarkers.mockReset().mockResolvedValue(undefined);
+  writeMarkers.mockReset().mockResolvedValue(true);
 });
 
 afterEach(() => {
@@ -187,6 +187,7 @@ it.each(["作成", "open", "明示"])(
     writeMarkers.mockImplementation(async (_, fingerprint) => {
       if (fingerprint === JSON.stringify(entries))
         readMissing.mockResolvedValue([]);
+      return true;
     });
     if (kind === "作成") await fireReservation();
     const run =
