@@ -22,6 +22,8 @@ const QUOTE: &str = "private quote";
 const TITLE: &str = "private title";
 const PLOT: &str = "plot-thread";
 const FORESHADOW: &str = "foreshadow";
+const MARK: &str = "foreshadowOperationKind";
+const CREATE: &str = "foreshadow.aggregate.create@1";
 const NOW: &str = "2026-08-19T00:00:01.000Z";
 const UNKNOWN_NODE_CONTENT: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"private quote"},{"type":"customInline"}]},{"type":"sceneBeat","content":[{"type":"text","text":"beat"}]}]}"#;
 
@@ -251,8 +253,72 @@ fn saves_closed_reviews_and_preserves_inference_ids_in_order() {
         assert_eq!(saved["originKind"], "enveloped");
         let (body, envelope) = stored(&db, &saved);
         assert_eq!(body, input.proposals[0].payload_json);
+        if domain == FORESHADOW {
+            env(&mut input)[MARK] = json!(CREATE);
+        }
         assert_eq!(&envelope, with_empty_scene_digests(env(&mut input)));
         assert_eq!(counts(&db)[3], 2);
+    }
+}
+
+#[test]
+fn foreshadow_mark_is_sealed_before_approval_and_preserved_on_inheritance() {
+    let db = database(FORESHADOW);
+    let mut input = set(FORESHADOW);
+    input.proposals[0].payload_json["links"] = json!([]);
+    let saved = save(&db, input).unwrap();
+    let (body, envelope) = stored(&db, &saved);
+    assert_eq!(envelope[MARK], CREATE);
+    assert_eq!(
+        saved["reconciliationEnvelopeDigest"],
+        grimodex_core::canonical_json_digest(&envelope).unwrap()
+    );
+    decide(&db, &saved, true, "approved").unwrap();
+    let revised = nx::narrative_extraction_append_revision(&db, edit(&saved, body)).unwrap();
+    assert_eq!(stored(&db, &revised).1, envelope);
+    assert_eq!(
+        revised["reconciliationEnvelopeDigest"],
+        saved["reconciliationEnvelopeDigest"]
+    );
+}
+
+#[test]
+fn foreshadow_mark_is_not_added_to_sealed_seeds_or_replacement_revisions() {
+    let db = database(FORESHADOW);
+    let mut input = set(FORESHADOW);
+    let raw = env(&mut input).clone();
+    let previous = with_empty_scene_digests(env(&mut input)).clone();
+    let saved = save(&db, input).unwrap();
+    let mut next = edit(&saved, foreshadow());
+    next.inherit_reconciliation_envelope = None;
+    next.reconciliation_envelope = Some(raw);
+    let mut marked = next.clone();
+    marked.reconciliation_envelope.as_mut().unwrap()[MARK] = json!(CREATE);
+    reject(&db, ENV, || {
+        nx::narrative_extraction_append_revision(&db, marked)
+    });
+    let revised = nx::narrative_extraction_append_revision(&db, next).unwrap();
+    for revision in [&saved, &revised] {
+        assert_eq!(stored(&db, revision).1, previous);
+        assert_eq!(
+            revision["reconciliationEnvelopeDigest"],
+            "sha256:65241ec6d9d7498d28b552235a28df9213b56e81e4cd93bcf8908f4d7f848104"
+        );
+    }
+}
+
+#[test]
+fn foreshadow_mark_rejects_other_values_types_and_review_kinds() {
+    for (domain, value) in [
+        (FORESHADOW, json!("foreshadow.aggregate.create")),
+        (FORESHADOW, json!(1)),
+        (FORESHADOW, Value::Null),
+        (PLOT, json!(CREATE)),
+    ] {
+        let db = database(domain);
+        let mut input = set(domain);
+        env(&mut input)[MARK] = value;
+        reject(&db, ENV, || save(&db, input));
     }
 }
 
