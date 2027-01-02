@@ -1818,3 +1818,245 @@ fn single_abort_before_issue_does_not_dispatch() {
     assert_eq!(f.host.acquisitions.load(Ordering::SeqCst), 0);
     assert_eq!(f.finish().status, "cancelled");
 }
+
+#[test]
+fn owner_and_destination_precede_body_validation() {
+    let destinations = [
+        "https://localhost:11434/v1/chat/completions",
+        "http://127.0.0.1:11434/v1/chat/completions",
+        "http://localhost:1/v1/chat/completions",
+        "http://localhost:11434/other",
+        "http://localhost:11434/v1/chat/completions?route=other",
+        "http://user:secret@localhost:11434/v1/chat/completions",
+    ];
+    let f = Fixture::multi(destinations.len());
+    for (i, destination) in destinations.into_iter().enumerate() {
+        let invalid = || {
+            let mut e = f.envelope(i);
+            e.route.destination = destination.into();
+            e.body_utf8.clear();
+            Some(e)
+        };
+        assert!(matches!(
+            f.registry.confirm_post_effect_scene_dispatch(
+                "other",
+                &f.plans[i].key,
+                invalid(),
+                &caller(),
+                Step::Issue
+            ),
+            Err(Reject::OwnerInvalid)
+        ));
+        assert!(matches!(
+            f.confirm(i, invalid(), Step::Issue),
+            Err(Reject::DestinationMismatch)
+        ));
+    }
+    assert_eq!(f.host.acquisitions.load(Ordering::SeqCst), 0);
+    assert_eq!(f.finish().status, "failed");
+}
+
+#[tokio::test]
+async fn stale_results_cannot_write_and_finish_releases_missing_runs() {
+    for change in [
+        "UPDATE post_effect_runs SET status='failed'",
+        "DELETE FROM post_effect_runs",
+    ] {
+        let mut f = Fixture::multi(2);
+        let token = f.start(0);
+        f.success(1, &f.start(1)).unwrap();
+        let events = f.events();
+        for (current, scene, reason) in [
+            (false, SCENE, "owner_invalid"),
+            (true, "other", "owner_invalid"),
+            (true, SCENE, "state_changed"),
+        ] {
+            f.host.current.store(current, Ordering::SeqCst);
+            for plan in &mut f.plans {
+                plan.key.scene_id = scene.into();
+            }
+            if reason == "state_changed" {
+                consistency_sql(&f.host.rt.db, change);
+            }
+            assert_eq!(f.success(0, &token).err().unwrap().kind(), reason);
+            assert_eq!(
+                f.save(1, json!({"findings":[]}))
+                    .await
+                    .err()
+                    .unwrap()
+                    .kind(),
+                reason
+            );
+            let failure = f.registry.record_post_effect_failure(
+                &f.owner,
+                Some(&f.plans[1].key),
+                Phase::Parse,
+                "failed",
+            );
+            assert_eq!(failure.unwrap_err().kind(), reason);
+            assert_eq!(f.events(), events);
+        }
+        assert!(matches!(
+            f.registry.finish_post_effect_run(
+                &f.owner,
+                Some(WorkerError {
+                    message: "worker".into()
+                })
+            ),
+            Err(Reject::StateChanged)
+        ));
+        assert!(!f.host.rt.aborts.lock().databases.contains_key(&f.run));
+        assert!(matches!(f.success(0, &token), Err(Reject::OwnerInvalid)));
+    }
+}
+
+#[tokio::test]
+async fn save_uses_only_refreshed_codex_even_after_visibility_changes() {
+    let mut a = multi_args(SCENE);
+    a.effect_type = "consistency".into();
+    a.scenes[0].codex_payload_json = CODEX_PAIR.into();
+    let mut f = Fixture::new(consistency_runtime(), Start::Multi(a), AiProvider::Ollama);
+    consistency_sql(&f.host.rt.db, HIDE_X);
+    let Confirmation::Refresh { plan } = f.confirm(0, Some(f.envelope(0)), Step::Issue).unwrap()
+    else {
+        panic!()
+    };
+    f.plans[0] = plan;
+    f.success(0, &f.start(0)).unwrap();
+    let request = &f.events()[1].1["request"];
+    assert_eq!(request["codex_content"], ONLY_Y);
+    assert_eq!(
+        request["body"]["messages"][1]["content"],
+        format!("[Codex]\n{ONLY_Y}\n\n[Scene]\n本文")
+    );
+    consistency_sql(
+        &f.host.rt.db,
+        "UPDATE codex_entries SET context_mode='hidden' WHERE id='y'",
+    );
+    let saved = f
+        .save(
+            0,
+            json!({"violations":[
+                {"entry_id":"x", "found_text":"本文"}, {"entry_id":"y", "found_text":"本文"}
+            ]}),
+        )
+        .await
+        .unwrap();
+    assert!(saved.filtered);
+    assert_eq!(saved.saved_count, 1);
+    assert_eq!(f.finish().annotation_count, 1);
+}
+
+#[tokio::test]
+async fn only_one_concurrent_save_follows_the_success_audit() {
+    let f = Fixture::multi(2);
+    let first = f.start(0);
+    let second = f.start(1);
+    let data = json!({"findings":[{"title":"once"}]});
+    assert!(matches!(
+        f.save(1, data.clone()).await,
+        Err(Reject::InvalidResult)
+    ));
+    f.success(1, &second).unwrap();
+    let pending = f.save(1, data.clone());
+    tokio::pin!(pending);
+    tokio::select! {biased; _=&mut pending=>panic!(), _=tokio::task::yield_now()=>()}
+    assert!(matches!(f.save(1, data).await, Err(Reject::InvalidResult)));
+    f.success(0, &first).unwrap();
+    f.save(0, json!({"findings":[]})).await.unwrap();
+    assert_eq!(pending.await.unwrap().saved_count, 1);
+    assert_eq!(f.finish().annotation_count, 1);
+    let events = f
+        .host
+        .rt
+        .db
+        .read_ai_audit_snapshot(PROJECT, None, None, None)
+        .unwrap()
+        .events;
+    let execution: Vec<_> = events
+        .iter()
+        .filter(|e| e.execution_id == events[3].execution_id)
+        .collect();
+    assert_eq!(
+        execution
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "execution.started",
+            "request.prepared",
+            "request.dispatched",
+            "response.completed",
+            "execution.succeeded"
+        ]
+    );
+    assert_eq!(execution[3].payload["detected_model"], f.route.model);
+    for secret in [&f.owner, &first, &second] {
+        assert!(!json!(events).to_string().contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn failed_dispatch_cannot_be_replayed_as_success() {
+    let f = Fixture::multi(1);
+    let token = f.start(0);
+    let message = "provider rejected request";
+    f.registry
+        .record_post_effect_dispatch_result(
+            &f.owner,
+            &f.plans[0].key,
+            &token,
+            Outcome::Failure {
+                message: message.into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(f.success(0, &token), Err(Reject::InvalidResult)));
+    assert!(matches!(
+        f.save(0, json!({"findings":[]})).await,
+        Err(Reject::InvalidResult)
+    ));
+    let mut events = f.events();
+    assert_eq!(events[3].0, "execution.failed");
+    assert_eq!(events[3].1["error"]["message"].take(), message);
+    assert!(!json!(events).to_string().contains(message));
+    assert_eq!(f.finish().annotation_count, 0);
+}
+
+#[test]
+fn worker_failure_checks_message_and_closes_unsent_scene() {
+    for read_only in [true, false] {
+        let f = Fixture::multi(1);
+        let fail = |message| {
+            f.registry.record_post_effect_failure(
+                &f.owner,
+                Some(&f.plans[0].key),
+                Phase::Worker,
+                message,
+            )
+        };
+        for invalid in ["  ", "\0"] {
+            assert!(matches!(fail(invalid), Err(Reject::InvalidResult)));
+        }
+        assert!(f.events().is_empty());
+        if read_only {
+            consistency_sql(&f.host.rt.db, "PRAGMA query_only=ON");
+            assert!(matches!(fail("worker"), Err(Reject::AuditRejected)));
+            consistency_sql(&f.host.rt.db, "PRAGMA query_only=OFF");
+            assert!(f.events().is_empty());
+        } else {
+            fail(&format!(
+                "{} https://example.invalid/path?key=fixture-secret",
+                f.owner
+            ))
+            .unwrap();
+            let events = f.events();
+            assert_eq!(events[2].0, "execution.failed");
+            assert_eq!(events[2].1["captureState"], "redacted");
+            assert!(!json!(events).to_string().contains("fixture-secret"));
+            assert!(!json!(events).to_string().contains(&f.owner));
+        }
+        assert!(f.confirm(0, Some(f.envelope(0)), Step::Issue).is_err());
+        assert_eq!(f.finish().status, "failed");
+    }
+}
