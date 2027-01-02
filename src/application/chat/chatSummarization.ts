@@ -2,7 +2,11 @@ import {
   parseMetadataRecord,
   sendableHistory,
 } from "./chatAssistantRowReservation";
-import { finalizeChatTurnPayload } from "./chatTurnPayload";
+import {
+  estimateMessageEnvelopeTokens,
+  finalizeChatTurnPayload,
+  TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
+} from "./chatTurnPayload";
 import { getChatApiVariant } from "./chatTurnRouting";
 import type { ChatState } from "./chatStoreTypes";
 import { readUsableSummaries } from "./chatSummaryRestore";
@@ -17,6 +21,7 @@ import { resolveRolePathConfig } from "@/features/chat/modelRouting";
 import { useAiSettingsStore } from "@/features/chat/store";
 import {
   estimateSummaryTokenCount,
+  fitSummarizationCandidates,
   getPreviousSummaryText,
   runSummarization,
   selectSummarizationCandidates,
@@ -25,6 +30,54 @@ import {
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import { resolveChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+
+/** 設定を読む前の、要約の役のモデルの文脈と出力。能力の表に無いモデルの既定と同じ大きさにする。 */
+const UNKNOWN_ROUTE = { contextWindow: 8_000, wireOutputTokens: 4_096 };
+
+function resolveSummarizationRoute() {
+  const { settings } = useAiSettingsStore.getState();
+  const role = resolveRolePathConfig(
+    "summarization",
+    undefined,
+    settings?.provider,
+  );
+  const route = settings
+    ? resolveChatTurnRoute({
+        surface: "chat",
+        activeSettings: settings,
+        activeApiVariant: getChatApiVariant(settings.model),
+        role: role
+          ? {
+              model: role.model,
+              provider: role.provider,
+              apiVariant: role.provider
+                ? role.variant
+                : getChatApiVariant(role.model),
+              endpointId: role.endpointId,
+            }
+          : null,
+        taskEffort: "low",
+        thinkingDisplay: "summarized",
+        thinkingEnabled: settings.thinkingEnabled,
+        reasoningEffortOverride: settings.reasoningEffortOverride ?? undefined,
+      })
+    : null;
+  return { role, route };
+}
+
+/** token の数え方はモデルで違うので、入力の枠のうち使う割合。 */
+const INPUT_SHARE = 0.9;
+
+/** 要約の役のモデルに 1 回で渡す入力の量。会話のモデルの大きさは使わない。 */
+function summarizationInputTokens(): number {
+  const { contextWindow, wireOutputTokens } =
+    resolveSummarizationRoute().route ?? UNKNOWN_ROUTE;
+  return (
+    Math.floor((contextWindow - wireOutputTokens) * INPUT_SHARE) -
+    TURN_PAYLOAD_SAFETY_MARGIN_TOKENS -
+    estimateMessageEnvelopeTokens([{ role: "user", content: "" }])
+  );
+}
 
 export async function maybeRunSummarization(
   sessionId: string,
@@ -90,12 +143,19 @@ export async function maybeRunSummarization(
     const savedIds = new Set(
       (await chatApi.listMessages(sessionId)).map((message) => message.id),
     );
-    const candidates = selected.filter((message) => savedIds.has(message.id));
-    if (candidates.length === 0) return messages;
-    if (!isAuthorized()) return messages;
     // 依頼に渡す要約の次の世代にする。間に別の窓で作られた要約は、入力に含まない。
     const generation = maxGen + 1;
     const previousSummary = getPreviousSummaryText(summaries);
+    const candidates = await fitSummarizationCandidates(
+      selected.filter((message) => savedIds.has(message.id)),
+      summarizationInputTokens(),
+      { lang, previousSummary, generation },
+    );
+    if (candidates.length === 0) {
+      debugLog.warn("ChatStore", "summarization skipped: no saved reply fits");
+      return messages;
+    }
+    if (!isAuthorized()) return messages;
     const candidateIds = candidates.map((m) => m.id);
     const lastMsgId = candidateIds[candidateIds.length - 1]!;
 
@@ -106,34 +166,7 @@ export async function maybeRunSummarization(
         if (!isAuthorized()) {
           return Promise.reject(new Error("chat turn authority changed"));
         }
-        const aiState = useAiSettingsStore.getState();
-        const role = resolveRolePathConfig(
-          "summarization",
-          undefined,
-          aiState.settings?.provider,
-        );
-        const route = aiState.settings
-          ? resolveChatTurnRoute({
-              surface: "chat",
-              activeSettings: aiState.settings,
-              activeApiVariant: getChatApiVariant(aiState.settings.model),
-              role: role
-                ? {
-                    model: role.model,
-                    provider: role.provider,
-                    apiVariant: role.provider
-                      ? role.variant
-                      : getChatApiVariant(role.model),
-                    endpointId: role.endpointId,
-                  }
-                : null,
-              taskEffort: "low",
-              thinkingDisplay: "summarized",
-              thinkingEnabled: aiState.settings.thinkingEnabled,
-              reasoningEffortOverride:
-                aiState.settings.reasoningEffortOverride ?? undefined,
-            })
-          : null;
+        const { role, route } = resolveSummarizationRoute();
         if (route) {
           finalizeChatTurnPayload({
             route,
