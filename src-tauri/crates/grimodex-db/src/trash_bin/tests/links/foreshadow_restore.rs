@@ -397,3 +397,83 @@ fn 子の書込みに失敗したら親とゴミ箱も元に戻す() -> anyhow::
     assert_eq!(count(&db, "SELECT count(*) FROM trash_items")?, 1);
     Ok(())
 }
+
+#[test]
+fn 二つの場面の間に伏線を削除しても両方の復元後に組を結ぶ() -> anyhow::Result<()> {
+    for order in [["s", "item", "t"], ["item", "s", "t"], ["t", "item", "s"]] {
+        let db = fixture()?;
+        discard_scene(&db, "s")?;
+        discard(&db, "f", "item")?;
+        discard_scene(&db, "t")?;
+        for item in order {
+            restore(&db, restore_request(item))?;
+        }
+        assert_eq!(
+            children(&snapshot(&db, "restored-foreshadow:item")?),
+            json!([2, 1, 1, 1]),
+            "{order:?}"
+        );
+        assert_eq!(count(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn 保留中の伏線を再削除しても場面の結びを新しい番号に戻す() -> anyhow::Result<()> {
+    let db = fixture()?;
+    discard_scene(&db, "s")?;
+    discard(&db, "f", "item")?;
+    discard_scene(&db, "t")?;
+    let first = restore(&db, restore_request("item"))?;
+    restore(&db, restore_request("s"))?;
+    discard(&db, &first.new_id, "again")?;
+    let second = restore(&db, restore_request("again"))?;
+    restore(&db, restore_request("t"))?;
+    assert_eq!(
+        children(&snapshot(&db, &second.new_id)?),
+        json!([2, 1, 1, 1])
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+    Ok(())
+}
+
+#[test]
+fn 壊れた重複行で正常な仕込みの結びを失わない() -> anyhow::Result<()> {
+    let db = fixture()?;
+    discard(&db, "f", "item")?;
+    scene_sql(
+        &db,
+        "UPDATE undo_journal SET before_json=json_insert(before_json,'$.setups[#]',
+        json_object('id','a','sceneId','s','foreshadowId',42)) WHERE op_kind='delete'",
+    )?;
+    let result = restore(&db, restore_request("item"))?;
+    assert_eq!(
+        children(&snapshot(&db, &result.new_id)?),
+        json!([2, 1, 1, 1])
+    );
+    assert_eq!(
+        json!(result.skipped_links),
+        json!([{"kind":"setups","reason":"unreadable","count":1}])
+    );
+    Ok(())
+}
+
+#[test]
+fn 元の伏線が生きていれば項目の復元を待たない() -> anyhow::Result<()> {
+    let db = fixture()?;
+    undo(&db, &discard(&db, "f", "item")?)?;
+    crate::agent_writes::agent_codex_delete_impl(
+        &db,
+        from_value(json!({
+            "projectId":PROJECT,"sessionId":"session","surface":"manual","entryId":"x","baseVersion":0
+        }))?,
+    )?;
+    record(&db, "entry", "codex-entry", "x", &Value::Null)?;
+    let result = restore(&db, restore_request("item"))?;
+    assert_eq!(count(&db, "SELECT count(*) FROM trash_pending_links")?, 0);
+    assert!(result
+        .skipped_links
+        .iter()
+        .any(|link| link.kind == "codexLink" && link.reason == "occupied" && link.count == 1));
+    Ok(())
+}
