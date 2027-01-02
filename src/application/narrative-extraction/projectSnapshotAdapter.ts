@@ -359,8 +359,37 @@ export function derivePersistedNarrativeSceneScope(
     folderId,
   );
   if (!folderResolution.ok) return folderResolution;
-  const requestedFolder = folderResolution.folder;
+  return walkPersistedScenes(nodes, folderResolution.folder.id, null);
+}
 
+/** 作品の根から一度だけたどり、未到達の節も壊れた木として扱う。 */
+export function derivePersistedProjectSceneScope(
+  nodes: readonly PersistedNarrativeTreeNode[],
+  folderIds: ReadonlySet<string> | null,
+): PersistedNarrativeSceneScopeResult {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  if (
+    byId.size !== nodes.length ||
+    nodes.some(
+      (node) =>
+        !node.id || !["scene", "folder", "note"].includes(node.nodeType),
+    )
+  )
+    return { ok: false, reason: "invalid-tree" };
+  if (
+    folderIds &&
+    (!folderIds.size ||
+      [...folderIds].some((id) => byId.get(id)?.nodeType !== "folder"))
+  )
+    return { ok: false, reason: "folder-unavailable" };
+  return walkPersistedScenes(nodes, null, folderIds);
+}
+
+function walkPersistedScenes(
+  nodes: readonly PersistedNarrativeTreeNode[],
+  root: string | null,
+  folderIds: ReadonlySet<string> | null,
+): PersistedNarrativeSceneScopeResult {
   const childrenByParent = new Map<
     string | null,
     PersistedNarrativeTreeNode[]
@@ -375,10 +404,11 @@ export function derivePersistedNarrativeSceneScope(
   }
 
   const orderedSceneIds: string[] = [];
-  const visitedFolders = new Set<string>();
-  const visitingFolders = new Set<string>();
+  const visitedFolders = new Set<string | null>();
+  const visitingFolders = new Set<string | null>();
+  let visited = 0;
   let invalidSubtree = false;
-  const walkFolder = (folderId: string) => {
+  const walkFolder = (folderId: string | null, selected: boolean) => {
     if (visitingFolders.has(folderId)) {
       invalidSubtree = true;
       return;
@@ -403,18 +433,19 @@ export function derivePersistedNarrativeSceneScope(
         invalidSubtree = true;
         break;
       }
-      if (child.nodeType === "scene") {
+      visited++;
+      if (child.nodeType === "scene" && selected) {
         orderedSceneIds.push(child.id);
       } else if (child.nodeType === "folder") {
-        walkFolder(child.id);
+        walkFolder(child.id, selected || !!folderIds?.has(child.id));
       }
     }
     visitingFolders.delete(folderId);
     visitedFolders.add(folderId);
   };
 
-  walkFolder(requestedFolder.id);
-  return invalidSubtree
+  walkFolder(root, folderIds === null);
+  return invalidSubtree || (root === null && visited !== nodes.length)
     ? { ok: false, reason: "invalid-tree" }
     : { ok: true, sceneIds: orderedSceneIds };
 }
