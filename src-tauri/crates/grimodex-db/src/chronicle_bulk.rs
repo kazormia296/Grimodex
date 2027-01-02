@@ -20,8 +20,9 @@ use grimodex_core::chronicle_time::{
 use crate::agent_writes::canonical_payload_with_authority_context;
 use crate::agent_writes::{
     apply_event_snapshot, chronicle_event_transition_input, collect_event_snapshot,
-    delete_event_cascade, ensure_event_delete_allowed, removed_via_for_authority_route,
-    validate_renderer_chronicle_context, RendererCanonicalWriteContext,
+    delete_event_cascade, ensure_event_delete_allowed, rebind_snapshot_scene_links,
+    removed_via_for_authority_route, validate_renderer_chronicle_context,
+    RendererCanonicalWriteContext, SceneLinkTokens,
 };
 use crate::canonical_feed_snapshots::canonical_scene_snapshot;
 use crate::change_events::{append_change_events_in_tx, AppendChangeEvent};
@@ -1061,28 +1062,85 @@ pub(crate) fn rebind_bulk_event_version(
     next: i64,
 ) -> anyhow::Result<()> {
     let versions = BTreeMap::from([(event_id.to_string(), (previous, next))]);
-    rebind_bulk_event_versions(conn, project_id, &versions)
+    rebind_bulk_states(conn, project_id, &versions, &BTreeMap::new())
 }
 
-/// 複数の出来事の版を、履歴を 1 回読むだけで付け替える。`versions` は出来事の id → (旧, 新)。
-/// 読めない行は、その行の取り消しがもともとできないので飛ばす。
-pub(crate) fn rebind_bulk_event_versions(
+/// 複数の出来事の版と場面の更新時刻を、履歴を 1 回読むだけで付け替える。
+/// `versions` は出来事の id → (旧, 新)、`scene_times` は場面の id → (旧, 新)。
+pub(crate) fn rebind_bulk_states(
     conn: &rusqlite::Connection,
     project_id: &str,
     versions: &BTreeMap<String, (i64, i64)>,
+    scene_times: &BTreeMap<String, (String, String)>,
 ) -> anyhow::Result<()> {
-    if versions.is_empty() {
+    let mut ids = versions.keys().chain(scene_times.keys());
+    let (Some(first), second) = (ids.next(), ids.next()) else {
         return Ok(());
-    }
-    // 1 件だけの時は、その id を含む行だけを読む。履歴の JSON の中と同じ書き方の id で探す。
-    let only = match versions.len() {
-        1 => versions
-            .keys()
-            .next()
-            .map(serde_json::to_string)
-            .transpose()?,
-        _ => None,
     };
+    let only = second.is_none().then_some(first.as_str());
+    rewrite_bulk_journals(conn, project_id, only, |side| {
+        let mut changed = false;
+        for state in &mut side.events {
+            let Some(&(previous, next)) = versions.get(&state.event_id) else {
+                continue;
+            };
+            if !matches!(event_state_version(state), Ok(Some(version)) if version == previous) {
+                continue;
+            }
+            if let Some(fields) = state.fields.as_mut() {
+                fields.set_version(next);
+            }
+            if let Some(snapshot) = state.snapshot.as_mut() {
+                set_event_snapshot_version(snapshot, next)?;
+            }
+            if state.last_version == previous {
+                state.last_version = next;
+            }
+            changed = true;
+        }
+        for state in &mut side.scenes {
+            match scene_times.get(&state.scene_id) {
+                Some((previous, next)) if state.updated_at == *previous => {
+                    state.updated_at.clone_from(next);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(changed)
+    })
+}
+
+/// 場面との紐づけを作り直した時に、一括編集の履歴が持つ出来事の写しの識別子も付け替える。
+pub(crate) fn rebind_bulk_scene_links(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+    tokens: &SceneLinkTokens,
+) -> anyhow::Result<()> {
+    rewrite_bulk_journals(conn, project_id, Some(event_id), |side| {
+        let mut changed = false;
+        for state in &mut side.events {
+            if state.event_id == event_id {
+                if let Some(snapshot) = state.snapshot.as_mut() {
+                    changed |= rebind_snapshot_scene_links(snapshot, tokens);
+                }
+            }
+        }
+        Ok(changed)
+    })
+}
+
+/// 一括編集の履歴の両側に `edit` を当て、変えた側だけを書き戻す。`only` があれば、その id を含む行だけを読む。
+/// 読めない行は、その行の取り消しがもともとできないので飛ばす。
+fn rewrite_bulk_journals(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    only: Option<&str>,
+    mut edit: impl FnMut(&mut ChronicleBulkSnapshot) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    // 履歴の JSON の中と同じ書き方の id で探す。
+    let only = only.map(serde_json::to_string).transpose()?;
     let rows = conn
         .prepare(
             "SELECT id, before_json, after_json FROM undo_journal
@@ -1107,26 +1165,7 @@ pub(crate) fn rebind_bulk_event_versions(
             else {
                 continue;
             };
-            let mut changed = false;
-            for state in &mut side.events {
-                let Some(&(previous, next)) = versions.get(&state.event_id) else {
-                    continue;
-                };
-                if !matches!(event_state_version(state), Ok(Some(version)) if version == previous) {
-                    continue;
-                }
-                if let Some(fields) = state.fields.as_mut() {
-                    fields.set_version(next);
-                }
-                if let Some(snapshot) = state.snapshot.as_mut() {
-                    set_event_snapshot_version(snapshot, next)?;
-                }
-                if state.last_version == previous {
-                    state.last_version = next;
-                }
-                changed = true;
-            }
-            if changed {
+            if edit(&mut side)? {
                 conn.execute(
                     &format!("UPDATE undo_journal SET {column} = ?1 WHERE id = ?2"),
                     rusqlite::params![serde_json::to_string(&side)?, journal_id],
@@ -1465,8 +1504,12 @@ pub(crate) fn replay_chronicle_bulk_in_tx(
     }
 
     let mut scene_scope_refresh_events = Vec::new();
+    // 場面の (戻した状態が持っていた更新時刻, 書いた更新時刻)。
+    let mut advanced_scenes = BTreeMap::new();
     for (target_state, current_state) in target.scenes.iter_mut().zip(&current.scenes) {
-        target_state.updated_at = fresh_updated_at(&current_state.updated_at)?;
+        let next = fresh_updated_at(&current_state.updated_at)?;
+        let restored = std::mem::replace(&mut target_state.updated_at, next.clone());
+        advanced_scenes.insert(target_state.scene_id.clone(), (restored, next));
         scene_scope_refresh_events.extend(update_scene_to_state(
             conn,
             project_id,
@@ -1492,8 +1535,13 @@ pub(crate) fn replay_chronicle_bulk_in_tx(
     if updated != 1 {
         anyhow::bail!("chronicle bulk journal state update failed");
     }
-    // 戻した状態を指していた版を、単独の履歴と一括の履歴で付け替える。今の履歴は書き戻した後が対象。
-    crate::agent_writes::rebind_replayed_event_histories(conn, project_id, &advanced_versions)?;
+    // 戻した状態を指していた版と更新時刻を、単独の履歴と一括の履歴で付け替える。今の履歴は書き戻した後が対象。
+    crate::agent_writes::rebind_replayed_histories(
+        conn,
+        project_id,
+        &advanced_versions,
+        &advanced_scenes,
+    )?;
     let after_event_feed = collect_full_event_feed_states(conn, project_id, &feed_event_ids)?;
     let after_scene_feed = collect_full_scene_feed_states(conn, project_id, &feed_scene_ids)?;
     let mut events = narrative_feed_events_with_full_event_states(

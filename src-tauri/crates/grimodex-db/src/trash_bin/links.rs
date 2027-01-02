@@ -14,7 +14,7 @@ pub(super) use apply::finish;
 pub(crate) mod history;
 mod unsaved;
 
-pub(crate) use unsaved::foreshadow_unsaved;
+pub(super) use unsaved::deleted_foreshadow;
 
 // delete_cv_on_* の保護条件と同じ。版の本文は削除の応答や履歴には載せない。
 const DELETED_VERSIONS: &str = "entity_id=?1

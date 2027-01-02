@@ -1,0 +1,68 @@
+{
+  "before": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "合",
+            "marks": [
+              {
+                "type": "foreshadowSetup",
+                "attrs": {
+                  "setupId": "a",
+                  "foreshadowId": "f",
+                  "baseVersion": 1
+                }
+              }
+            ]
+          },
+          { "type": "text", "text": "成文" }
+        ]
+      }
+    ]
+  },
+  "after": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "合",
+            "marks": [
+              {
+                "type": "foreshadowSetup",
+                "attrs": {
+                  "setupId": "a",
+                  "foreshadowId": "restored-foreshadow:item",
+                  "baseVersion": 0
+                }
+              }
+            ]
+          },
+          { "type": "text", "text": "成文。" }
+        ]
+      }
+    ]
+  },
+  "save": {
+    "charCount": 4,
+    "docContentSize": 6,
+    "foreshadowSetups": [
+      {
+        "id": "a",
+        "foreshadowId": "restored-foreshadow:item",
+        "baseVersion": 0,
+        "fromPos": 1,
+        "toPos": 2
+      }
+    ],
+    "foreshadowBaseVersions": { "restored-foreshadow:item": 0 },
+    "foreshadowPayoffs": [],
+    "removedForeshadowMarks": { "setupIds": [], "foreshadowIds": [] }
+  }
+}

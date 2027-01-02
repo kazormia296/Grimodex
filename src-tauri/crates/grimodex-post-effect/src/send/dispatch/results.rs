@@ -2,11 +2,26 @@ use super::super::candidates;
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+pub(super) fn credential(key: &str) -> Option<&str> {
+    const MIN_KEY_CHARS: usize = 16;
+    key.chars().nth(MIN_KEY_CHARS - 1).map(|_| key)
+}
+
 impl Run {
     pub(super) fn diagnostic(&self, owner: &str, message: &str) -> AuditDiagnostic {
+        self.provider_diagnostic(owner, "", message)
+    }
+
+    pub(super) fn provider_diagnostic(
+        &self,
+        owner: &str,
+        api_key: &str,
+        message: &str,
+    ) -> AuditDiagnostic {
         const MASK: &str = "[REDACTED:credential]";
         let mut diagnostic = AuditDiagnostic::from(message);
         let mut secrets = vec![MASK, owner, self.system.as_str()];
+        secrets.extend(credential(api_key));
         for s in &self.slots {
             secrets.extend([s.token.as_str(), &s.version, &s.input.codex_payload_json]);
             let scene = s.input.scene_text.as_str();
@@ -36,7 +51,7 @@ impl Run {
         diagnostic
     }
 
-    fn contains_private(&self, owner: &str, text: &str) -> bool {
+    pub(super) fn contains_private(&self, owner: &str, text: &str) -> bool {
         text.contains(owner)
             || self.slots.iter().any(|s| {
                 text.contains(&s.version) || !s.token.is_empty() && text.contains(&s.token)
@@ -52,6 +67,7 @@ impl<H: DispatchHost> Entry<H> {
     ) -> Result<T, Reject> {
         let mut run = self.run.lock().map_err(|_| StateChanged)?;
         let i = run.index(key)?;
+        let next = run.next_issue;
         let result = catch_unwind(AssertUnwindSafe(|| f(&mut run, i))).unwrap_or_else(|_| {
             run.stop = Some(StateChanged.message().into());
             let s = &mut run.slots[i];
@@ -62,6 +78,11 @@ impl<H: DispatchHost> Entry<H> {
             Err(StateChanged)
         });
         self.drain(&mut run);
+        if run.stop.is_some() {
+            self.signal.send_replace(true);
+        } else if next != run.next_issue {
+            self.signal.send_modify(|_| {});
+        }
         result
     }
 
@@ -98,7 +119,7 @@ impl<H: DispatchHost> Entry<H> {
     }
 
     fn write(&self, run: &Run, i: usize, parsed: Save) -> Result<Saved, Reject> {
-        self.validate(true)?;
+        self.validate(true, Check::Reply)?;
         let slot = &run.slots[i];
         let scene = &slot.input;
         let context = &slot.context;
@@ -157,54 +178,65 @@ impl<H: DispatchHost> Entry<H> {
 }
 
 impl<H: DispatchHost> Registry<H> {
-    pub fn record_post_effect_dispatch_result(
+    #[cfg(test)]
+    pub(crate) fn record_post_effect_dispatch_result(
         &self,
         owner: &str,
         key: &SceneKey,
         authorization: &str,
         outcome: Outcome,
     ) -> Result<Recorded, Reject> {
+        let response_audited =
+            match self
+                .entry(owner)?
+                .record(owner, key, authorization, outcome, "")
+            {
+                Ok(_) => true,
+                Err(ProviderFailed(_)) => false,
+                Err(error) => return Err(error),
+            };
+        Ok(Recorded { response_audited })
+    }
+
+    /// 後続の場面の組み立てだけが待機対象。番の更新を逃さないよう判定前に購読する。
+    pub async fn wait_for_failure_turn(
+        &self,
+        owner: &str,
+        key: &SceneKey,
+        phase: Phase,
+        message: &str,
+    ) -> Result<(), Reject> {
+        if !matches!(phase, Phase::Assemble | Phase::Worker)
+            || message.trim().is_empty()
+            || message.contains('\0')
+        {
+            return Ok(());
+        }
         let entry = self.entry(owner)?;
-        entry.scene(key, |run, i| {
-            let slot = &run.slots[i];
-            if !matches!(slot.state, State::InFlight(_)) || authorization != slot.token {
-                return Err(InvalidResult);
-            }
-            entry.validate(true)?;
-            let result = match &outcome {
-                Outcome::Success(output)
-                    if output.detected_model == run.route.model
-                        && !run.contains_private(owner, &output.raw_response) =>
-                {
-                    Ok(output)
+        let mut signal = entry.signal.subscribe();
+        loop {
+            let (entry, key) = (entry.clone(), key.clone());
+            let wait = tokio::task::spawn_blocking(move || {
+                let run = entry.run.lock().map_err(|_| StateChanged)?;
+                let i = run.index(&key)?;
+                if !matches!(run.slots[i].state, State::Pending) || i <= run.next_issue {
+                    return Ok(false);
                 }
-                Outcome::Failure { message } => Err(run.diagnostic(owner, message)),
-                _ => return Err(InvalidResult),
-            };
-            let state = &mut run.slots[i].state;
-            let State::InFlight(mut d) = std::mem::replace(
-                state,
-                State::Failed(Phase::ResponseAudit, AuditRejected.message().into()),
-            ) else {
-                unreachable!()
-            };
-            let response_audited = result.is_ok();
-            let failure_message = result.as_ref().err().map(|error| error.message.clone());
-            let cancelled_after_dispatch =
-                !run.multi && entry.rt.is_aborted(&entry.id) && response_audited;
-            if cancelled_after_dispatch {
-                d.guard
-                    .append_cancelled(result)
-                    .map_err(|_| AuditRejected)?;
-            } else {
-                d.guard.append(result).map_err(|_| AuditRejected)?;
+                if run.closing || run.stop.is_some() || entry.stopping() || *entry.signal.borrow() {
+                    return Err(Cancelled);
+                }
+                match entry.validate(false, Check::Dispatch) {
+                    Ok(()) | Err(PermitRejected) => Ok(true),
+                    Err(error) => Err(error),
+                }
+            })
+            .await
+            .map_err(|_| StateChanged)??;
+            if !wait {
+                return Ok(());
             }
-            *state = match failure_message {
-                Some(message) => State::Failed(Phase::ProviderCall, message),
-                None => State::Audited,
-            };
-            Ok(Recorded { response_audited })
-        })
+            signal.changed().await.map_err(|_| StateChanged)?;
+        }
     }
 
     pub fn record_post_effect_failure(
@@ -221,8 +253,9 @@ impl<H: DispatchHost> Registry<H> {
         let Some(key) = key else {
             let (mut run, rejection) = match entry.run.lock() {
                 Ok(mut run) if !run.finished && phase == Phase::Worker && run.stop.is_none() => {
-                    entry.validate(true)?;
+                    entry.validate(true, Check::Dispatch)?;
                     run.stop = Some(run.diagnostic(owner, message).message);
+                    entry.signal.send_replace(true);
                     return Ok(());
                 }
                 Ok(run) => (run, InvalidResult),
@@ -236,12 +269,21 @@ impl<H: DispatchHost> Registry<H> {
             return Err(rejection);
         };
         entry.scene(key, |run, i| {
-            entry.validate(true)?;
-            let diagnostic = run.diagnostic(owner, message);
             let s = &run.slots[i];
+            let check = if matches!(s.state, State::Audited) {
+                Check::Reply
+            } else {
+                Check::Dispatch
+            };
+            let revoked = match entry.validate(true, check) {
+                Ok(()) => false,
+                Err(PermitRejected) => true,
+                Err(error) => return Err(error),
+            };
+            let diagnostic = run.diagnostic(owner, message);
             match (&s.state, phase) {
                 (State::Pending | State::Refresh, Phase::Assemble | Phase::Worker) => {
-                    if run.stop.is_some() || entry.stopping() {
+                    if run.closing || run.stop.is_some() || entry.stopping() {
                         return Err(StateChanged);
                     }
                     if run.multi && entry.rt.is_aborted(&entry.id) {
@@ -252,6 +294,9 @@ impl<H: DispatchHost> Registry<H> {
                             return Err(InvalidResult);
                         }
                         run.next_issue += 1;
+                    }
+                    if revoked {
+                        return entry.reject(run, i, PermitRejected).map(|_| ());
                     }
                     entry.preparation_failure(run, i, phase, diagnostic)
                 }
@@ -276,7 +321,12 @@ impl<H: DispatchHost> Registry<H> {
                 if !matches!(run.slots[i].state, State::Audited) {
                     return Err(InvalidResult);
                 }
-                entry.validate(true)?;
+                // 既に順番待ちに入った保存は維持し、中止後の新たな複数場面の受付を閉じる。
+                if run.multi && entry.rt.is_aborted(&entry.id) {
+                    run.slots[i].state = State::Cancelled { unreported: false };
+                    return Err(Cancelled);
+                }
+                entry.validate(true, Check::Reply)?;
                 if run.contains_private(owner, &parsed.data.to_string()) {
                     run.slots[i].state = State::Failed(Phase::Save, InvalidResult.message().into());
                     return Err(InvalidResult);

@@ -453,7 +453,10 @@ const TABLE_EXACT_WRITERS = {
     "src-tauri/crates/grimodex-db/src/sample_seed.rs",
   ],
   codex_phase_detail_overrides: ["src-tauri/crates/grimodex-db/src/trash_bin/phases.rs"],
-  tree_nodes: ["src-tauri/crates/grimodex-db/src/authorship_feed/scene.rs"],
+  tree_nodes: [
+    "src-tauri/crates/grimodex-db/src/authorship_feed/scene.rs",
+    "src-tauri/crates/grimodex-db/src/authorship_feed/note.rs",
+  ],
   codex_detail_values: [
     "src-tauri/crates/grimodex-db/src/authorship_feed/base_detail.rs",
   ],

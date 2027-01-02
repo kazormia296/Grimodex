@@ -29,6 +29,12 @@ type JsonNode = {
   text?: string;
 };
 
+export function beatRubyBase(
+  attrs: Record<string, unknown> | undefined,
+): string {
+  return typeof attrs?.base === "string" ? attrs.base : "";
+}
+
 export function mentionToText(
   attrs: Record<string, unknown> | undefined,
 ): string {
@@ -52,6 +58,7 @@ export function extractBeatTextFromJson(
     .map((raw) => {
       const n = raw as JsonNode;
       if (n.type === "text") return n.text ?? "";
+      if (n.type === "ruby") return beatRubyBase(n.attrs);
       if (n.type === "mention") return mentionText(n.attrs);
       return extractBeatTextFromJson(n.content, mentionText);
     })
@@ -68,19 +75,11 @@ export function extractBeatTextFromNode(
     attrs: Record<string, unknown> | undefined,
   ) => string = mentionToText,
 ): string {
-  let text = "";
-  node.descendants((child) => {
-    if (child.isText) {
-      text += child.text ?? "";
-      return false;
-    }
-    if (child.type.name === "mention") {
-      text += mentionText(child.attrs);
-      return false;
-    }
-    return true;
+  return node.textBetween(0, node.content.size, "", (child) => {
+    if (child.type.name === "ruby") return beatRubyBase(child.attrs);
+    if (child.type.name === "mention") return mentionText(child.attrs);
+    return "";
   });
-  return text;
 }
 
 /**

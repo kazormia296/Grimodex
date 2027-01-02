@@ -1,11 +1,11 @@
-//! 控えない紐づけは、復元の時に種類と件数だけを知らせる。
+//! 専用の控えを作らない紐づけの件数と、伏線の削除履歴。
 
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
-use super::SkippedLink;
+use serde::Deserialize;
 
 const SCENE: &[(&str, &str)] = &[
     (
@@ -50,12 +50,24 @@ pub(super) fn count(
     Ok(counts)
 }
 
-/// 削除の履歴が持つ伏線の持ち物の件数。履歴を読めない時は None。
-pub(crate) fn foreshadow_unsaved(
+// 子は行ごとに書き手で読み、壊れた一行のために他の行を失わないようにする。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeletedForeshadow {
+    id: String,
+    project_id: String,
+    pub mechanism: Option<String>,
+    pub setups: Vec<Value>,
+    pub payoffs: Vec<Value>,
+    pub support_edges: Vec<Value>,
+    pub codex_entry_ids: Vec<Value>,
+}
+
+pub(crate) fn deleted_foreshadow(
     conn: &Connection,
     project: &str,
     original: &str,
-) -> anyhow::Result<Option<Vec<SkippedLink>>> {
+) -> anyhow::Result<Option<DeletedForeshadow>> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT before_json FROM undo_journal
@@ -67,27 +79,7 @@ pub(crate) fn foreshadow_unsaved(
         )
         .optional()?
         .flatten();
-    let Some(before) = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
-        return Ok(None);
-    };
-    let mut skipped = Vec::new();
-    for (field, kind) in [
-        ("setups", "setups"),
-        ("payoffs", "payoffs"),
-        ("supportEdges", "payoffSupport"),
-        ("codexEntryIds", "codexLink"),
-    ] {
-        let Some(rows) = before[field].as_array() else {
-            return Ok(None);
-        };
-        if !rows.is_empty() {
-            skipped.push(SkippedLink {
-                kind: kind.into(),
-                reason: "notSaved".into(),
-                count: rows.len(),
-                version_counts: None,
-            });
-        }
-    }
-    Ok(Some(skipped))
+    Ok(raw
+        .and_then(|raw| serde_json::from_str::<DeletedForeshadow>(&raw).ok())
+        .filter(|before| before.id == original && before.project_id == project))
 }

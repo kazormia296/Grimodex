@@ -8,6 +8,8 @@ import { flattenDocForCodex } from "@/features/editor/codexDocFlatten";
 export interface FlatSpan {
   from: number;
   to: number;
+  /** 親文字全体が旧名なら、確認画面に出したその行の読み。 */
+  rubyReading?: string;
 }
 
 export interface ApplyResult {
@@ -131,8 +133,9 @@ export function applyReplacementsToDoc(
     if (ruby) {
       const pos = flatPmPos[from]!;
       const node = doc.nodeAt(pos);
+      const reading = rubyReading ?? span.rubyReading;
       const whole =
-        rubyReading !== undefined &&
+        reading !== undefined &&
         node?.type.name === "ruby" &&
         flatPmPos[to - 1] === pos &&
         flatPmPos[from - 1] !== pos &&
@@ -142,7 +145,7 @@ export function applyReplacementsToDoc(
         continue;
       }
       // 親文字を書き換えるので、文字ごとの印の控えは捨て、まとめた印だけを継ぐ。
-      const annotation = rubyReading.trim();
+      const annotation = reading.trim();
       tr.replaceWith(
         pos,
         pos + node.nodeSize,

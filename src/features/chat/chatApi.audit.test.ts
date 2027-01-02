@@ -212,6 +212,7 @@ describe("chat and Agent audit contracts", () => {
           pathId,
         }),
       }),
+      expect.anything(),
     );
   });
 
@@ -260,6 +261,7 @@ describe("chat and Agent audit contracts", () => {
     await vi.waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith(
         "send_agent_message",
+        expect.anything(),
         expect.anything(),
       ),
     );
@@ -470,6 +472,7 @@ describe("chat and Agent audit contracts", () => {
               ? { payload: { cli: "codex", prompt } }
               : { messages: messages(system), ...context },
           ),
+          ...(command === "send_agent_message" ? [expect.anything()] : []),
         );
         const [audit] = beginMock.mock.calls[index];
         expect(audit.request).toEqual(

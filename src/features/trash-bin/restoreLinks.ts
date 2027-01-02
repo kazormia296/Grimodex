@@ -7,10 +7,16 @@ import { getCurrentProjectId } from "@/application/project/currentProjectAuthori
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import i18next from "@/lib/i18n";
 
+export interface RestoredForeshadow {
+  originalId: string;
+  newId: string;
+}
+
 /** 復元の確定後に、紐づけを表示している一覧を読み直す。 */
 export type RestoredLinkListsReloader = (
   projectId: string,
   isCurrent: () => boolean,
+  foreshadow?: RestoredForeshadow,
 ) => Promise<void>;
 
 // 一覧の store は知らせの呼び手でもあるので、読み手は composition から登録する。
@@ -94,12 +100,15 @@ export async function afterLinkRestore(
   await reloadRestoredLinks(projectId);
 }
 
-export async function reloadRestoredLinks(projectId: string): Promise<void> {
+export async function reloadRestoredLinks(
+  projectId: string,
+  foreshadow?: RestoredForeshadow,
+): Promise<void> {
   const isCurrent = () => getCurrentProjectId() === projectId;
   if (!isCurrent()) return;
   try {
     if (!reloadLists) throw new Error("一覧の読み手が未登録です");
-    await reloadLists(projectId, isCurrent);
+    await reloadLists(projectId, isCurrent, foreshadow);
   } catch (error) {
     debugLog.warn("TrashBin", "復元後の一覧の読み込み", errorDetail(error));
   }

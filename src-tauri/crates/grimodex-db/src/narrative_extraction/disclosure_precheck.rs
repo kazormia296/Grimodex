@@ -94,14 +94,16 @@ pub fn inspect_disclosure_precheck(
     };
     // No conversion to V1 or assertion-scope copy onto source materials occurs.
     // Even resolved query axes do not change unresolved candidate constraints.
-    Ok(
-        json!({"diagnosticOnly":true,"mappingVersion":"nir1.material-authority-mapping/1",
+    let mut report = json!({"diagnosticOnly":true,"mappingVersion":"nir1.material-authority-mapping/1",
         "status":status,"admission":"not-evaluated","membershipStatus":"complete",
         "revisionId":revision,"querySceneId":s2,"materials":materials,
         "queryAxis":{"recipe":"adr-002/scene-anchor/no-phases/no-graph@1","phaseResolutionMode":mode,"resolution":axis},
         "candidateScope":{"version":scope["schemaVersion"],"unresolvedAxes":unresolved},
-        "notEvaluated":["per-material-disclosure","scope-v2-historical-reference","canonical-freshness","eligibility-writer-coverage","search-eligibility"]}),
-    )
+        "notEvaluated":["per-material-disclosure","scope-v2-historical-reference","canonical-freshness","eligibility-writer-coverage","search-eligibility"]});
+    if roster.has_sent_mentions {
+        report["hasSentMentions"] = json!(true);
+    }
+    Ok(report)
 }
 
 /// Scene-anchor axis only. This does not construct a full disclosure context.

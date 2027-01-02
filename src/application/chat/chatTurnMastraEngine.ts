@@ -102,6 +102,7 @@ interface EligibilityInput {
   provider: string | null | undefined;
   apiVariant?: string | null;
   resolvedEndpointId?: string | null;
+  endpointId?: string | null;
   agentOff?: boolean;
   chatSessionId: string | null;
   projectId: string | null;
@@ -206,7 +207,7 @@ export type MastraTurnResult =
       response: Readonly<Record<string, unknown>>;
       outputTruncatedForContinuation: boolean;
     }
-  | { kind: "fallback" }
+  | { kind: "fallback"; reason?: "gate-closed" }
   | { kind: "cancelled" };
 
 function shouldUse(input: EligibilityInput): boolean {
@@ -217,7 +218,9 @@ function shouldUse(input: EligibilityInput): boolean {
       input.apiVariant,
       input.agentOff === true,
     ) ||
-    (input.provider === "openai-compatible" && !input.resolvedEndpointId) ||
+    (input.provider === "openai-compatible" &&
+      !input.resolvedEndpointId &&
+      !input.endpointId) ||
     !input.chatSessionId?.trim() ||
     !input.projectId ||
     (input.projectId === "default-project" && !input.projectLoaded) ||
@@ -374,6 +377,7 @@ export function createMastraTurnAttempt(
       provider: input.provider,
       apiVariant: input.route?.apiVariant,
       resolvedEndpointId: input.route?.resolvedEndpointId,
+      endpointId: input.route?.endpointId,
       agentOff: input.route?.surface === "chat",
       chatSessionId: input.chatSessionId,
       projectId: input.projectId,
@@ -442,7 +446,7 @@ export function createMastraTurnAttempt(
 
   return {
     preflight,
-    skip: () => dependencies.summaryDeferred(input.projectId),
+    skip: () => !admitted || dependencies.summaryDeferred(input.projectId),
 
     async run(context) {
       if (!admitted) {
@@ -851,8 +855,9 @@ export function createMastraTurnAttempt(
           admitted = false;
           context.onLegacyFallback();
           release();
-          return context.cancelBeforeTransport()
-            ? { kind: "cancelled" }
+          if (context.cancelBeforeTransport()) return { kind: "cancelled" };
+          return outcome.reason === "gate-closed" && !accepted
+            ? { kind: "fallback", reason: outcome.reason }
             : { kind: "fallback" };
         }
         if (outcome.kind === "context-window-exceeded") {

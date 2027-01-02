@@ -6,6 +6,7 @@
 //! snapshot, the window plan and the receipts of the Run, never on the Root.
 //! `RunReplay` builds it once per window and reuses it for every Root of the
 //! Run read under the same memo.
+use super::super::sent_mentions::SentMentions;
 use super::super::stage_provenance::VerifiedV2ContextArtifact;
 #[cfg(test)]
 use super::RunProofMemo;
@@ -81,6 +82,8 @@ pub(super) enum Outcome {
 struct WindowBinding {
     materials: Vec<segments::Material>,
     proof: prompt::RequestProof,
+    omitted: BTreeSet<String>,
+    skipped: bool,
     /// canonical source ref -> (how many materials carry it, the first one)
     by_source_ref: HashMap<String, (usize, usize)>,
 }
@@ -100,6 +103,7 @@ struct Fingerprint {
 /// failure is raised again, from the same verifier, by the next Root.
 #[derive(Default)]
 pub(super) struct RunReplay {
+    sent: Rc<SentMentions>,
     fingerprint: Option<Fingerprint>,
     segments: segments::SnapshotSegments,
     windows: HashMap<String, Rc<WindowBinding>>,
@@ -112,6 +116,13 @@ pub(super) struct RunReplay {
 }
 
 impl RunReplay {
+    pub(super) fn new(sent: Rc<SentMentions>) -> Self {
+        Self {
+            sent,
+            ..Self::default()
+        }
+    }
+
     /// Whether `digest` names a frozen accepted contract of `stage`. Only a
     /// hit is remembered; a miss is looked up again, as before.
     fn accepts_contract(&mut self, stage: &str, digest: &str) -> Result<bool> {
@@ -130,7 +141,7 @@ impl RunReplay {
         if self.fingerprint.as_ref() != Some(&fingerprint) {
             // The frozen contracts do not depend on the Run.
             let contracts = std::mem::take(&mut self.accepted_contracts);
-            *self = Self::default();
+            *self = Self::new(Rc::clone(&self.sent));
             self.accepted_contracts = contracts;
             self.fingerprint = Some(fingerprint);
         }
@@ -156,15 +167,22 @@ impl RunReplay {
             if receipt["contextSetDigest"] != context {
                 continue;
             }
-            let (digests, materials) = self.segments.observation(snapshot, window, receipt)?;
-            let proof = prompt::proof(receipt, digests)?;
-            matches.push((materials, proof));
+            let request = self
+                .segments
+                .observation(snapshot, window, receipt, &self.sent)?;
+            let proof = prompt::proof(receipt, request.digests)?;
+            matches.push((
+                request.materials,
+                proof,
+                request.omitted,
+                receipt["terminalStatus"] == "skipped",
+            ));
         }
         ensure!(
             matches.len() == 1,
             "observation-window-request-binding-invalid"
         );
-        let (materials, proof) = matches
+        let (materials, proof, omitted, skipped) = matches
             .pop()
             .ok_or_else(|| anyhow::anyhow!("missing observation request"))?;
         let mut by_source_ref: HashMap<String, (usize, usize)> = HashMap::new();
@@ -179,6 +197,8 @@ impl RunReplay {
         let bound = Rc::new(WindowBinding {
             materials,
             proof,
+            omitted,
+            skipped,
             by_source_ref,
         });
         self.windows.insert(window_id.to_owned(), Rc::clone(&bound));
@@ -236,9 +256,17 @@ pub(super) fn resolve_cached(
             return Ok(Outcome::Unsupported("component-recipe-unsupported"));
         }
         ensure!(
-            receipt["terminalStatus"] == "succeeded"
-                && receipt["parseStatus"] == "parsed"
-                && receipt["stageExecution"]["parentStageExecutionId"].is_null(),
+            receipt["stageExecution"]["parentStageExecutionId"].is_null()
+                && ((receipt["terminalStatus"] == "succeeded"
+                    && receipt["parseStatus"] == "parsed")
+                    || (stage == prompt::OBSERVATION
+                        && receipt["terminalStatus"] == "skipped"
+                        && receipt["parseStatus"] == "not-attempted"
+                        && receipt["responseDigest"].is_null()
+                        && cache.sent.allows_skip(&string_at(
+                            receipt,
+                            "/stageExecution/stageExecutionId"
+                        )?))),
             "no-repair-terminal-binding-invalid"
         );
     }
@@ -388,6 +416,9 @@ pub(super) fn resolve_cached(
     let mut materials = vec![];
     let mut proofs = vec![];
     let mut used_receipts = BTreeSet::new();
+    let sent = Rc::clone(&cache.sent);
+    let mut request = sent.request(true, &string_at(output, "/rootStageExecutionId")?);
+    let mut quotes = HashMap::new();
     for window in windows {
         let window_id = string_at(window, "/windowId")?;
         // Built on the first Root that reaches this window, one window at a
@@ -400,6 +431,21 @@ pub(super) fn resolve_cached(
         // Check evidence against its own ancestor request, including when
         // different windows expose overlapping canonical source ranges.
         let prefix = format!("{window_id}:");
+        if bound.skipped || !bound.omitted.is_empty() {
+            for observation in all_observations.iter().filter(|o| {
+                o["localId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(&prefix))
+            }) {
+                ensure!(!bound.skipped, "skipped-window-observation");
+                for evidence in array_at(observation, "/evidence")? {
+                    ensure!(
+                        !bound.omitted.contains(&string_at(evidence, "/sourceRef")?),
+                        "omitted-evidence-reference"
+                    );
+                }
+            }
+        }
         for observation in observations.iter().filter(|o| {
             o["localId"]
                 .as_str()
@@ -407,14 +453,24 @@ pub(super) fn resolve_cached(
         }) {
             for evidence in array_at(observation, "/evidence")? {
                 let source_ref = string_at(evidence, "/sourceRef")?;
-                let bound_material = match bound.by_source_ref.get(&source_ref) {
-                    Some(&(1, index)) => {
-                        bound.materials[index].content_digest
-                            == grimodex_core::canonical_json_digest(&evidence["quote"])?
-                    }
-                    _ => false,
+                let Some(&(1, index)) = bound.by_source_ref.get(&source_ref) else {
+                    anyhow::bail!("synthesis-source-material-binding-invalid");
                 };
-                ensure!(bound_material, "synthesis-source-material-binding-invalid");
+                let material = &bound.materials[index];
+                ensure!(
+                    material.content_digest
+                        == grimodex_core::canonical_json_digest(&evidence["quote"])?,
+                    "synthesis-source-material-binding-invalid"
+                );
+                let start = material.canonical_range["start"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("missing material start"))?;
+                let quote = request.render(
+                    &material.document_ref,
+                    start as usize,
+                    &string_at(evidence, "/quote")?,
+                )?;
+                quotes.insert(source_ref, quote);
             }
         }
         if required.contains(&window_id) {
@@ -422,12 +478,14 @@ pub(super) fn resolve_cached(
             proofs.push(bound.proof.clone());
         }
     }
+    request.finish()?;
     let syn_proof = prompt::proof(
         syn_receipts[0],
-        prompt::synthesis(
+        prompt::synthesis_with_quotes(
             &root.cluster_ref,
             &string_at(syn_receipts[0], "/componentContractDigest")?,
             observations,
+            &quotes,
         )?,
     )?;
     proofs.push(syn_proof);

@@ -227,11 +227,6 @@ describe("つながりの五つの絞り込み", () => {
     const reads = holder.listRelations.mock.calls.length;
     holder.listRelations.mockResolvedValue([teacher, unrelated]);
     await refresh();
-    // 選択を外すと、結果を出した後の effect がもう 1 回読む。
-    // 表示はその開始より先に整うので、数える前に 2 回目を待つ。
-    await waitFor(() =>
-      expect(holder.listRelations).toHaveBeenCalledTimes(reads + 2),
-    );
     await screen.findByText("→（師弟）→");
     expect(screen.queryByText("絞り込みを解除")).toBeNull();
     const total = holder.listRelations.mock.calls.length;

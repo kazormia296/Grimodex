@@ -1,6 +1,7 @@
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { Mapping, StepMap } from "@tiptap/pm/transform";
 import { clipPreview } from "./placedBeatPreview";
+import { extractBeatTextFromNode } from "./listPlacedBeats";
 
 const SCENE_BEAT_NODE_NAME = "sceneBeat";
 const MAX_PREVIEW_BEATS = 8;
@@ -68,7 +69,7 @@ function snapshotSceneBeat(
     beatType: (node.attrs.beatType ?? "free") as string,
     pov: (node.attrs.pov ?? null) as string | null,
     content: node.content.toJSON() as unknown[],
-    previewText: normalizePreview(node.textContent),
+    previewText: normalizePreview(extractBeatTextFromNode(node, () => "")),
     pos,
   };
 }

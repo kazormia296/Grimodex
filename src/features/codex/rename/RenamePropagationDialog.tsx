@@ -63,22 +63,25 @@ export function RenamePropagationDialog() {
   );
   const ambiguous = pending?.result.ambiguous ?? false;
 
-  // Default selection: ambiguous → none; otherwise every non-ruby row.
-  // Re-initialised whenever a new rename session opens (idiomatic effect, not
-  // a render-phase setState which can wedge re-renders across sessions).
+  const initialReading =
+    occurrences.find((o) => o.rubyReading)?.rubyReading ?? "";
+  // 読みが分かれる時は、ルビの行を作者が選んだ時だけ改名する。
   const [checked, setChecked] = useState<Record<string, boolean>>({});
-  const [rubyReading, setRubyReading] = useState("");
+  // 未編集の時だけ各行の読みを残す。初期値への書き戻しも編集に含める。
+  const [rubyReading, setRubyReading] = useState<string>();
   useEffect(() => {
     if (!pending) return;
+    const mixed = occurrences.some(
+      (o) => o.rubyReading !== undefined && o.rubyReading !== initialReading,
+    );
     const init: Record<string, boolean> = {};
-    for (const o of pending.result.occurrences) {
-      init[occKey(o)] = !pending.result.ambiguous && !o.ruby;
+    for (const o of occurrences) {
+      init[occKey(o)] =
+        !ambiguous && !o.ruby && !(mixed && o.rubyReading !== undefined);
     }
     setChecked(init);
-    setRubyReading(
-      pending.result.occurrences.find((o) => o.rubyReading)?.rubyReading ?? "",
-    );
-  }, [pending]);
+    setRubyReading(undefined);
+  }, [pending, occurrences, ambiguous, initialReading]);
 
   const groups = useMemo<Group[]>(() => {
     const labels = kindLabels();
@@ -167,7 +170,7 @@ export function RenamePropagationDialog() {
             <span>{t("codex.rename.rubyReading")}</span>
             <input
               type="text"
-              value={rubyReading}
+              value={rubyReading ?? initialReading}
               onChange={(e) => setRubyReading(e.target.value)}
               disabled={isApplying}
               data-testid="rename-ruby-reading"

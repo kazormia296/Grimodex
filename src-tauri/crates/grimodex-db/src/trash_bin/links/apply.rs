@@ -225,12 +225,14 @@ impl Outcome {
     // 通常の復元と保留の再開のどちらも、番号を解決してから最初の書込みの前に一度だけ控える。
     fn collect_before(&mut self, owner: &Owner<'_>, row: &Value) -> anyhow::Result<Skip> {
         for field in ["event_id", "foreshadow_id"] {
-            let Some(mut peer) = key(row, field) else {
-                continue;
+            let peer = match (owner.kind, field) {
+                ("foreshadow", "foreshadow_id") => owner.id,
+                ("foreshadow", _) => continue,
+                _ => match key(row, field) {
+                    Some(peer) => peer,
+                    None => continue,
+                },
             };
-            if field == "foreshadow_id" && owner.kind == "foreshadow" {
-                peer = owner.id;
-            }
             let before = match self.before.entry((field, peer.to_owned())) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
@@ -676,6 +678,50 @@ impl Owner<'_> {
                 crate::foreshadow::restore_payoff_scene_in_tx(
                     conn, project, foreshadow, scene, from, to,
                 )?
+            }
+            "setups" | "payoffs" | "payoffSupport" if self.kind == "foreshadow" => {
+                let Some(scene) = key(row, "sceneId") else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("tree_nodes", scene)? {
+                    return Ok(Some(reason));
+                }
+                if name == "payoffs"
+                    && row["isPrimary"] == 1
+                    && history::payoff_released(conn, project, id, None)?
+                {
+                    return Ok(Some(NOT_RESTORED));
+                }
+                let mut child = row.clone();
+                let now = Utc::now().timestamp_millis();
+                child["foreshadowId"] = json!(id);
+                child["createdAt"] = json!(now);
+                child["updatedAt"] = json!(now);
+                return crate::narrative_extraction::restore_foreshadow_scene_link(
+                    conn, name, child, scene,
+                );
+            }
+            "codexLink" if self.kind == "foreshadow" => {
+                let Some(entry) = key(row, "codexEntryId") else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("codex_entries", entry)? {
+                    return Ok(Some(reason));
+                }
+                // 項目の結びには固有の番号がないので、元の伏線と先に戻した写しを調べる。
+                let occupied: bool = conn.query_row(
+                    &format!("{RESTORED_IDS}
+                        SELECT EXISTS(SELECT 1 FROM foreshadows f
+                        WHERE f.project_id=?1 AND f.id IN copies AND (f.id=?3 OR EXISTS(
+                            SELECT 1 FROM foreshadow_codex_links l
+                            WHERE l.foreshadow_id=f.id AND l.codex_entry_id=?4)))"),
+                    [project, "foreshadow", self.original, entry],
+                    |r| r.get(0),
+                )?;
+                if occupied {
+                    return Ok(Some(OCCUPIED));
+                }
+                usize::from(crate::foreshadow::restore_codex_link_in_tx(conn, id, entry)?)
             }
             "setups" | "payoffs" | "payoffSupport" if self.kind == "scene" => {
                 let Some(foreshadow) = key(row, "foreshadow_id") else {
@@ -1136,6 +1182,7 @@ pub(in crate::trash_bin) fn finish(
     payload: &Value,
     restored: &mut super::super::RestoredStructure,
     outcome: &mut Outcome,
+    deleted_foreshadow: Option<unsaved::DeletedForeshadow>,
 ) -> anyhow::Result<()> {
     let Some(original) = key(payload, "originalId") else {
         return Ok(());
@@ -1210,6 +1257,9 @@ pub(in crate::trash_bin) fn finish(
         if let Some(reason) = owner.connect(name, &row, 0, outcome)? {
             outcome.skip(name, reason, 1);
         }
+    }
+    if let Some(before) = deleted_foreshadow {
+        owner.restore_children(before, outcome)?;
     }
     pending::resume(&owner, outcome)?;
     outcome.append_changes(conn, project)

@@ -315,6 +315,26 @@ describe("文書の概要の改名", () => {
     expect(h.notify).not.toHaveBeenCalled();
   }
 
+  it("読みの指定がない改名では本文の各ルビの読みを保った文書を渡す", async () => {
+    const paragraphs = (base: string) =>
+      ["アリス", "あの子"].map((annotation) => ({
+        type: "paragraph",
+        content: [{ type: "ruby", attrs: { base, annotation } }],
+      }));
+    const content = JSON.stringify({
+      type: "doc",
+      content: paragraphs("Alice"),
+    });
+    const found = await prepare([{ id: "a", summary: "", content }]);
+    expect(found.map((o) => o.rubyReading)).toEqual(["アリス", "あの子"]);
+    expect(await apply(found)).toEqual({ applied: 2 });
+    const [update] = lastUpdates();
+    expect(update).toMatchObject({ kind: "codex-content", refId: "a" });
+    expect(JSON.parse(update!.value)).toMatchObject({
+      content: paragraphs("Bobby"),
+    });
+  });
+
   it("概要の平文から旧名を見つけ、適用は選んだ範囲だけを替えた文書、取り消しは読んだ保存値を渡す", async () => {
     const marked = (text: string) =>
       `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"${text}","marks":[{"type":"authorship","attrs":{"traceId":"Alice"}}]}]}]}`;

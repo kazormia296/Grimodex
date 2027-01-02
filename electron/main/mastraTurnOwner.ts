@@ -3128,6 +3128,7 @@ export function createMastraTurnOwner(
           },
           { backend, shell: {}, secrets: options.secrets },
           "mastra_agent_turn_start",
+          true,
         ),
         forcedRace,
       ]);

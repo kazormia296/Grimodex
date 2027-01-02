@@ -15,6 +15,8 @@ pub use super::material_membership_root::{
 #[serde(rename_all = "camelCase")]
 pub struct MaterialRosterReport {
     pub diagnostic_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_sent_mentions: bool,
     pub status: RosterStatus,
     pub revision_id: String,
     pub run_id: Option<String>,
@@ -35,10 +37,14 @@ pub fn inspect_material_roster(
     project_id: &str,
     revision_id: &str,
 ) -> Result<MaterialRosterReport> {
-    let root =
+    let mut root =
         read_root_material_with_memo(conn, project_id, revision_id, &mut RunProofMemo::default())?;
+    let count = root.verified_artifacts.len();
+    root.verified_artifacts
+        .retain(|a| a.artifact_kind != super::repository::SENT_MENTIONS);
     Ok(MaterialRosterReport {
         diagnostic_only: true,
+        has_sent_mentions: root.verified_artifacts.len() != count,
         status: root.status,
         revision_id: root.revision_id,
         run_id: root.run_id,

@@ -1,4 +1,4 @@
-//! 外部の送信処理と一往復だけ共有する認可。通信中はロックを持たない。
+//! 校閲の認可・送信・監査。通信中はロックを持たない。
 use crate::*;
 use grimodex_ai::{
     post_effect_wire, prepare_post_effect_request, PostEffectOutputTokenLimit,
@@ -12,23 +12,39 @@ use Reject::*;
 
 mod confirm;
 mod finish;
+mod native;
 mod prepare;
+pub use native::{resolve_api_key, Credentials, SendDisposition, SentScene, SEND_DEADLINE};
 mod results;
 
 pub type Permit = Box<dyn Fn() -> bool + Send>;
+
+#[derive(Clone, Copy)]
+pub enum Check {
+    Dispatch,
+    Reply,
+}
 
 /// 開始元の Native adapter。pin は正規化した workspace と caller を照合し、
 /// 参加 lease を保持する。終了判定は停止要求やタイムアウトではなく実際の終了を返す。
 pub trait DispatchHost: Send + Sync + 'static {
     type Runtime: PostEffectRuntime;
     fn pin(&self, expected_workspace_path: &str, caller: &Caller) -> Result<Self::Runtime, Reject>;
-    fn current(&self, caller: &Caller, db: &PinnedWorkspaceDb) -> bool;
+    fn current(&self, caller: &Caller, db: &PinnedWorkspaceDb, check: Check) -> Result<(), Reject>;
     fn acquire(&self, caller: &Caller) -> Option<Permit>;
+    /// 停止の受付から registry への通知までの間も、失効した参加・許可を見落とさない。
+    fn stop_requested(&self) -> bool;
+    fn revoked(&self, check: Check) -> bool;
     fn transports_closed(&self, run_id: &str) -> bool;
     fn worker_exited(&self, run_id: &str) -> bool;
+    #[cfg(test)]
+    fn now(&self) -> (tokio::time::Instant, std::time::SystemTime);
+    #[cfg(test)]
+    fn hold_read(&self) -> bool;
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Caller {
     pub profile_id: String,
     pub caller_id: String,
@@ -55,6 +71,7 @@ pub struct Route {
     pub output_token_limit: PostEffectOutputTokenLimit,
 }
 
+#[derive(Clone)]
 pub struct SceneKey {
     pub index: u32,
     pub scene_id: String,
@@ -84,30 +101,46 @@ pub enum Prepared {
     },
 }
 
-pub struct Envelope {
+pub(crate) struct Envelope {
     pub route: Route,
     pub material_ref: String,
     pub body_utf8: Vec<u8>,
 }
 
-pub enum Step {
+pub(crate) enum Step {
     Issue,
     Consume { authorization: String },
 }
 
-pub enum Confirmation {
-    Authorized { authorization: String },
+pub(crate) enum Confirmation {
+    Authorized {
+        authorization: String,
+    },
     DispatchNow,
-    Refresh { plan: ScenePlan },
+    Refresh {
+        #[cfg(test)]
+        plan: ScenePlan,
+    },
     Empty,
 }
 
-pub enum Outcome {
+pub(crate) enum Outcome {
+    #[cfg(test)]
     Success(PostEffectAiOutput),
-    Failure { message: String },
+    Reply {
+        raw_response: String,
+        response: Value,
+    },
+    Failure {
+        message: String,
+    },
+    Cancelled,
+    PermitRevoked,
+    Deadline,
 }
 
-pub struct Recorded {
+#[cfg(test)]
+pub(crate) struct Recorded {
     pub response_audited: bool,
 }
 
@@ -179,6 +212,8 @@ struct Entry<H: DispatchHost> {
     host: H,
     rt: H::Runtime,
     stopping: std::sync::atomic::AtomicBool,
+    // false の更新は次の番、true は中止・停止・終了。待ち始める前の中止も保持する。
+    signal: tokio::sync::watch::Sender<bool>,
     run: Mutex<Run>,
 }
 
@@ -196,6 +231,7 @@ struct Run {
     next_issue: usize,
     next_save: usize,
     stop: Option<String>,
+    closing: bool,
     recovering: bool,
     recovery_audit_failed: bool,
     finished: bool,
@@ -222,6 +258,8 @@ enum Material {
 }
 
 struct Dispatch {
+    #[cfg(test)]
+    native: bool,
     permit: Permit,
     guard: AuditTerminalGuard<WorkspaceAuthority>,
 }

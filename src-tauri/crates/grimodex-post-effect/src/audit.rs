@@ -252,6 +252,17 @@ impl AuditTerminalGuard<WorkspaceAuthority> {
         self.fallback_details = json!({});
     }
 
+    pub(crate) fn interrupted(&mut self, deadline_error: Option<&str>) -> anyhow::Result<()> {
+        if let Some(message) = deadline_error {
+            self.fallback_event_type = "execution.failed";
+            self.fallback_phase = "deadline_after_dispatch_outcome_unknown";
+            self.fallback_details = json!({"error": {"message": message}});
+        } else {
+            self.fallback_phase = "cancelled_after_dispatch_outcome_unknown";
+        }
+        self.append_fallback()
+    }
+
     pub(crate) fn reject_uncalled(
         &mut self,
         error: &crate::send::PostEffectReject,
@@ -648,21 +659,6 @@ impl<S: PostEffectAuditAppender + ?Sized> AuditTerminalGuard<S> {
         &mut self,
         result: Result<&PostEffectAiOutput, impl Into<AuditDiagnostic>>,
     ) -> anyhow::Result<()> {
-        self.append_with_terminal(result, "execution.succeeded")
-    }
-
-    pub(crate) fn append_cancelled(
-        &mut self,
-        result: Result<&PostEffectAiOutput, impl Into<AuditDiagnostic>>,
-    ) -> anyhow::Result<()> {
-        self.append_with_terminal(result, "execution.cancelled")
-    }
-
-    fn append_with_terminal(
-        &mut self,
-        result: Result<&PostEffectAiOutput, impl Into<AuditDiagnostic>>,
-        terminal_type: &'static str,
-    ) -> anyhow::Result<()> {
         let capture_state = self.fallback_capture_state;
         let output = match result {
             Ok(output) => output,
@@ -727,7 +723,7 @@ impl<S: PostEffectAuditAppender + ?Sized> AuditTerminalGuard<S> {
             event(
                 &self.context,
                 &self.execution_id,
-                terminal_type,
+                "execution.succeeded",
                 json!({
                     "captureState": capture_state,
                     "clientDispatchAttempted": true,

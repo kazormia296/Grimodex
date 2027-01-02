@@ -1,3 +1,7 @@
+import {
+  createSendVisibilityGuard,
+  type SendVisibilityGuard,
+} from "@/features/ai-context/sendVisibilityGuard";
 import { toolsForChatRoute } from "@/../electron/shared/chatFigureTool";
 import { isUiOperationTool } from "@/../electron/shared/mastraUiToolDefinitions";
 import {
@@ -27,6 +31,8 @@ import {
 type RouteOverride = Pick<RolePathModel, "model" | "provider" | "endpointId">;
 
 interface AgentSendToLLMDeps {
+  /** 回の中で共有する見せ方の控え。未指定なら送り手ごとに作る。 */
+  visibilityGuard?: SendVisibilityGuard;
   turnRoute: ResolvedChatTurnRoute | null;
   xprov: RouteOverride | null;
   agentRole: RouteOverride | undefined;
@@ -85,6 +91,8 @@ export function createAgentSendToLLM(
   let { sendSources, systemCacheSegmentsForAgent, systemVolatileTailForAgent } =
     deps;
   let rebuilt: ChatSystem | undefined;
+  // 回の中の送信は同じ版の控えで比べる（道具の結果の後に作品の見せ方が変わったら送らない）。
+  const visibilityGuard = deps.visibilityGuard ?? createSendVisibilityGuard();
   return async (msgs, tools) => {
     if (rebuilt && msgs[0]?.role === "system")
       msgs = [{ role: "system", content: rebuilt.prompt }, ...msgs.slice(1)];
@@ -155,6 +163,7 @@ export function createAgentSendToLLM(
         executionId,
         parentExecutionId,
         chatMessageId: assistantMessageId,
+        visibilityGuard,
         ...(sendSources && {
           sendSources,
           onSendAccepted: (system, id) => {

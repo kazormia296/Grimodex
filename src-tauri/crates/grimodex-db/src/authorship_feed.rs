@@ -242,6 +242,7 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
 
 mod base_detail;
 mod codex_entry;
+mod note;
 mod phase;
 mod scene;
 mod snippet;

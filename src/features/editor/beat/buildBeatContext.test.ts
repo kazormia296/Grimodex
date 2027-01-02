@@ -170,6 +170,24 @@ describe("buildBeatContextForGeneration — codexSummaries", () => {
     editor.destroy();
   });
 
+  it("ルビを付けた名前は親文字で生成の指示に入る", async () => {
+    const editor = createEditorWithBeat([
+      { type: "ruby", attrs: { base: "朱音", annotation: "あかね" } },
+      { type: "text", text: "が走る" },
+    ]);
+    const result = await buildBeatContextForGeneration(
+      editor,
+      "b1",
+      "scene-1",
+      "p1",
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      ctx: { instructions: "朱音が走る" },
+    });
+    editor.destroy();
+  });
+
   it("mention のみの beat は instructions 非空として生成へ進む", async () => {
     const editor = createEditorWithBeat([
       {

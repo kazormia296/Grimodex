@@ -24,11 +24,13 @@ export interface RubyTarget {
 function dispatchAsOwnUndoStep(
   view: EditorView,
   tr: EditorView["state"]["tr"],
-): void {
+): boolean {
   // 継いだ作者の印を、AiEditedPlugin が「人の編集」として外さないようにする。
   tr.setMeta("programmaticInsert", true);
   view.dispatch(closeHistory(tr));
-  if (!view.isDestroyed) view.dispatch(closeHistory(view.state.tr));
+  if (view.isDestroyed || view.state.doc.eq(tr.before)) return false;
+  view.dispatch(closeHistory(view.state.tr));
+  return true;
 }
 
 /** 範囲の字を、文字ごとの作者の印を保ったままルビにする。範囲の字が base と違えば何もしない。 */
@@ -56,8 +58,7 @@ export function applyRubyToRange(
   }
   tr.replaceWith(from, to, node);
   prepare?.(tr);
-  dispatchAsOwnUndoStep(view, tr);
-  return true;
+  return dispatchAsOwnUndoStep(view, tr);
 }
 
 /** そのルビだけを外し、親文字を文字ごとの作者の印ごと戻す。 */
@@ -69,8 +70,7 @@ export function removeRubyAt(view: EditorView, target: RubyTarget): boolean {
   }
   const { tr } = view.state;
   unsetRubyInRange(tr, target.from, target.from + node.nodeSize);
-  dispatchAsOwnUndoStep(view, tr);
-  return true;
+  return dispatchAsOwnUndoStep(view, tr);
 }
 
 /**
