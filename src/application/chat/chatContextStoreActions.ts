@@ -225,6 +225,12 @@ export function createChatContextStoreActions(
         }
       } catch (error) {
         console.error("[buildPromptForCopy] context fetch failed:", error);
+        // 畳んだ返答の要約は文脈に入る。文脈を組めない時に、返答も要約も無い文を作らない。
+        if (
+          !routePolicy.publicWebSearchPath &&
+          messages.some((row) => row.isSummarized)
+        )
+          throw error;
       }
 
       const body = routePolicy.useAgentPath
