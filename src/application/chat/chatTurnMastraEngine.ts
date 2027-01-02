@@ -19,6 +19,7 @@ import {
 } from "@/../electron/shared/mastraUiToolDefinitions";
 import { chatToolAllowed } from "@/../electron/shared/chatFigureTool";
 import { classifyStreamEnd } from "@/../electron/shared/chatStreamEnd";
+import { mastraStartSystemWire } from "./mastraStartSystemWire";
 import {
   isMastraAgentTurnProvider,
   MASTRA_AGENT_WRITE_TOOL_NAMES,
@@ -725,7 +726,21 @@ export function createMastraTurnAttempt(
             sourcesChanged = false;
             // 受付待ちの間にも会話は切り替わる。受理後はこの値との差だけを通知する。
             sessionVisible = context.isSessionVisible();
-            const request = { ...checked, sessionVisible };
+            // 後ろの system（前の会話の行）を、提供元ごとの従来の送り方に合わせる。
+            const wire = mastraStartSystemWire({
+              route: checked.route,
+              messages: checked.messages,
+              systemCacheSegments: checked.systemCacheSegments,
+              systemVolatileTail: checked.systemVolatileTail,
+              fallbackSystem: checked.loop.fallbackSystem,
+            });
+            const request = {
+              ...checked,
+              messages: wire.messages,
+              systemVolatileTail: wire.systemVolatileTail,
+              loop: { ...checked.loop, fallbackSystem: wire.fallbackSystem },
+              sessionVisible,
+            };
             outcome = await dependencies.startMastraAgentTurn(request, () => {
               context.checkRunningAuthority();
               if (context.signal.aborted) return false;

@@ -1,0 +1,45 @@
+{
+  "route": "openrouter-claude-cache",
+  "provider": "openrouter",
+  "model": "anthropic/claude-reference",
+  "apiVariant": null,
+  "current": {
+    "messages": [
+      {
+        "role": "system",
+        "content": "P"
+      },
+      {
+        "role": "system",
+        "content": "R"
+      },
+      {
+        "role": "user",
+        "content": "Q"
+      }
+    ],
+    "systemCacheSegments": [
+      "S1",
+      "S2"
+    ],
+    "systemVolatileTail": null
+  },
+  "adapter": {
+    "messages": [
+      {
+        "role": "system",
+        "content": "P\nR"
+      },
+      {
+        "role": "user",
+        "content": "Q"
+      }
+    ],
+    "systemCacheSegments": [
+      "S1",
+      "S2"
+    ],
+    "systemVolatileTail": "R"
+  },
+  "sentSystemText": "S1\nS2\nR"
+}
