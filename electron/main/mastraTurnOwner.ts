@@ -4305,10 +4305,9 @@ export function createMastraTurnOwner(
           uiToolResults.delete(key);
           const writeResult = writeToolResults.get(key);
           writeToolResults.delete(key);
-          loopState = recordToolResultTokens(
-            loopState,
-            uiResult?.tokensUsed ?? tokens,
-          );
+          // adapter は、失敗した道具を 0 で、切った結果を切った後の数で知らせる。
+          const tokensUsed = uiResult?.error ? uiResult.tokensUsed : tokens;
+          loopState = recordToolResultTokens(loopState, tokensUsed);
           const recordIndex = toolCallRecordIndexes.get(key);
           if (recordIndex !== undefined) {
             const record = toolCallRecords[recordIndex];
@@ -4325,7 +4324,7 @@ export function createMastraTurnOwner(
                   turn.recordingRefused && summary === MASTRA_WRITE_REFUSED
                     ? MASTRA_WRITE_REFUSED_SUMMARY
                     : (refusal ?? row),
-                tokensUsed: uiResult?.tokensUsed ?? tokens,
+                tokensUsed,
                 ...(uiResult?.undoId ? { undoId: uiResult.undoId } : {}),
                 ...(writeResult ? { content: writeResult.content } : {}),
                 ...(typeof writeResult?.undoId === "string"

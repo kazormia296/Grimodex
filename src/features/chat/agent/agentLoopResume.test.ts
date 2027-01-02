@@ -371,6 +371,26 @@ describe("agent loop の途中経過", () => {
     }
   });
 
+  it.each([
+    ["切らない結果は、道具が数えた数のまま", 100, 7, 7],
+    ["切った結果は、切った文の数", 40, 90, null],
+    ["切った文より小さい数は増やさない", 40, 3, 3],
+  ])("%sを控える", (_, tokenBudget, tokensUsed, expected) => {
+    const cut = formatAgentLoopToolResult(
+      {
+        name: "get_scene",
+        toolCallId: "tool",
+        content: "あ".repeat(20),
+        summary: "場面",
+        tokensUsed,
+      },
+      tokenBudget,
+      (text) => text.length,
+    );
+    expect(cut.content.includes("[truncated: ")).toBe(tokenBudget === 40);
+    expect(cut.tokensUsed).toBe(expected ?? cut.content.length);
+  });
+
   it("途中経過の通知と再開を省略しても、整形済みの会話と実行結果を保つ", async () => {
     const { options, sent } = script();
     const first = expectedBatch(fixture.turns[0]);

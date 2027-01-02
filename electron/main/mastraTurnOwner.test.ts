@@ -5054,11 +5054,11 @@ describe("M4 read bindings (T-b)", () => {
         name: "list_chapters",
         params: {},
         resultSummary: "1 nodes (parts/chapters/scenes)",
-        tokensUsed: chapterText.length,
+        tokensUsed: truncatedChapterText.length,
       },
     ]);
     expect(ownerLoop?.usage).toEqual({
-      totalTokens: chapterText.length,
+      totalTokens: truncatedChapterText.length,
       tokensIn: 12,
       tokensOut: 5,
       cost: 0.1 + 0.2,
@@ -5125,7 +5125,7 @@ describe("M4 read bindings (T-b)", () => {
         toolName: "list_chapters",
         totalCalls: 2,
         maxCalls: 10,
-        tokensUsed: chapterText.length,
+        tokensUsed: truncatedChapterText.length,
         tokenBudget,
       },
     ]);
@@ -5693,6 +5693,8 @@ describe("M4 read bindings (T-b)", () => {
         loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
       });
       const steps = memoryStepMocks(request.chatMessageId);
+      // 予算の 25% で切った結果は、段の控えにも切った後の長さで数える。
+      const cut = `${"r".repeat(500)}...[truncated: 元 600 tokens]`;
       const memoryMessageWrite = vi.fn(
         async ({
           messages,
@@ -5710,9 +5712,9 @@ describe("M4 read bindings (T-b)", () => {
         ...steps,
       } as unknown as NativeMemoryBackend);
       const execute = vi.fn(async () => ({
-        text: "result",
+        text: "r".repeat(600),
         summary: "result",
-        tokensUsed: 1,
+        tokensUsed: 600,
       }));
       const reply = responseWith(
         stopReason,
@@ -5762,7 +5764,7 @@ describe("M4 read bindings (T-b)", () => {
         );
         expect(steps.memoryStepFill).toHaveBeenCalledWith(
           expect.objectContaining({
-            counts: { tokensUsed: 1, limitNoticeSend: 2 },
+            counts: { tokensUsed: cut.length, limitNoticeSend: 2 },
           }),
         );
       }
@@ -5774,7 +5776,7 @@ describe("M4 read bindings (T-b)", () => {
       expect(parts).toMatchObject([
         {
           type: "tool-invocation",
-          toolInvocation: { state: "result", result: "result" },
+          toolInvocation: { state: "result", result: cut },
         },
         { type: "step-start" },
         { type: "text", text: "final reply" },
@@ -10312,6 +10314,43 @@ describe("MP-5 main-owned question holds", () => {
     expect(h.owner.activeTurnCount()).toBe(0);
   });
 
+  it.each([
+    ["切った結果は、AI に渡した文の数", 5_000, undefined, null],
+    ["失敗した道具は、画面が数えた数", 9, "failed", 9],
+  ])(
+    "画面の道具の%sを予算と記録に入れる",
+    async (_, tokensUsed, error, expected) => {
+      const { h, context, pending, start, question } =
+        await startAdapterPendingUiTool(
+          "get_ui_state",
+          {},
+          {
+            tokenBudget: 1_000,
+          },
+        );
+      const answer = answerForQuestion(question);
+      await h.owner.answer(context, {
+        ...answer,
+        result: {
+          ...answer.result,
+          content: error ? null : { text: "a".repeat(4_989) },
+          tokensUsed,
+          ...(error ? { error } : {}),
+        },
+      });
+      const delivered = await pending.catch(() => "");
+      if (!error) expect(delivered).toContain("[truncated: ");
+      const count = expected ?? delivered.length;
+      await expect(start).resolves.toMatchObject({
+        loopResult: {
+          stoppedReason: "completed",
+          toolCallRecords: [{ name: "get_ui_state", tokensUsed: count }],
+          usage: { totalTokens: count },
+        },
+      });
+    },
+  );
+
   it("ignores forged resume and approval fields in the real tool adapter context", async () => {
     const { h, context, pending, start, question } =
       await startAdapterPendingUiTool(
@@ -12072,6 +12111,9 @@ describe("MP-5 main-owned question holds", () => {
       let nested: unknown = "leaf";
       for (let i = 0; i < 61; i++) nested = { child: nested };
       const second = { entityId: "item-2", undoJournalId: "undo-2", nested };
+      const secondText = JSON.stringify(second);
+      // 予算 2000 の 25% で切った、AI に渡す文。
+      const delivered = `${secondText.slice(0, 500)}...[truncated: 元 ${secondText.length} tokens]`;
       const writer = vi
         .fn<(payload: unknown) => Promise<string>>()
         .mockResolvedValueOnce(JSON.stringify(first))
@@ -12115,8 +12157,7 @@ describe("MP-5 main-owned question holds", () => {
       expect(result.loopResult).toMatchObject({
         stoppedReason: reason,
         usage: {
-          totalTokens:
-            JSON.stringify(first).length + JSON.stringify(second).length,
+          totalTokens: JSON.stringify(first).length + delivered.length,
         },
       });
       const records = result.loopResult!.toolCallRecords;

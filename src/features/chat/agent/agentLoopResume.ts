@@ -128,7 +128,8 @@ export function formatAgentLoopToolResult(
   tokenBudget: number,
   countTokens: (content: string) => number,
 ): ToolResultCut {
-  const { toolCallId, error, summary, tokensUsed, exposure } = result;
+  const { toolCallId, error, summary, exposure } = result;
+  let { tokensUsed } = result;
   // not-found 系は content:null + summary に理由を載せて返ってくる。
   // JSON.stringify(null) の literal "null" を LLM に渡さず summary を会話へ
   // 格上げする（summary も空なら明示の not-found メッセージ）。
@@ -148,6 +149,8 @@ export function formatAgentLoopToolResult(
       Math.floor((content.length * tokenCap) / contentTokens),
     );
     content = `${content.slice(0, keepChars)}...[truncated: 元 ${contentTokens} tokens]`;
+    // 会話に積むのは切った文なので、予算にもその分だけを数える。
+    tokensUsed = Math.min(tokensUsed, countTokens(content));
   }
   return {
     kind: "tool_result",
