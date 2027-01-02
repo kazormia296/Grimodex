@@ -1,8 +1,7 @@
 import { create } from "zustand";
 import { globalSettingsRepository } from "@/lib/globalSettings/repository";
 import type { GlobalSettings } from "@/lib/globalSettings/GlobalSettings";
-import { parseShowConfig } from "./mapApi";
-import { DEFAULT_SHOW, DEFAULT_GALAXY_FILTERS } from "./types";
+import { DEFAULT_SHOW, DEFAULT_GALAXY_FILTERS, parseShowConfig } from "./types";
 import type {
   MapMode,
   ShowFlags,
