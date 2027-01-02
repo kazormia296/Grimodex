@@ -6,6 +6,8 @@ import {
   beatDocOfList,
   clearAllUnplacedBeatBases,
   clearUnplacedBeatBasis,
+  getUnplacedBeatBasis,
+  runningBodySave,
 } from "./unplacedBeatBasis";
 
 export interface UnplacedBeat {
@@ -102,14 +104,33 @@ export function isUnplacedBeatListReplacedSince(
   );
 }
 
-// 帯の「再読み込み」を押した時の列。次の読込みが、この列のままの時だけ未保存の編集を置き換えてよい。
+// 作者が捨てると選んだ時（帯の「再読み込み」、保存せずに閉じる）の、基点と列。次の読込みが、どちらも
+// このままの時だけ未保存の編集を置き換えてよい。
 const discards = new Map<string, string>();
 
-export function allowBeatDiscard(sceneId: string): void {
-  discards.set(
-    sceneId,
+function beatDiscardMark(sceneId: string): string {
+  return JSON.stringify([
+    getUnplacedBeatBasis(sceneId)?.doc,
     beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId)),
-  );
+  ]);
+}
+
+export function allowBeatDiscard(sceneId: string): void {
+  const rows = () => useUnplacedBeatsStore.getState().sceneBeats[sceneId];
+  const allowed = { rows: rows(), mark: beatDiscardMark(sceneId) };
+  discards.set(sceneId, allowed.mark);
+  // 走っている保存が書けると基点が進む。許しを取り消さず、列も変わっていなければ、進んだ基点で付け直す。
+  void runningBodySave(sceneId)?.then(() => {
+    if (discards.get(sceneId) === allowed.mark && rows() === allowed.rows) {
+      discards.set(sceneId, beatDiscardMark(sceneId));
+    }
+  });
+}
+
+/** すべての画面を保存せずに閉じる時の扱い。開いたままの画面があり得るため、列は次の読込みで差し替える。 */
+export function allowAllBeatDiscards(): void {
+  const { sceneBeats } = useUnplacedBeatsStore.getState();
+  for (const sceneId of Object.keys(sceneBeats)) allowBeatDiscard(sceneId);
 }
 
 /** 「編集中の内容を保持」を選んだ時と、読込みが終わった時（失敗を含む）に取り消す。 */
@@ -119,11 +140,7 @@ export function revokeBeatDiscard(sceneId: string): void {
 
 /** 押した後に打っていれば、列が変わっているので false。 */
 export function isBeatDiscardAllowed(sceneId: string): boolean {
-  const doc = discards.get(sceneId);
-  return (
-    doc !== undefined &&
-    doc === beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId))
-  );
+  return discards.get(sceneId) === beatDiscardMark(sceneId);
 }
 
 /**

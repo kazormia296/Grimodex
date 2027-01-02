@@ -11,6 +11,7 @@ import {
   markSpansOf,
   placementSpanFor,
   removeAnnotationMarks,
+  skipsSceneBeats,
 } from "./annotationSpans";
 import type { ResolvedRange } from "./resolveAnnotationRange";
 
@@ -93,6 +94,7 @@ export function applyAnnotationsToEditor(
       const seen: Array<{ id: string; quote: string }> = [];
       for (const ann of annotations) {
         if (ann.status !== "open") continue;
+        const skipBeats = skipsSceneBeats(ann.category);
         const spans = markSpansOf(tr.doc, ann.id);
         if (spans.length > 1) {
           removeAnnotationMarks(tr, ann.id);
@@ -100,7 +102,12 @@ export function applyAnnotationsToEditor(
         }
         if (spans.length === 1) {
           const span = spans[0]!;
-          const target = appliedSpanFor(tr.doc, ann.id, ann.textSnapshot);
+          const target = appliedSpanFor(
+            tr.doc,
+            ann.id,
+            ann.textSnapshot,
+            skipBeats,
+          );
           if (target && (target.from !== span.from || target.to !== span.to)) {
             removeAnnotationMarks(tr, ann.id);
             addAnnotationMark(tr, markType, target, ann);
@@ -108,7 +115,12 @@ export function applyAnnotationsToEditor(
           seen.push({ id: ann.id, quote: ann.textSnapshot ?? "" });
           continue;
         }
-        const target = placementSpanFor(tr.doc, ann, placed.has(ann.id));
+        const target = placementSpanFor(
+          tr.doc,
+          ann,
+          placed.has(ann.id),
+          skipBeats,
+        );
         if (target) {
           addAnnotationMark(tr, markType, target, ann);
           seen.push({ id: ann.id, quote: ann.textSnapshot ?? "" });

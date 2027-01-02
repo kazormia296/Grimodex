@@ -103,7 +103,7 @@ export function findTagEnd(
  * The index after the end tag `</name>` that closes a raw-text element (script, style, the
  * scene break), or the end of the body when it never closes.
  */
-function skipThrough(html: string, from: number, name: string): number {
+export function skipThrough(html: string, from: number, name: string): number {
   let j = from;
   for (;;) {
     const k = html.indexOf("</", j);

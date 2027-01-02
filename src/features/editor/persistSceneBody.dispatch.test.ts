@@ -118,7 +118,10 @@ vi.mock("@/features/foreshadow/saveAnchors", () => ({
   ...h.effects,
   getSceneForeshadowBaseVersions: () => ({}),
 }));
-vi.mock("@/features/foreshadow/foreshadowStore", () => h.effects);
+vi.mock("@/features/foreshadow/authoritativeRows", () => ({
+  ...h.effects,
+  setForeshadowBodyWriter: vi.fn(),
+}));
 vi.mock("@/features/post-effect/syncAnnotations", () => h.effects);
 vi.mock("@/features/matrix/matrixDataVersion", () => h.effects);
 vi.mock("@/features/external-mount/writeBack", () => h.effects);

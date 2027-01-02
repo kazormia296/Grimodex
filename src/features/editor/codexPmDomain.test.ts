@@ -84,6 +84,29 @@ function checkAccepted(doc: PMNode, input: JSONContent, table: unknown[][]) {
   expect(runs).toEqual(table);
 }
 
+function checkWriterRanges(input: JSONContent, runs: unknown[][]) {
+  const copy = structuredClone(input);
+  const texts: JSONContent[] = [];
+  function collect(node: JSONContent) {
+    if (node.type === "text") {
+      delete node.marks;
+      texts.push(node);
+    }
+    node.content?.forEach(collect);
+  }
+  collect(copy);
+  expect(texts).toHaveLength(runs.length);
+  texts.forEach((node, i) => {
+    const [text, fromPos, toPos] = runs[i];
+    expect(node.text).toBe(text);
+    node.marks = [{ type: "authorship", attrs: { source: "ai" } }];
+    expect(extractAiSpansFromPmJson(JSON.stringify(copy), {})).toMatchObject([
+      { fromPos, toPos },
+    ]);
+    delete node.marks;
+  });
+}
+
 describe("Codex 旧範囲の欄別対応表", () => {
   it("入力の traceId が対応表だけから落ちると照合に失敗する", () => {
     const { doc, runs } = cases.documents.common;
@@ -101,28 +124,47 @@ describe("Codex 旧範囲の欄別対応表", () => {
     expect(Object.keys(cases.documents).sort()).toEqual([
       "beat",
       "body-attrs",
+      "body-block-attrs",
       "common",
       "decorated",
+      "heading-level",
+      "headings",
+      "link",
+      "list-start",
+      "lists",
       "mention",
       "quote",
+      "quote-list",
+      "rules",
+      "scene-break",
+      "table",
+      "unknown-block-attr",
     ]);
     expect(Object.keys(cases.invalidBlocks).sort()).toEqual([
       "bareText",
       "blockMark",
+      "directParagraph",
       "duplicate",
+      "emptyList",
       "exclusive",
       "futureMark",
+      "headingFirst",
       "image",
       "leafChild",
       "missingChild",
       "nestedParagraph",
       "parentMarks",
+      "ruleChild",
     ]);
   });
 
   it.each(Object.entries(cases.documents))(
     "%s を実 schema で照合する",
     (_, c) => {
+      if (c.body === "accepted" || c.basic === "accepted") {
+        if (!("runs" in c)) throw new Error("受理ケースに旧座標がない");
+        checkWriterRanges(c.doc, c.runs);
+      }
       const raw = JSON.stringify(c.doc);
       expect(readCheckedStoredBody(raw).readable).toBe(c.body !== "invalid");
       expect(checkDetailDocument(c.doc).readable).toBe(c.body !== "invalid");

@@ -6,6 +6,7 @@ import * as legacy from "@/features/chat/agent/runAgentLoopLazy";
 import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
 import * as chatApi from "@/features/chat/chatApi";
 import { useChatStore } from "@/features/chat/chatStore";
+import type { ChatSummary } from "@/features/chat/chatTypes";
 import * as context from "@/features/chat/contextBuilder";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import * as projectApi from "@/features/project/api";
@@ -140,22 +141,28 @@ export function prepare(
   const failure = vi.spyOn(support, "chatFailure");
   const toastError = vi.spyOn(toast, "error").mockReturnValue("test");
   vi.spyOn(chatApi, "getSessionForProject").mockResolvedValue(session);
-  const list = vi.spyOn(chatApi, "listSummaries").mockResolvedValue([summary]);
+  // DB と同じく、会話の ID で絞り、保存した要約を次の読取りで返す。
+  const saved: ChatSummary[] = [summary];
+  const list = vi
+    .spyOn(chatApi, "listSummaries")
+    .mockImplementation(async (sessionId) =>
+      saved.filter((row) => row.sessionId === sessionId),
+    );
   vi.spyOn(chatApi, "listMessages").mockResolvedValue(
     useChatStore.getState().messages,
   );
-  // DB と同じく、保存した要約を次の読取りで返す。
   vi.spyOn(chatApi, "addSummary").mockImplementation(
-    async (_sessionId, text, sourceMessageIds) => {
+    async (sessionId, text, sourceMessageIds) => {
       const next = {
         ...summary,
+        sessionId,
         id: `next-${id}`,
         summary: text,
         sourceMessageIds,
         sourceMsgCount: sourceMessageIds.length,
         generation: 4,
       };
-      list.mockResolvedValue([summary, next]);
+      saved.push(next);
       return next;
     },
   );

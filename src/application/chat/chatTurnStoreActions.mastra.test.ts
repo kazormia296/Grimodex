@@ -2832,7 +2832,10 @@ describe("Mastra の道具だけの返答の保存", () => {
             manualOnly: new Set<string>(),
             notes: new Set(["note"]),
           };
-          context.onRebuilt?.(context.sendSources!.without(omitted), "sent");
+          context.onSendAccepted?.(
+            context.sendSources!.without(omitted),
+            "sent",
+          );
           stream.onTextDelta("answer");
           stream.onDone({ stopReason: "end_turn" });
           return () => {};

@@ -338,14 +338,26 @@ function autoSaveTargetsDocument(
   }
 }
 
+/** 閉じた画面の保存で、その画面が `owners` に入っている。 */
+function isRetiredSaveOf(
+  autoSave: AutoSave,
+  owners: ReadonlySet<string>,
+): boolean {
+  if (!retiringAutoSaves.has(autoSave)) return false;
+  const owner = autoSaveDetachedOwners.get(autoSave)?.();
+  return !!owner && owners.has(owner);
+}
+
 /**
  * True only when an active or retiring AutoSave for this exact document still
  * owns queued, in-flight, or failed persistence work. A clean mounted editor
- * does not block external file import.
+ * does not block external file import. Retired AutoSaves of the `exceptOwners`
+ * are not counted.
  */
 export function hasPendingOrFailedAutoSaveForDocument(
   documentKey: DocumentKey,
   proposal = false,
+  exceptOwners?: ReadonlySet<string>,
 ): boolean {
   const target = encodeDocumentKey(documentKey);
   const instances = new Set([
@@ -355,6 +367,7 @@ export function hasPendingOrFailedAutoSaveForDocument(
   return [...instances].some(
     (autoSave) =>
       autoSaveTargetsDocument(autoSave, target) &&
+      !(exceptOwners && isRetiredSaveOf(autoSave, exceptOwners)) &&
       (autoSavePendingWorkChecks.get(autoSave)?.(proposal) ?? true),
   );
 }
@@ -464,14 +477,14 @@ export function discardAllAutoSaves(): void {
 }
 
 /**
- * Explicitly abandon pending/failed AutoSave work for one exact document.
- *
- * Retiring instances remain in the global registry after an unmount failure
- * even though their component-level discard handler is gone. Keeping this
- * document-key provider beside the AutoSave closes that gap for an external
- * Reload choice without touching drafts for other scenes.
+ * 「ファイルから再読み込み」を選んだ時に、この文書の開いている画面の保存をやめる。
+ * 閉じた画面のうち `keptOwners` の下書きは、次に開いた時に選ばれるまで、保存しない
+ * 状態で持つ。
  */
-export function discardAutoSavesForDocument(documentKey: DocumentKey): void {
+export function discardOpenAutoSavesForDocument(
+  documentKey: DocumentKey,
+  keptOwners: ReadonlySet<string>,
+): void {
   const target = encodeDocumentKey(documentKey);
   const instances = new Set([
     ...activeAutoSaves.keys(),
@@ -479,6 +492,10 @@ export function discardAutoSavesForDocument(documentKey: DocumentKey): void {
   ]);
   for (const autoSave of instances) {
     if (!autoSaveTargetsDocument(autoSave, target)) continue;
+    if (isRetiredSaveOf(autoSave, keptOwners)) {
+      autoSave.pause();
+      continue;
+    }
     autoSave.cancel();
     finalizeRetiringAutoSave(autoSave);
   }

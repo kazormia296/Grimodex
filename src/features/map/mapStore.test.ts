@@ -2,6 +2,12 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { useMapStore } from "./mapStore";
 import { DEFAULT_GALAXY_FILTERS } from "./types";
 
+const api = vi.hoisted(() => ({ loaded: false }));
+vi.mock(import("./mapApi"), (importOriginal) => {
+  api.loaded = true;
+  return importOriginal();
+});
+
 // Suppress global-settings persistence in unit tests
 vi.mock("@/lib/tauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/tauri")>()),
@@ -37,6 +43,10 @@ describe("useMapStore", () => {
       galaxyFilters: DEFAULT_GALAXY_FILTERS,
       galaxyDimension: "3d",
     } as Parameters<typeof useMapStore.setState>[0]);
+  });
+
+  it("起動時のストア初期化では地図の API を読み込まない", () => {
+    expect(api.loaded).toBe(false);
   });
 
   it("初期状態が free モードである", () => {

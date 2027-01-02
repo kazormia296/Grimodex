@@ -6,6 +6,7 @@ import { aiAuthorshipAttrs } from "@/features/attribution/aiAuthorship";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { markRangeIn } from "@/features/editor/anchorLoads";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
+import { SCENE_BODY_NOT_DISPATCHED } from "@/features/editor/sceneBodyDispatch";
 import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import {
@@ -14,13 +15,21 @@ import {
 } from "@/features/editor/sceneVersionHandoff";
 import { resolveAnnotationRange } from "@/features/post-effect/resolveAnnotationRange";
 import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
-import { loadSceneFull, saveSceneContent } from "@/features/tree/api";
+import {
+  getSceneVersion,
+  loadSceneFull,
+  saveSceneContent,
+} from "@/features/tree/api";
 import { listTreeNodes } from "@/features/tree/treeProjection";
-import { rootCause } from "@/lib/debugLog";
-import { publishAuthoritativeForeshadowRows } from "./authoritativeRows";
+import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
+import { isUnknownIpcOutcomeError } from "@/lib/ipcOutcome";
+import { deleteSetup } from "./api";
+import {
+  getForeshadowBodyWriter,
+  publishAuthoritativeForeshadowRows,
+} from "./authoritativeRows";
 import {
   refreshForeshadowPayoffMarkVersions,
-  saveForeshadowAnchors,
   unsetForeshadowPayoffMarksByForeshadowIds,
 } from "./saveAnchors";
 import type { ForeshadowRow } from "./types";
@@ -45,8 +54,9 @@ export async function prepareForeshadowBody(
   editor?: Editor,
 ) {
   const scope = captureWorkspaceWriteScope(projectId);
+  let current = true;
   const isCurrent = () =>
-    scope.isCurrent() && projectId === getCurrentProjectId();
+    (current &&= scope.isCurrent() && projectId === getCurrentProjectId());
   await saveScene(sceneId).catch(rethrowConflict(sceneId));
   const read = await loadSceneFull(sceneId);
   const bodies = readOpenSceneBodies(sceneId);
@@ -70,33 +80,162 @@ export async function prepareForeshadowBody(
 
 type SceneBody = Awaited<ReturnType<typeof prepareForeshadowBody>>;
 
+// 作成後に場面の版が進むと安全に設置を消せない。準備中に進んだ分は作成前に断る。
+export async function assertSceneVersionCurrent(body: SceneBody) {
+  getForeshadowBodyWriter();
+  if (
+    (await getSceneVersion(body.sceneId)) !== body.version ||
+    !body.isCurrent()
+  )
+    throw bodyConflict(body.sceneId);
+}
+
+function refreshedDoc(
+  sceneId: string,
+  doc: Node,
+  rows: readonly ForeshadowRow[],
+) {
+  const tr = EditorState.create({ doc }).tr;
+  // 回収が別の場面へ移ったか外れた時、この本文に残る印は前の物。版を進めて書くと、
+  // この場面へ付け直してしまう。
+  unsetForeshadowPayoffMarksByForeshadowIds(
+    (apply) => apply(tr),
+    rows
+      .filter(({ payoffSceneId }) => payoffSceneId !== sceneId)
+      .map(({ id }) => id),
+  );
+  refreshForeshadowPayoffMarkVersions((apply) => apply(tr), rows);
+  return tr.doc;
+}
+
+type CreatedSetup = {
+  setupId: string;
+  row: ForeshadowRow;
+  nextDoc: () => Node;
+  reload: (foreshadowId: string) => Promise<void>;
+  select?: { from: number; to: number };
+};
+
+async function removeUnwrittenSetup(
+  body: SceneBody,
+  before: Node,
+  created: CreatedSetup,
+) {
+  try {
+    if (!body.isCurrent()) return;
+    const read = await loadSceneFull(body.sceneId);
+    if (
+      !body.isCurrent() ||
+      read.projectId !== body.projectId ||
+      read.version !== body.version
+    )
+      return;
+    // 一度も保存していない場面の本文は空で、印も無い。
+    if (read.content && read.content !== "{}") {
+      const doc = before.type.schema.nodeFromJSON(JSON.parse(read.content));
+      if (doc.type !== before.type) return;
+      doc.check();
+      let marked = false;
+      doc.descendants((node) => {
+        marked ||= node.marks.some(
+          ({ type, attrs }) =>
+            type.name === "foreshadowSetup" &&
+            attrs.setupId === created.setupId,
+        );
+      });
+      if (marked) return;
+    }
+    const row = await deleteSetup(created.setupId, created.row.version);
+    if (!body.isCurrent()) return;
+    if (row) publishAuthoritativeForeshadowRows([row]);
+    await created.reload(created.row.id);
+  } catch (error) {
+    debugLog.error(
+      "ForeshadowStore",
+      "未保存の設置を削除できませんでした",
+      errorDetail(error),
+    );
+  }
+}
+
+/** 挿入採用とその履歴だけは、著者の印を含む挿入前後の本文を持っている。 */
+export async function writeInsertedBody(
+  body: SceneBody,
+  before: Node,
+  change: CreatedSetup | { deleted: ForeshadowRow | null },
+) {
+  const created = "deleted" in change ? undefined : change;
+  const row = "deleted" in change ? change.deleted : change.row;
+  const rows = row ? [row] : [];
+  let after, doc, saved;
+  try {
+    publishAuthoritativeForeshadowRows(rows);
+    after = created ? created.nextDoc() : before;
+    doc = refreshedDoc(body.sceneId, after, rows);
+    if (!body.isCurrent()) throw bodyConflict(body.sceneId);
+    const persistSceneBody = getForeshadowBodyWriter();
+    saved = await persistSceneBody(body.sceneId, doc, {
+      baseVersion: body.version,
+      unplacedBeatsDoc: body.unplacedBeatsDoc,
+      canDispatch: body.isCurrent,
+      // 画面で消した印はない。印のない行を孤立させず、文書 identity は渡さずに
+      // 本文差し替えの間は通常どおり editor を止める。
+      writer: "editor-autosave",
+      removedForeshadowMarks: { setupIds: [], foreshadowIds: [] },
+    });
+    if (saved === SCENE_BODY_NOT_DISPATCHED) throw bodyConflict(body.sceneId);
+  } catch (error) {
+    if (created && !isUnknownIpcOutcomeError(error))
+      await removeUnwrittenSetup(body, before, created);
+    return rethrowConflict(body.sceneId)(error);
+  }
+  handOffBody(
+    body,
+    doc,
+    saved.contentJson,
+    saved.contentVersion,
+    [...rows, ...saved.foreshadowRows],
+    created?.select,
+  );
+  return {
+    after,
+    version: saved.contentVersion,
+    contentJson: saved.contentJson,
+  };
+}
+
 export async function writeForeshadowBody(
   body: SceneBody,
   doc: Node,
   rows: readonly ForeshadowRow[],
-  saveAnchors = false,
-  select?: { from: number; to: number },
 ) {
   const { sceneId, version: from, projectId, isCurrent } = body;
-  const tr = EditorState.create({ doc }).tr;
-  refreshForeshadowPayoffMarkVersions((apply) => apply(tr), rows);
+  const refreshed = refreshedDoc(sceneId, doc, rows);
   if (!isCurrent()) throw bodyConflict(sceneId);
-  const anchoredRows = saveAnchors
-    ? await saveForeshadowAnchors(sceneId, tr.doc)
-    : [];
-  if (!isCurrent()) throw bodyConflict(sceneId);
-  publishAuthoritativeForeshadowRows(anchoredRows);
-  const contentJson = JSON.stringify(tr.doc.toJSON());
+  const contentJson = JSON.stringify(refreshed.toJSON());
   const { contentVersion } = await saveSceneContent(sceneId, {
     content: contentJson,
     baseVersion: from,
     projectId,
   }).catch(rethrowConflict(sceneId));
-  if (isCurrent()) {
-    scheduleCommittedSceneIndex(sceneId);
+  if (isCurrent()) scheduleCommittedSceneIndex(sceneId);
+  handOffBody(body, refreshed, contentJson, contentVersion, rows);
+  return { version: contentVersion, contentJson };
+}
+
+function handOffBody(
+  body: SceneBody,
+  doc: Node,
+  contentJson: string,
+  contentVersion: number,
+  foreshadowRows: readonly ForeshadowRow[],
+  select?: { from: number; to: number },
+) {
+  const { sceneId, version: from } = body;
+  if (body.isCurrent()) {
     // 本文の差し替えは選択を末尾へ動かす。選択の指定があるか、長さが同じ
     // （印だけの変更）なら、差し替えの後に戻す。
-    const size = tr.doc.content.size;
+    const size = doc.content.size;
     const open = readOpenSceneBodies(sceneId).map(({ editor }) => ({
       editor,
       keep:
@@ -110,13 +249,12 @@ export async function writeForeshadowBody(
       to: contentVersion,
       contentJson,
       unplacedBeatsDoc: body.unplacedBeatsDoc,
-      foreshadowRows: [...rows, ...anchoredRows],
+      foreshadowRows,
     });
     for (const { editor, keep } of open)
       if (keep && !editor.isDestroyed && editor.state.doc.content.size === size)
         editor.commands.setTextSelection({ from: keep.from, to: keep.to });
   }
-  return { version: contentVersion, contentJson };
 }
 
 export function insertForeshadowText(

@@ -11,8 +11,10 @@ import {
   flushPendingSynopsisSaves,
   flushPendingSynopsisSavesForNode,
   hasOpenHeldSynopsisForNode,
+  hasOwnHeldSynopsis,
   hasPendingSynopsisSaveForNode,
   holdClosedSynopsisFailures,
+  resumeOwnHeldSynopsis,
   schedulePendingSynopsisSave,
   settleAndHoldClosedSynopses,
   unsavedSynopsisOf,
@@ -586,6 +588,41 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
       expect(kept()).toEqual([entry(KEY, "前の入力")]);
     });
 
+    it.each(["成功", "失敗"])(
+      "保存の途中にさらに打って取り消し、その保存が%sした時も、見せた入力を持つ",
+      async (end) => {
+        const [first, left, right] = [openField(), openField(), openField()];
+        first.persist.mockRejectedValue(disk);
+        first.type("前の入力");
+        await settle();
+        first.close();
+        // 見せた文をそのまま保存する途中に、別の欄で続きを打つ。
+        let failLeft!: (error: Error) => void;
+        left.persist.mockImplementationOnce(
+          () => new Promise<void>((_resolve, reject) => (failLeft = reject)),
+        );
+        left.type("前の入力", "前の入力");
+        const flushed = flushPendingSynopsisSaves().catch(() => {});
+        right.type("続き", "前の入力");
+        left.cancel();
+        let endRight!: () => void;
+        right.persist.mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              endRight = () => (end === "成功" ? resolve() : reject(disk));
+            }),
+        );
+        failLeft(disk);
+        await vi.waitFor(() => expect(right.persist).toHaveBeenCalledOnce());
+        right.type("続きの続き", "前の入力");
+        right.cancel();
+        endRight();
+        await flushed;
+        await settle();
+        expect(kept()).toEqual([entry(KEY, "前の入力")]);
+      },
+    );
+
     it("同じ入力を見せた 2 つの欄で交互に打っても、それぞれの最後の入力を持つ", async () => {
       const [first, left, right] = [openField(), openField(), openField()];
       first.persist.mockRejectedValueOnce(disk);
@@ -846,6 +883,141 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(persist).toHaveBeenCalledTimes(1);
     unsubscribe();
+  });
+});
+
+describe("選んだ文で置き換える前に、持ち主が持つ自分の入力を書く", () => {
+  const key = "tree-synopsis\u0000s1";
+  // 選ぶ文（ほかの欄か閉じた欄の保留）の代わり。同じ持ち主の入力とは別物。
+  const chosen = { value: "選んだ文" };
+
+  /** 持ち主 F の「甲」が保存できず、別の欄（G）の「乙」の保存で、F の保留に移った状態を作る。 */
+  async function holdOwnFailure(
+    persistOwn: Parameters<typeof schedulePendingSynopsisSave>[0]["persist"],
+  ) {
+    const owner = Symbol("F");
+    schedulePendingSynopsisSave({
+      key,
+      owner,
+      value: "甲",
+      persist: persistOwn,
+      isOpen: () => true,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    schedulePendingSynopsisSave({
+      key,
+      owner: Symbol("G"),
+      value: "乙",
+      persist: vi.fn().mockResolvedValue(undefined),
+      isOpen: () => true,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    return owner;
+  }
+
+  it("保留の入力を書き直して書けた時は、その文を書き、まだ保留には残らない", async () => {
+    const persistOwn = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("disk"))
+      .mockResolvedValue(undefined);
+    const owner = await holdOwnFailure(persistOwn);
+    expect(hasOwnHeldSynopsis(key, owner, chosen)).toBe(true);
+
+    resumeOwnHeldSynopsis(key, owner, chosen);
+    await flushPendingSynopsisSavesForNode("s1");
+
+    expect(persistOwn.mock.calls.at(-1)?.[0]).toBe("甲");
+    expect(hasOwnHeldSynopsis(key, owner, chosen)).toBe(false);
+  });
+
+  it("書き直しても書けなければ、その入力は失われず、保存の失敗として残る", async () => {
+    const persistOwn = vi.fn().mockRejectedValue(new Error("disk"));
+    const owner = await holdOwnFailure(persistOwn);
+
+    resumeOwnHeldSynopsis(key, owner, chosen);
+    await expect(flushPendingSynopsisSavesForNode("s1")).rejects.toThrow();
+
+    expect(persistOwn.mock.calls.at(-1)?.[0]).toBe("甲");
+    expect(hasPendingSynopsisSaveForNode("s1")).toBe(true);
+  });
+
+  it("持ち主の保留が無い時は、何もせず、書き込みも増やさない", async () => {
+    const persistOwn = vi.fn().mockResolvedValue(undefined);
+    const owner = Symbol("only");
+    schedulePendingSynopsisSave({
+      key,
+      owner,
+      value: "一つだけ",
+      persist: persistOwn,
+      isOpen: () => true,
+    });
+    await flushPendingSynopsisSavesForNode("s1");
+    const calls = persistOwn.mock.calls.length;
+
+    resumeOwnHeldSynopsis(key, owner, chosen);
+    await flushPendingSynopsisSavesForNode("s1");
+
+    expect(persistOwn).toHaveBeenCalledTimes(calls);
+    expect(hasOwnHeldSynopsis(key, owner, chosen)).toBe(false);
+  });
+});
+
+describe("同じ持ち主の保留が複数ある時、打った順で一番新しい入力を書く", () => {
+  const key = "tree-synopsis\u0000s2";
+  const chosen = { value: "選んだ文" };
+
+  it("保留した順が打った順と逆になっても、一番新しく打った文を書く", async () => {
+    // 甲1 の保存が走っている間に、同じ欄で甲2 を打つ。
+    let failOld: (error: unknown) => void = () => {};
+    const owner = Symbol("F");
+    const persistOld = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            failOld = reject;
+          }),
+      )
+      .mockResolvedValue(undefined);
+    schedulePendingSynopsisSave({
+      key,
+      owner,
+      value: "甲1",
+      persist: persistOld,
+      isOpen: () => true,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    const persistNew = vi.fn().mockResolvedValue(undefined);
+    schedulePendingSynopsisSave({
+      key,
+      owner,
+      value: "甲2",
+      persist: persistNew,
+      isOpen: () => true,
+    });
+    // 別の欄（G）の乙が、待っている甲2 を置き換えて保留に移す。乙はしばらく待つ。
+    schedulePendingSynopsisSave({
+      key,
+      owner: Symbol("G"),
+      value: "乙",
+      persist: vi.fn().mockResolvedValue(undefined),
+      isOpen: () => true,
+      delayMs: 60_000,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    // 甲1 が後から失敗し、甲2 より後に保留へ入る。
+    failOld(new Error("disk"));
+    await vi.advanceTimersByTimeAsync(1000);
+    await flushPendingSynopsisSavesForNode("s2");
+
+    resumeOwnHeldSynopsis(key, owner, chosen);
+    await flushPendingSynopsisSavesForNode("s2");
+
+    expect(persistNew.mock.calls.at(-1)?.[0]).toBe("甲2");
+    // 甲1 は、最初に書いて失敗した一度だけ。書き直しはしない。
+    expect(persistOld).toHaveBeenCalledTimes(1);
+    // 甲1 は同じ欄・同じ持ち主の古い入力で、新しい甲2 を書いた時点で置き換わる。
+    expect(hasOwnHeldSynopsis(key, owner, chosen)).toBe(false);
   });
 });
 

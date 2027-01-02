@@ -55,6 +55,7 @@ export const GUARD_FILES = Object.freeze([
   "scripts/quality/identity-review-load/renderer.html",
   "scripts/quality/identity-review-load/lib.mjs",
   "scripts/quality/identity-review-load/electron-observer-b.mjs",
+  "scripts/quality/identity-review-load/mastra-observation.mjs",
   "scripts/quality/identity-review-load/plain-text-keystore.mjs",
   "scripts/quality/identity-review-load/dispatch-block.mjs",
   "scripts/quality/nir1-retrieval/electron-observer.mjs",

@@ -1,5 +1,19 @@
+import type { persistSceneBody } from "@/features/editor/persistSceneBody";
 import { normalizeForeshadowRow } from "./normalizeForeshadowRow";
 import type { ForeshadowRow } from "./types";
+
+// 保存側はチャットの操作から伏線ストアを参照する。逆にストアから保存側を
+// 読み込まず、起動時に通常の書き手をここに登録する。
+let bodyWriter: typeof persistSceneBody | undefined;
+
+export function setForeshadowBodyWriter(writer: typeof persistSceneBody) {
+  bodyWriter = writer;
+}
+
+export function getForeshadowBodyWriter() {
+  if (!bodyWriter) throw new Error("伏線の本文の書き手が未登録です");
+  return bodyWriter;
+}
 
 type AuthoritativeForeshadowRowsSink = (
   rows: readonly ForeshadowRow[],

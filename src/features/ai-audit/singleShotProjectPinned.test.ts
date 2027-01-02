@@ -45,6 +45,11 @@ vi.mock("@/db/client", () => ({
 }));
 
 import { inferReadings } from "@/features/codex/codexYomi";
+import {
+  auditChapter,
+  evaluateSetupStrength,
+  proposePastSetups,
+} from "@/features/foreshadow/api";
 import { proposePlotThreads } from "@/features/plot-threads/extractThreadsApi";
 import { captureAiOperationAuthority } from "./projectScope";
 
@@ -71,6 +76,61 @@ const cases: Array<[string, string, () => Promise<unknown>]> = [
         captureAiOperationAuthority(h.project, "plot_thread_propose"),
       ),
   ],
+  [
+    "伏線の提案",
+    "foreshadow_propose_past_setups",
+    () =>
+      proposePastSetups(
+        {
+          intent: "意図",
+          payoffSceneId: scene.sceneId,
+          payoffExcerpt: scene.bodyText,
+          pastScenes: [],
+          relatedCodex: [],
+        },
+        captureAiOperationAuthority(
+          h.project,
+          "foreshadow_propose_past_setups",
+        ),
+      ),
+  ],
+  [
+    "伏線の評価",
+    "foreshadow_evaluate_setup_strength",
+    () => {
+      const setupId = "setup";
+      const marks = [{ type: "foreshadowSetup", attrs: { setupId } }];
+      return evaluateSetupStrength(
+        {
+          setupId,
+          sceneId: scene.sceneId,
+          content: JSON.stringify({
+            type: "doc",
+            content: [{ type: "text", text: scene.bodyText, marks }],
+          }),
+          foreshadowIntent: "意図",
+        },
+        captureAiOperationAuthority(
+          h.project,
+          "foreshadow_evaluate_setup_strength",
+        ),
+      );
+    },
+  ],
+  [
+    "伏線の章監査",
+    "foreshadow_audit_chapter",
+    () =>
+      auditChapter(
+        {
+          chapterId: "chapter",
+          scenes: [scene],
+          existingForeshadows: [],
+          relatedCodex: [],
+        },
+        captureAiOperationAuthority(h.project, "foreshadow_audit_chapter"),
+      ),
+  ],
 ];
 
 describe("送信の準備の間に作品が切り替わった時の、記録の付き先", () => {
@@ -94,7 +154,7 @@ describe("送信の準備の間に作品が切り替わった時の、記録の�
     await run();
     expect(h.project).toBe("B");
     expect(h.send).toHaveBeenCalledTimes(1);
-    expect(h.send.mock.calls[0]![1]).toMatchObject({
+    expect.soft(h.send.mock.calls[0]![1]).toMatchObject({
       projectId: "A",
       pathId,
       expectedWorkspacePath: "/workspace",

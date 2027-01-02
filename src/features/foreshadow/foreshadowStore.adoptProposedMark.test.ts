@@ -2,20 +2,26 @@
 import type { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { createSetup, deleteSetup, saveSceneContent, loadSceneFull } =
-  vi.hoisted(() => ({
-    createSetup: vi.fn(),
-    deleteSetup: vi.fn(),
-    saveSceneContent: vi.fn(),
-    loadSceneFull: vi.fn(),
-  }));
+const {
+  createSetup,
+  deleteSetup,
+  listSetups,
+  saveSceneContent,
+  loadSceneFull,
+} = vi.hoisted(() => ({
+  createSetup: vi.fn(),
+  deleteSetup: vi.fn(),
+  listSetups: vi.fn(),
+  saveSceneContent: vi.fn(),
+  loadSceneFull: vi.fn(),
+}));
 
 vi.mock("./api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api")>()),
   createForeshadowSetup: createSetup,
   deleteSetup,
   listForeshadows: vi.fn().mockResolvedValue([]),
-  listSetups: vi.fn().mockResolvedValue([]),
+  listSetups,
 }));
 vi.mock("@/features/tree/api", () => ({
   saveSceneContent,
@@ -91,6 +97,7 @@ beforeEach(() => {
     foreshadow: foreshadow(1),
   }));
   deleteSetup.mockResolvedValue(foreshadow(2));
+  listSetups.mockResolvedValue([]);
   saveSceneContent.mockImplementation(async () => ({
     contentVersion: version + 1,
   }));
@@ -165,6 +172,25 @@ describe("adopting a proposed setup in an open scene", () => {
       ([, , requestId]) => requestId,
     );
     expect(second).not.toBe(first);
+  });
+
+  it("keeps the count and the label with the list on adopt, undo and redo", async () => {
+    const shown = () => {
+      const { items, setupsByForeshadowId } = useForeshadowStore.getState();
+      const { setupCount, label } = items[0]!;
+      return [setupsByForeshadowId["f-1"]?.length, setupCount, label];
+    };
+    listSetups.mockImplementation(async () =>
+      createSetup.mock.calls.length > deleteSetup.mock.calls.length
+        ? [{ foreshadowId: "f-1", strength: "moderate" }]
+        : [],
+    );
+    await adopt("<p>机の上に銀の鍵があった。</p>", 1);
+    expect(shown()).toEqual([1, 1, "seeded"]);
+    await useGlobalHistoryStore.getState().undo();
+    expect(shown()).toEqual([0, 0, "planned"]);
+    await useGlobalHistoryStore.getState().redo();
+    expect(shown()).toEqual([1, 1, "seeded"]);
   });
 
   it.each([

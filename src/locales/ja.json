@@ -295,7 +295,9 @@
     "done": "完了",
     "more": "他 {{count}} 件",
     "unitScenes": "シーン",
-    "unitCodex": "Codex"
+    "unitCodex": "Codex",
+    "unreadableScenes": "本文を読み取れないため、次の場面は確認していません：{{scenes}}",
+    "unreadableScene": "この場面の本文を読み取れないため、確認できません"
   },
   "mobileWorkspace": {
     "navigation": {
@@ -1679,6 +1681,7 @@
     }
   },
   "kouetsu": {
+    "emptySceneNotSent": "この場面には本文が無いため、AI に送りませんでした",
     "triage": {
       "openSuffix": "件の指摘がOpenです",
       "noOpen": "Open の指摘はありません",
@@ -4462,6 +4465,19 @@
       "title": "Synopsis",
       "intentLabel": "狙い（このシーンで達成したいこと）",
       "intentSaveFailed": "狙いの保存に失敗しました",
+      "unsaved": {
+        "quoted": "「{{text}}」",
+        "synopsis": {
+          "choose": "保存できていないあらすじがあります。どちらを使うか選んでください。",
+          "use": "保存できていないあらすじを使う",
+          "keepSaved": "保存済みのあらすじのままにする"
+        },
+        "intent": {
+          "choose": "保存できていない狙いがあります。どちらを使うか選んでください。",
+          "use": "保存できていない狙いを使う",
+          "keepSaved": "保存済みの狙いのままにする"
+        }
+      },
       "intentPlaceholder": "このシーンで読者に届けたいこと・達成したい効果",
       "povLabel": "POV",
       "generateFromBeats": "ビートからSynopsisを生成",
