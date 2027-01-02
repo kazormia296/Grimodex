@@ -2324,39 +2324,52 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     },
   );
 
-  it("読みの途中に Grid が足しても、書き終わった後の列を本文と組にし、帯を出さない", async () => {
-    await leaveUnsaved(move("本文から外したビート"));
-    typeBeat("typed");
-    const { wait, release } = gate();
-    const write = treeApi.saveSceneBeatsOnly;
-    vi.spyOn(treeApi, "saveSceneBeatsOnly").mockImplementationOnce(
-      async (...args) => {
-        await wait;
-        return write(...args);
-      },
-    );
-    const adding = addUnplacedBeatFromGrid(ID, "grid");
-    await waitFor(() => expect(current()).toHaveLength(3));
-    const view = render(pane(mode));
-    // 中央は、列の読み直しが終わってから、どちらの本文を使うかを選ばせる。
-    if (mode === "linear") await editable(view.container);
-    else await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(true));
-    release();
-    await act(() => adding);
-    if (mode === "central")
-      fireEvent.click(
-        await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
+  it.each(
+    mode === "linear" ? ["書き終わった", "書けなかった"] : ["書けなかった"],
+  )(
+    "読みの途中の Grid の追加が%s後も、手元の列を本文と組にし、帯を出さない",
+    async (result) => {
+      await leaveUnsaved(move("本文から外したビート"));
+      typeBeat("typed");
+      const { wait, release } = gate();
+      const write = treeApi.saveSceneBeatsOnly;
+      vi.spyOn(treeApi, "saveSceneBeatsOnly").mockImplementationOnce(
+        async (...args) => {
+          await wait;
+          if (result === "書けなかった") throw new Error("write failed");
+          return write(...args);
+        },
       );
-    await editable(view.container);
-    await loaded();
-    await flush().catch(() => undefined);
-    expect(placedInDb()).toEqual([[inBody.id, "in body"]]);
-    expect(beatsInDb()).toEqual([
-      row("typed"),
-      expect.objectContaining({ content: row("grid").content }),
-    ]);
-    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
-  });
+      const adding = addUnplacedBeatFromGrid(ID, "grid").then(
+        () => "書き終わった",
+        () => "書けなかった",
+      );
+      await waitFor(() => expect(current()).toHaveLength(3));
+      const view = render(pane(mode));
+      // 中央は、列の読み直しが終わってから、どちらの本文を使うかを選ばせる。
+      if (mode === "linear") await editable(view.container);
+      else await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(true));
+      release();
+      await act(async () => {
+        expect(await adding).toBe(result);
+      });
+      if (mode === "central")
+        fireEvent.click(
+          await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
+        );
+      await editable(view.container);
+      await loaded();
+      await flush().catch(() => undefined);
+      expect(placedInDb()).toEqual([[inBody.id, "in body"]]);
+      expect(beatsInDb()).toEqual([
+        row("typed"),
+        ...(result === "書き終わった"
+          ? [expect.objectContaining({ content: row("grid").content })]
+          : []),
+      ]);
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    },
+  );
 
   it.each([
     ["打っていないビート", "本文だけに"],
