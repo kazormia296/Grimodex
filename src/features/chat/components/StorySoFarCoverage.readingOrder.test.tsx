@@ -146,7 +146,7 @@ describe("StorySoFarCoverage reading order", () => {
     },
   );
 
-  it("最後の場面の生成が失敗し、同時にオフになったら、拒否の表示を 1 回だけ出す", async () => {
+  it("最後の場面の生成が失敗し、同時にオフになったら、保存も成功・警告の表示もしない", async () => {
     let off = false;
     vi.spyOn(policyGuard, "blockIfPolicyOff").mockImplementation(() => off);
     const warning = vi.spyOn(toast, "warning");
