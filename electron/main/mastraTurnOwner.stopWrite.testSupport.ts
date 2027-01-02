@@ -64,7 +64,7 @@ export const records = writes.map(({ id, name, input }, i) => {
 interface FixtureCall {
   id: string;
   name: MastraAgentTurnStartRequest["tools"][number];
-  input: object;
+  input: unknown;
 }
 
 /** `calls` は応答ごとの道具の呼び出し。配列の要素は 1 つの応答に並べる。 */

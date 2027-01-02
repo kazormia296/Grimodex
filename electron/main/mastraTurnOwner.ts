@@ -645,6 +645,35 @@ interface PendingQuestion {
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
+/** 応答の並びが読める形か。違う形は adapter が断る。 */
+function hasReadableBlocks(response: AgentWireResponse | null): boolean {
+  const blocks: unknown = response?.blocks;
+  return (
+    Array.isArray(blocks) &&
+    blocks.every((block) => typeof block === "object" && block !== null)
+  );
+}
+
+/**
+ * 解釈の前の応答の道具の呼出し。引数が object でない物は、adapter と同じく `{}` で記録し、実行しない。
+ */
+function responseToolUses(response: AgentWireResponse) {
+  return response.blocks.flatMap((block) => {
+    if (block.type !== "tool_use") return [];
+    const input: unknown = block.input;
+    const valid =
+      typeof input === "object" && input !== null && !Array.isArray(input);
+    return [
+      {
+        id: block.id,
+        name: block.name,
+        input: valid ? block.input : {},
+        valid,
+      },
+    ];
+  });
+}
+
 // Providers can reuse a toolCallId in the next response of the same turn.
 function toolCallKey(
   executionId: string | undefined,
@@ -1657,6 +1686,7 @@ export function createMastraTurnOwner(
       args: AgentWireArgs,
       response: AgentWireResponse,
     ): Promise<AgentWireResponse> => {
+      const toolUses = responseToolUses(response);
       // D65: the whole response is known here, before any of its calls runs. A
       // `done` that shares the response with a proposal is refused; the proposal runs.
       // Only while the plan tools are open: with the flag closed this is not run.
@@ -1664,11 +1694,11 @@ export function createMastraTurnOwner(
         // 集合は応答ごとに作り直す。前の応答の id は、provider が次の応答で再利用しうる（P3-1）。
         // 前の応答の道具は、この応答を送る前に全部済んでいる（逐次の実行）。
         sameResponseDone.clear();
-        const responseCalls = response.blocks.flatMap((block) =>
-          block.type === "tool_use"
-            ? [{ name: block.name, args: block.input, id: block.id }]
-            : [],
-        );
+        const responseCalls = toolUses.map(({ name, input, id }) => ({
+          name,
+          args: input,
+          id,
+        }));
         for (const index of sameResponseDoneRefusals(responseCalls)) {
           const call = responseCalls[index];
           if (call) sameResponseDone.add(call.id);
@@ -1689,11 +1719,11 @@ export function createMastraTurnOwner(
             executionId: args.auditContext.executionId,
             chatMessageId: turn.chatMessageId,
             model: args.model ?? turn.recordingStarted.modelId,
-            toolUses: response.blocks.flatMap((block) =>
-              block.type === "tool_use"
-                ? [{ id: block.id, name: block.name, input: block.input }]
-                : [],
-            ),
+            toolUses: toolUses.map(({ id, name, input }) => ({
+              id,
+              name,
+              input,
+            })),
           });
           if (result !== "recorded") turn.recordingRefused = true;
         } catch {
@@ -1705,9 +1735,7 @@ export function createMastraTurnOwner(
       if (turn.approval) {
         await turn.approval
           .observe(
-            response.blocks.flatMap((block) =>
-              block.type === "tool_use" ? [block] : [],
-            ),
+            toolUses.filter(({ valid }) => valid),
             args.auditContext.executionId,
             args.model ?? null,
             turn.memoryEnabled,
@@ -1761,6 +1789,7 @@ export function createMastraTurnOwner(
         return response;
       };
       if (turn.userStop && turn.forcedCause === null) return keepForAudit();
+      if (!hasReadableBlocks(response)) return response;
       try {
         return await admit(args, response);
       } catch (error) {

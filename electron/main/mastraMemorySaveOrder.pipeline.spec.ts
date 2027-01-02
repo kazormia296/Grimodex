@@ -31,6 +31,7 @@ import {
   AGENT_RUN_FIXED_TEXT_LOCALES,
 } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES } from "../shared/agentRunLimits.js";
+import { TOOL_INPUT_NOT_OBJECT_MESSAGE } from "../shared/agentToolFailure.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { mastraApprovalArgsTooLarge } from "./agentApprovalProtectedTools.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
@@ -1820,6 +1821,72 @@ it("閉じた入口では記憶と記録器を呼ばない", async () => {
   expect(f.read).not.toHaveBeenCalled();
   expect(f.start).not.toHaveBeenCalled();
   expect(f.send).not.toHaveBeenCalled();
+});
+
+it("引数が object でない読みは実行せず、記憶つきの回と記録を最後まで続ける", async () => {
+  const f = await fixture();
+  const name = "list_events";
+  const raw = "not-an-object-argument";
+  f.send.mockResolvedValueOnce(
+    JSON.stringify({
+      blocks: [
+        { type: "tool_use", id: "bad", name, input: [raw] },
+        { type: "tool_use", id: "good", name, input: { kind: "birth" } },
+      ],
+      stopReason: "tool_use",
+    }),
+  );
+  const request = {
+    ...f.request,
+    tools: [name] as const,
+    loop: { ...f.request.loop, contextWindow: 500_000 },
+  };
+  const result = await f.generate(request);
+  expect(result).toMatchObject({ status: "completed", memorySaved: true });
+  expect(f.send).toHaveBeenCalledTimes(2);
+  expect(
+    f.send.mock.calls[1]![0].messages.filter(
+      ({ role }) => role === "tool_result",
+    ),
+  ).toMatchObject([
+    {
+      toolUseId: "bad",
+      isError: true,
+      content: `Error: ${TOOL_INPUT_NOT_OBJECT_MESSAGE}`,
+    },
+    { toolUseId: "good", isError: false },
+  ]);
+  const saved = await f.db
+    .prepare("SELECT tool_call_ledger FROM agent_runs WHERE turn_id=?")
+    .get(request.turnId);
+  expect(JSON.parse(String(saved!.tool_call_ledger))).toMatchObject([
+    {
+      toolCallId: "bad",
+      argsDigest: createHash("sha256").update("{}").digest("hex"),
+    },
+    { toolCallId: "good" },
+  ]);
+  const { events } = JSON.parse(
+    await f.native.aiAuditReadSnapshot(
+      f.workspace,
+      f.projectId,
+      undefined,
+      undefined,
+      undefined,
+    ),
+  ) as { events: { eventType: string; payload: object }[] };
+  expect(
+    events.find(({ eventType }) => eventType === "response.completed")?.payload,
+  ).toMatchObject({ response: { blocks: [{ id: "bad", input: {} }, {}] } });
+  // 元の引数の中身は、監査・段の記録・記憶のどれにも書かない。
+  const parts = await f.db
+    .prepare("SELECT parts_json FROM mastra_message_parts")
+    .all();
+  expect(parts.length).toBeGreaterThan(0);
+  expect(
+    JSON.stringify([events, saved, parts, f.send.mock.calls]),
+  ).not.toContain(raw);
+  await f.finish(request, f.context, "completed", result);
 });
 
 it("保存件数が同じでも今回の返答 ID が返らなければ画面が保存する", async () => {
