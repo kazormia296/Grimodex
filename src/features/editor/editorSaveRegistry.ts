@@ -146,6 +146,8 @@ type RetainedBase = {
   /** scene 以外の下書きは持たない（undefined）。 */
   beats?: RetainedBeats | null;
   phaseCopyChoice?: "pending" | "chosen";
+  /** この下書きを持ったまま、作者がファイルの内容を選んだ。 */
+  fileChosen?: true;
 };
 const retainedRecoveryDrafts = new Map<
   string,
@@ -407,13 +409,31 @@ export function clearRetainedEditorRecoveryDraft(
   );
 }
 
-/** Whether an unmounted editor still owns a recovery snapshot for this document. */
+/**
+ * Whether an unmounted editor still owns a recovery snapshot for this document.
+ * Drafts of the `except` instances are not counted.
+ */
 export function hasRetainedRecoveryDraftForDocument(
   reference: DocumentReference,
+  except?: ReadonlySet<string>,
 ): boolean {
   const prefix = `${referenceIdentity(reference).encoded}\u0000`;
-  return [...retainedRecoveryDrafts.keys()].some((key) =>
-    key.startsWith(prefix),
+  return [...retainedRecoveryDrafts].some(
+    ([key, draft]) => key.startsWith(prefix) && !except?.has(draft.instanceId),
+  );
+}
+
+/** ファイルの内容を選んだ時に持っていた下書きの持ち主。後から持った下書きは含まない。 */
+export function draftsKeptByFileChoice(
+  reference: DocumentReference,
+): ReadonlySet<string> {
+  const { encoded } = referenceIdentity(reference);
+  return new Set(
+    [...retainedRecoveryDrafts.values()]
+      .filter(
+        (draft) => draft.documentKey === encoded && draft.base?.fileChosen,
+      )
+      .map((draft) => draft.instanceId),
   );
 }
 
@@ -469,14 +489,17 @@ export function discardAllRegisteredEditorDrafts(): void {
 }
 
 /**
- * Explicitly discard every mounted or retained draft for one canonical
- * document. External reload uses this only after the user selected the disk
- * version, so clearing all split/linear instances of that exact file is
- * intentional while unrelated documents remain untouched.
+ * Explicitly discard every mounted draft for one canonical document. External
+ * reload uses this only after the user selected the disk version, so clearing
+ * all split/linear instances of that exact file is intentional while unrelated
+ * documents remain untouched. A draft retained from a closed editor is kept
+ * when the next open of this document can offer it, which needs its base. A
+ * draft without one comes from a screen that closed while it was reloading.
+ * Returns the editor instances whose drafts are kept.
  */
 export function discardRegisteredDocumentDrafts(
   reference: DocumentReference,
-): void {
+): ReadonlySet<string> {
   const { encoded } = referenceIdentity(reference);
   const bucket = discardHandlers.get(encoded);
   if (bucket) {
@@ -484,10 +507,16 @@ export function discardRegisteredDocumentDrafts(
       registered.handler();
     }
   }
+  const kept = new Set<string>();
   const prefix = `${encoded}\u0000`;
-  for (const key of [...retainedRecoveryDrafts.keys()]) {
-    if (key.startsWith(prefix)) retainedRecoveryDrafts.delete(key);
+  for (const [key, draft] of [...retainedRecoveryDrafts]) {
+    if (!key.startsWith(prefix)) continue;
+    if (draft.base) {
+      draft.base.fileChosen = true;
+      kept.add(draft.instanceId);
+    } else retainedRecoveryDrafts.delete(key);
   }
+  return kept;
 }
 
 export function _resetRetainedEditorRecoveryDraftsForTests(): void {
