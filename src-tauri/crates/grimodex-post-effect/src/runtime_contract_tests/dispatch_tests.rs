@@ -1879,14 +1879,8 @@ async fn stale_results_cannot_write_and_finish_releases_missing_runs() {
                 consistency_sql(&f.host.rt.db, change);
             }
             assert_eq!(f.success(0, &token).err().unwrap().kind(), reason);
-            assert_eq!(
-                f.save(1, json!({"findings":[]}))
-                    .await
-                    .err()
-                    .unwrap()
-                    .kind(),
-                reason
-            );
+            let refused = refused_save(&f, 1, json!({"findings":[]})).await;
+            assert_eq!(refused.kind(), reason);
             let failure = f.registry.record_post_effect_failure(
                 &f.owner,
                 Some(&f.plans[1].key),
@@ -1961,7 +1955,10 @@ async fn only_one_concurrent_save_follows_the_success_audit() {
     let pending = f.save(1, data.clone());
     tokio::pin!(pending);
     tokio::select! {biased; _=&mut pending=>panic!(), _=tokio::task::yield_now()=>()}
-    assert!(matches!(f.save(1, data).await, Err(Reject::InvalidResult)));
+    assert!(matches!(
+        refused_save(&f, 1, data).await,
+        Reject::InvalidResult
+    ));
     f.success(0, &first).unwrap();
     f.save(0, json!({"findings":[]})).await.unwrap();
     assert_eq!(pending.await.unwrap().saved_count, 1);
@@ -2059,4 +2056,113 @@ fn worker_failure_checks_message_and_closes_unsent_scene() {
         assert!(f.confirm(0, Some(f.envelope(0)), Step::Issue).is_err());
         assert_eq!(f.finish().status, "failed");
     }
+}
+
+// 断らずに順番待ちへ入ると終わらないため、1 回の poll で決まらなければ失敗にする。
+async fn refused_save(f: &Fixture, i: usize, data: Value) -> Reject {
+    tokio::select! {
+        biased;
+        result = f.save(i, data) => result.err().unwrap(),
+        _ = tokio::task::yield_now() => panic!("save is waiting"),
+    }
+}
+
+#[test]
+fn ended_run_or_changed_workspace_is_refused_before_dispatch() {
+    for (issued, ended) in [(false, true), (true, true), (true, false)] {
+        let f = Fixture::multi(1);
+        let token = issued.then(|| f.issue(0));
+        let reason = if ended {
+            consistency_sql(&f.host.rt.db, "UPDATE post_effect_runs SET status='failed'");
+            "state_changed"
+        } else {
+            f.host.current.store(false, Ordering::SeqCst);
+            "owner_invalid"
+        };
+        let refused = match &token {
+            Some(token) => f.consume(0, token),
+            None => f.confirm(0, Some(f.envelope(0)), Step::Issue),
+        };
+        assert_eq!(refused.err().unwrap().kind(), reason);
+        assert_eq!(
+            f.host.acquisitions.load(Ordering::SeqCst),
+            usize::from(issued)
+        );
+        let events = f.events();
+        let (kind, payload) = events.last().unwrap();
+        assert_eq!(kind, "execution.failed");
+        assert_eq!(payload["clientDispatchAttempted"], false);
+        assert_eq!(payload["error"]["message"], reason);
+        if let Some(token) = &token {
+            assert!(matches!(f.consume(0, token), Err(Reject::InvalidResult)));
+            assert!(matches!(f.success(0, token), Err(Reject::InvalidResult)));
+        }
+        assert_eq!(f.events(), events);
+    }
+}
+
+#[test]
+fn skipped_and_cancelled_scenes_record_why_they_were_not_sent() {
+    let last = |f: &Fixture| {
+        let (kind, payload) = f.events().pop().unwrap();
+        (kind, payload["reason"].as_str().unwrap().to_owned())
+    };
+    let rt = detail_runtime();
+    let mut args = impact_args(&rt, IMPACT_DIFF);
+    args.scenes.truncate(1);
+    args.scenes[0].codex_payload_json = "bad".into();
+    let f = Fixture::new(rt, Start::Multi(args), AiProvider::Ollama);
+    assert!(matches!(
+        f.confirm(0, None, Step::Issue),
+        Err(Reject::Skipped)
+    ));
+    assert_eq!(
+        last(&f),
+        (
+            "execution.skipped".into(),
+            "impact_settings_check".to_owned()
+        )
+    );
+    for issued in [false, true] {
+        let f = Fixture::multi(1);
+        if issued {
+            f.issue(0);
+        }
+        assert!(f.abort());
+        assert_eq!(
+            last(&f),
+            (
+                "execution.cancelled".into(),
+                "run_cancelled_before_dispatch".to_owned()
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn reply_without_a_success_audit_is_never_saved() {
+    let f = Fixture::multi(1);
+    let token = f.start(0);
+    consistency_sql(&f.host.rt.db, "PRAGMA query_only=ON");
+    assert!(matches!(f.success(0, &token), Err(Reject::AuditRejected)));
+    consistency_sql(&f.host.rt.db, "PRAGMA query_only=OFF");
+    let data = json!({"findings":[{"title":"unaudited"}]});
+    assert!(matches!(
+        refused_save(&f, 0, data).await,
+        Reject::InvalidResult
+    ));
+    let saved: i64 = f
+        .host
+        .rt
+        .db
+        .with_conn(|c| {
+            Ok(
+                c.query_row("SELECT COUNT(*) FROM post_effect_annotations", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(saved, 0);
+    assert_eq!(f.finish().status, "failed");
 }
