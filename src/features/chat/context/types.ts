@@ -8,6 +8,9 @@ import type {
   PinnedStickyContext,
 } from "../contextBuilder";
 
+/** 要約で置き換えたのに、送る要約に入っていない返答の記録の理由。 */
+export const MISSING_FROM_SUMMARY = "missing-from-summary";
+
 /** 参照ピルでは平文、AI の概要行では指定言語の印を使う。 */
 export function codexContextSummary(
   entry: CodexContext,

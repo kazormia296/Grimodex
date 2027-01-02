@@ -760,6 +760,133 @@ describe("ContextBar グループ化", () => {
 
   it.each([
     [
+      "ja",
+      4,
+      "2 件を除外・一部省略",
+      "古い返答 4 件",
+      "送る要約に入っていません",
+    ],
+    [
+      "en",
+      4,
+      "2 excluded or shortened",
+      "4 older replies",
+      "Not in the summary sent",
+    ],
+    [
+      "en",
+      1,
+      "2 excluded or shortened",
+      "1 older reply",
+      "Not in the summary sent",
+    ],
+  ])(
+    "送る要約に入っていない返答を、先頭の 1 行に出す（%s、%i 件）",
+    async (language, count, heading, name, label) => {
+      await ensureLocale(language);
+      await i18next.changeLanguage(language);
+      onTestFinished(async () => void (await i18next.changeLanguage("ja")));
+      const user = userEvent.setup();
+      render(
+        <ContextBar
+          {...defaultProps}
+          pinnedEntries={[]}
+          contextPlan={
+            {
+              requestId: "request-replies",
+              items: [],
+              decisions: [
+                {
+                  key: "scene:夜明け前",
+                  status: "trimmed",
+                  reason: "budget-priority",
+                  tokensBefore: 90_000,
+                  tokensAfter: 60_000,
+                },
+                {
+                  key: "conversation:older-replies",
+                  status: "excluded",
+                  reason: "missing-from-summary",
+                  tokensBefore: 0,
+                  tokensAfter: 0,
+                  count,
+                },
+              ],
+              usage: {
+                candidateTokens: 0,
+                selectedTokens: 0,
+                trimmedTokens: 0,
+                budgetTokens: 0,
+              },
+              digest: "ctx-replies",
+            } as never
+          }
+        />,
+      );
+      const summary = screen.getByTestId("context-decision-summary");
+      expect(summary).toHaveAccessibleName(heading);
+      await user.click(summary);
+      const popover = screen.getByTestId("context-decision-popover");
+      const [first, second] = within(popover).getAllByRole("listitem");
+      expect(
+        [...first!.querySelectorAll("span")].map((e) => e.textContent),
+      ).toEqual([name, label]);
+      // 内部の名前と、分からない token の数は出さない。
+      expect(first!.textContent).toBe(`${name}${label}`);
+      expect(second).toHaveTextContent("scene:夜明け前");
+      // 見出しの件数には足し、種類ごとの内訳には足さない。
+      expect(
+        within(popover)
+          .getAllByText(/: \d+$/)
+          .map(({ textContent }) => textContent),
+      ).toEqual([`${i18next.t("chat.context.decisionShortened")}: 1`]);
+    },
+  );
+
+  it("送る要約に入っていない返答だけの時は、種類ごとの内訳を出さない", async () => {
+    const user = userEvent.setup();
+    render(
+      <ContextBar
+        {...defaultProps}
+        pinnedEntries={[]}
+        contextPlan={
+          {
+            requestId: "request-replies-only",
+            items: [],
+            decisions: [
+              {
+                key: "conversation:older-replies",
+                status: "excluded",
+                reason: "missing-from-summary",
+                tokensBefore: 0,
+                tokensAfter: 0,
+                count: 4,
+              },
+            ],
+            usage: {
+              candidateTokens: 0,
+              selectedTokens: 0,
+              trimmedTokens: 0,
+              budgetTokens: 0,
+            },
+            digest: "ctx-replies-only",
+          } as never
+        }
+      />,
+    );
+    const summary = screen.getByTestId("context-decision-summary");
+    expect(summary).toHaveAccessibleName("1 件を除外・一部省略");
+    await user.click(summary);
+    const popover = screen.getByTestId("context-decision-popover");
+    const list = within(popover).getByRole("list");
+    expect(list).toHaveTextContent(/^古い返答 4 件送る要約に入っていません$/);
+    expect(list.previousElementSibling).toHaveTextContent(
+      i18next.t("chat.context.decisionSummaryTitle"),
+    );
+  });
+
+  it.each([
+    [
       "前を切って末尾を送った",
       "ja",
       60_000,

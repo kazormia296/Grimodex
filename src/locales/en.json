@@ -1788,6 +1788,7 @@
       "donePartial": "Done with some scene failures — {{count}} findings",
       "cached": "Reused cached result — nothing has changed since the last run",
       "failed": "Failed: {{error}}",
+      "sendDeadlineExceeded": "Stopped because the AI didn't finish replying within 30 minutes.",
       "abort": "Abort",
       "aborting": "Aborting…",
       "abortFailed": "Failed to request abort",
@@ -2384,6 +2385,9 @@
       "decisionTrimmed": "Trimmed by budget",
       "decisionShortened": "Trimmed by budget",
       "decisionExcluded": "Excluded by policy",
+      "decisionNotInSummary": "Not in the summary sent",
+      "olderReplies_one": "{{count}} older reply",
+      "olderReplies_other": "{{count}} older replies",
       "decisionMore": "and {{count}} more",
       "policyHiddenHint": "Some Codex entries that do not reach the AI are set to \"Exclude from AI\". Some others were also left out because of the amount limit.",
       "heading": "Context"
@@ -3712,6 +3716,7 @@
     },
     "store": {
       "evaluateFailed": "Failed to get AI evaluation",
+      "setupsHidden": "This foreshadow's setups are only in notes excluded from AI, so it isn't sent to AI. To use AI on it, change those notes' AI Context Settings.",
       "createSuccess": "Registered as foreshadow",
       "updateFailed": "Failed to update foreshadow",
       "adoptDone": "Adopted",
