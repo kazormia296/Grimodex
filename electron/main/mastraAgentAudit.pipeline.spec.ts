@@ -827,7 +827,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     }
   });
 
-  it("調べ役を呼んだ実行から子をたどれ、親子の終端が監査に一つずつ残る", async () => {
+  it("調べ役を呼んだ実行から子をたどれ、親子の終端が監査に一つずつ記録される", async () => {
     const sent: AgentWireArgs[] = [];
     send = async (args) => {
       sent.push(args as AgentWireArgs);
