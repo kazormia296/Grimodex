@@ -325,6 +325,9 @@ function executionContext(): MastraTurnExecutionContext {
     tokenBudgetMessage: "budget",
     userQuestionLimitMessage: "questions",
     fallbackSystem: "system",
+    researchInstructions: "research instructions",
+    researchLimit: "research limit",
+    recordResearchUsage: vi.fn(),
     tools: [],
     set: vi.fn() as never,
     userQuestionRuntime: {} as never,
@@ -416,6 +419,17 @@ describe("Mastra renderer turn admission", () => {
     ).toBe(true);
   });
 
+  it("admits run_research as a main tool", () => {
+    expect(chatTurnMastraEngine.mainToolNames).toContain("run_research");
+    expect(
+      chatTurnMastraEngine.shouldUse({
+        ...eligibility,
+        mainToolNames: chatTurnMastraEngine.mainToolNames,
+        tools: ["run_research"],
+      }),
+    ).toBe(true);
+  });
+
   it("admits an eligible tool subset", () => {
     expect(chatTurnMastraEngine.shouldUse(eligibility)).toBe(true);
   });
@@ -424,6 +438,7 @@ describe("Mastra renderer turn admission", () => {
     expect(chatTurnMastraEngine.mainToolNames).toEqual([
       ...M4_READ_TOOL_NAMES,
       ...MASTRA_UI_TOOL_NAMES,
+      "run_research",
     ]);
   });
 
@@ -656,6 +671,82 @@ describe("Mastra turn wiring", () => {
       expect(context.assertAuthority).toHaveBeenCalledTimes(2);
     },
   );
+
+  it("records finished research usage once after the turn is no longer visible", async () => {
+    const usage = {
+      totalTokens: 8,
+      tokensIn: 5,
+      tokensOut: 3,
+      cost: 0.01,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      estimatedInputTokens: 5,
+      normalizedActualInputTokens: 5,
+      deltaInputTokens: 0,
+      requestCount: 1,
+    };
+    mastraMocks.start.mockReset().mockImplementation(async () => {
+      const listener = mastraMocks.listenProgress.mock.lastCall?.[1];
+      expect(listener).toBeDefined();
+      const payload = {
+        turnId: admission.turnId,
+        event: { kind: "research", phase: "finished", usage },
+      } as never;
+      listener!(payload);
+      listener!(payload);
+      return { kind: "completed", response: { blocks: [] } };
+    });
+    mastraMocks.registerQuestion.mockResolvedValue(vi.fn());
+    mastraMocks.listenProgress.mockResolvedValue(vi.fn());
+    mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
+    const attempt = createMastraTurnAttempt(admission, {
+      claimMastraTurn: () => true,
+      hasActiveMastraTurn: () => false,
+      releaseMastraTurn: vi.fn(),
+    })!;
+    await attempt.preflight;
+    const context = executionContext();
+    context.isCurrentTurn = () => false;
+    context.isAborted = () => true;
+    await attempt.run(context);
+    expect(context.recordResearchUsage).toHaveBeenCalledOnce();
+    expect(context.recordResearchUsage).toHaveBeenCalledWith(usage);
+    expect(context.set).not.toHaveBeenCalled();
+  });
+
+  it("adds research instructions only when the request includes run_research", async () => {
+    mastraMocks.start.mockReset().mockResolvedValue({
+      kind: "completed",
+      response: { blocks: [] },
+    });
+    mastraMocks.registerQuestion.mockResolvedValue(vi.fn());
+    mastraMocks.listenProgress.mockResolvedValue(vi.fn());
+    mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
+    const attempt = createMastraTurnAttempt(admission, {
+      claimMastraTurn: () => true,
+      hasActiveMastraTurn: () => false,
+      releaseMastraTurn: vi.fn(),
+    })!;
+    await attempt.preflight;
+    const context = executionContext();
+    await attempt.run({ ...context, tools: [{ name: "run_research" }] });
+    expect(mastraMocks.start.mock.calls[0]![0].loop.research).toEqual({
+      instructions: "research instructions",
+      limitMessage: "research limit",
+    });
+
+    mastraMocks.start.mockClear();
+    const withoutResearch = createMastraTurnAttempt(admission, {
+      claimMastraTurn: () => true,
+      hasActiveMastraTurn: () => false,
+      releaseMastraTurn: vi.fn(),
+    })!;
+    await withoutResearch.preflight;
+    await withoutResearch.run(executionContext());
+    expect(mastraMocks.start.mock.calls[0]![0].loop).not.toHaveProperty(
+      "research",
+    );
+  });
 
   it.each([
     ["length", true, false],

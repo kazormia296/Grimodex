@@ -27,6 +27,7 @@ import {
   type MastraAgentTurnLoopResult,
   type MastraAgentWriteToolName,
 } from "@/../electron/shared/mastraAgentTurnWire";
+import { RESEARCH_SUBAGENT_TOOL } from "@/../electron/shared/researchToolDefinitions";
 import {
   replaceChatSystem,
   type ChatSendSources,
@@ -44,12 +45,14 @@ import type { AssistantRowReservation } from "./chatAssistantRowReservation";
 const MASTRA_MAIN_TOOL_NAMES = [
   ...M4_READ_TOOL_NAMES,
   ...MASTRA_UI_TOOL_NAMES,
+  RESEARCH_SUBAGENT_TOOL,
   // 書換え一覧には、エディタで採用・却下する本文提案も含む。
   ...(MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN ? MASTRA_AGENT_WRITE_TOOL_NAMES : []),
 ] as const satisfies readonly (
   | M4ReadToolName
   | MastraUiToolName
   | MastraAgentWriteToolName
+  | typeof RESEARCH_SUBAGENT_TOOL
 )[];
 
 export async function loadMastraTurnEngineDependencies() {
@@ -176,6 +179,11 @@ export interface MastraTurnExecutionContext {
   onResponseText: (text: string) => void;
   stream?: import("@/features/chat/chatApi").StreamCallbacks;
   updateContextUsage: (usage: MastraAgentTurnProgressUsage) => void;
+  researchInstructions?: string;
+  researchLimit?: string;
+  recordResearchUsage?: (
+    usage: import("@/../electron/shared/mastraAgentTurnWire").MastraResearchUsage,
+  ) => void;
   cancelBeforeTransport: () => boolean;
   onLegacyFallback: () => void;
   transitionAgentRunning: () => void;
@@ -386,6 +394,7 @@ export function createMastraTurnAttempt(
   let unregisterProgress: (() => void) | null = null;
   let stopWatching: (() => void) | null = null;
   let auditReservation = false;
+  let researchUsageRecorded = false;
   let startInvoked = false;
   let released = false;
   let admitted = true;
@@ -528,8 +537,33 @@ export function createMastraTurnAttempt(
         unregisterProgress = await dependencies.listenMastraAgentTurnProgress(
           input.turnId,
           (progress) => {
-            if (!context.isCurrentTurn() || context.isAborted()) return;
             const event = progress.event;
+            if (
+              event.kind === "research" &&
+              event.phase === "finished" &&
+              !researchUsageRecorded
+            ) {
+              researchUsageRecorded = true;
+              context.recordResearchUsage?.(event.usage);
+            }
+            if (!context.isCurrentTurn() || context.isAborted()) return;
+            if (event.kind === "research") {
+              context.set({
+                subAgentProgress:
+                  event.phase === "finished"
+                    ? null
+                    : {
+                        totalCalls: event.totalCalls,
+                        maxCalls: event.maxCalls,
+                        tokensUsed: 0,
+                        tokenBudget: context.tokenBudget,
+                        ...(event.phase === "tool"
+                          ? { currentToolName: event.toolName }
+                          : {}),
+                      },
+              });
+              return;
+            }
             if (event.kind === "stopped") {
               // ask_user の期限切れも Main は停止として通知する。start の決着を待たない。
               unregisterQuestion?.();
@@ -633,6 +667,16 @@ export function createMastraTurnAttempt(
               userQuestionLimitMessage: context.userQuestionLimitMessage,
             },
             fallbackSystem: context.fallbackSystem,
+            ...(context.tools.some(
+              ({ name }) => name === RESEARCH_SUBAGENT_TOOL,
+            )
+              ? {
+                  research: {
+                    instructions: context.researchInstructions ?? "",
+                    limitMessage: context.researchLimit ?? "",
+                  },
+                }
+              : {}),
           },
           tools: context.tools
             .filter(({ name }) =>
