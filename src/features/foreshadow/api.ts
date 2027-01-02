@@ -496,43 +496,7 @@ async function readAiSetupLabels(ids: string[]) {
   };
 }
 
-/** 回収済みを含む全件の伏線 wire（`{foreshadows, setups}`）。共有 core が tool の結果を組み立てる。 */
-export async function readForeshadowListWithLabelsWire(
-  projectId: string,
-): Promise<unknown> {
-  if (isTauriRuntime()) {
-    return invoke("foreshadow_list_with_labels", { projectId });
-  }
-
-  const rows = await db
-    .select()
-    .from(foreshadows)
-    .where(
-      and(
-        eq(foreshadows.projectId, projectId),
-        eq(foreshadows.abandoned, false),
-      ),
-    );
-  if (rows.length === 0) return { foreshadows: [], setups: [] };
-
-  const setups = await db
-    .select({
-      foreshadowId: foreshadowSetups.foreshadowId,
-      sceneId: foreshadowSetups.sceneId,
-      isOrphan: foreshadowSetups.isOrphan,
-      strength: foreshadowSetups.strength,
-      aiStrength: foreshadowSetups.aiStrength,
-      aiReasoning: foreshadowSetups.aiReasoning,
-    })
-    .from(foreshadowSetups)
-    .where(
-      inArray(
-        foreshadowSetups.foreshadowId,
-        rows.map((r) => r.id),
-      ),
-    );
-  return { foreshadows: rows, setups };
-}
+export { readForeshadowListWithLabelsWire } from "./listWithLabelsRead";
 
 /**
  * Phase 2 (chat context): プロジェクト全体の未回収伏線（payoffConfirmed=false

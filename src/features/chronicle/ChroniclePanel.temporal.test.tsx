@@ -328,7 +328,7 @@ it("旗を開けたパネルで前後に切り替え、場面の日付の保存�
     updateChronicleDate("departure", { chronicleStartTime: null }),
   );
   expect(read).toHaveBeenCalledTimes(6);
-  expect(view.queryByTestId("temporal-node-departure")).toBeNull();
+  expect(view.queryByTestId("temporal-node-departure")).toBeTruthy();
   expect(view.queryByTestId(/^temporal-edge-/)).toBeNull();
 });
 

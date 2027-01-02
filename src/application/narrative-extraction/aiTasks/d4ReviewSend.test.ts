@@ -8,9 +8,7 @@ import * as registry from "@/features/chat/agent/registryModelCaps";
 import * as routing from "@/features/chat/modelRouting";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS, type AiSettings } from "@/features/chat/types";
-import * as codex from "@/features/codex/api";
 import { useCodexStore } from "@/features/codex/codexStore";
-import * as phases from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useLicenseStore } from "@/features/license/store";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -25,6 +23,36 @@ import {
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { runD4ReviewSend, type D4PlotMaterial } from "./d4ReviewSend";
+const codexApi = vi.hoisted(() => ({
+  update: undefined as unknown,
+  createPhase: undefined as unknown,
+  updatePhase: undefined as unknown,
+}));
+vi.mock("@/features/codex/api", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  const update = vi.fn(
+    actual.updateCodexEntry as (...args: unknown[]) => unknown,
+  );
+  codexApi.update = update;
+  return { ...actual, updateCodexEntry: update };
+});
+vi.mock("@/features/codex/phaseApi", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  const createPhase = vi.fn(
+    actual.createPhase as (...args: unknown[]) => unknown,
+  );
+  const updatePhase = vi.fn(
+    actual.updatePhase as (...args: unknown[]) => unknown,
+  );
+  codexApi.createPhase = createPhase;
+  codexApi.updatePhase = updatePhase;
+  return { ...actual, createPhase, updatePhase };
+});
+// 使われずに残った一回分の差し替えを、次の試験へ持ち越さない。
+afterEach(() => {
+  for (const fn of Object.values(codexApi))
+    (fn as ReturnType<typeof vi.fn> | undefined)?.mockReset();
+});
 
 const projectId = "project";
 const workspace = { path: "workspace", openRevision: 1 };
@@ -359,15 +387,17 @@ it.each(["取得失敗", "読めない文字", "作品", "本文", "作業場", 
 );
 
 function saveMode(contextMode: string, wait = Promise.resolve()) {
-  vi.spyOn(codex, "updateCodexEntry").mockImplementationOnce(async () => {
-    await wait;
-    return {
-      ...target,
-      projectId,
-      contextMode,
-      version: 2,
-    } as codex.CodexEntryWriteResult;
-  });
+  (codexApi.update as ReturnType<typeof vi.fn>).mockImplementationOnce(
+    async () => {
+      await wait;
+      return {
+        ...target,
+        projectId,
+        contextMode,
+        version: 2,
+      } as never;
+    },
+  );
   return useCodexStore
     .getState()
     .update(entry.id, { contextMode }, { baseVersion: 1 });
@@ -410,8 +440,12 @@ it.each(["項目", "時期の作成", "時期の変更"])(
       await pending;
       return { ...phase, version: 2, contextModeOverride: "hidden" };
     };
-    vi.spyOn(phases, "createPhase").mockImplementationOnce(savePhase);
-    vi.spyOn(phases, "updatePhase").mockImplementationOnce(savePhase);
+    (codexApi.createPhase as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      savePhase,
+    );
+    (codexApi.updatePhase as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      savePhase,
+    );
     if (kind === "時期の変更")
       usePhaseStore.setState({ phasesByEntry: { entry: [phase] } });
     const save =
