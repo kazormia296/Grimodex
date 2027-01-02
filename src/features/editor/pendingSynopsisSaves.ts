@@ -254,9 +254,9 @@ function withReplaced(request: PendingSynopsisSave): PendingSynopsisSave[] {
  */
 function putBack(slot: SynopsisSaveSlot, request?: PendingSynopsisSave): void {
   if (!request) return;
+  // 替わっている間に、ほかの欄で書いた値があれば置き換えない。
+  request.compare = true;
   if (!request.failedBefore && !slot.pending && !slot.failed) {
-    // 替わっている間に、ほかの欄で書いた値があれば置き換えない。
-    request.compare = true;
     slot.pending = request;
     if (!slot.running) void startSlot(slot).catch(() => {});
     return;
@@ -365,8 +365,12 @@ function startSlot(slot: SynopsisSaveSlot): Promise<void> {
         (draft) =>
           draft.key === slot.key && draft.request.value === request.value,
       );
-      // 取り消しが間に合わずに書けた時は、替えた前の入力を持つ。
-      if (request.cancelled && request.replaced)
+      // 取り消しが間に合わずに書けた時は、替えた前の入力を持つ。同じ文なら書けている。
+      if (
+        request.cancelled &&
+        request.replaced &&
+        request.replaced.value !== request.value
+      )
         holdReplaced(slot, request.replaced);
       request.onSaved?.(request.value);
     })

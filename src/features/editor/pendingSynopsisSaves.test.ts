@@ -541,19 +541,44 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
       },
     );
 
-    it("保存の途中に取り消し、その保存が成功した時も、見せた入力を持つ", async () => {
-      const [first, next] = [openField(), openField()];
+    it.each([
+      ["見せた入力を持つ", "前の入力の続き", ["前の入力"]],
+      ["書けた入力と同じ文は持たない", "前の入力", []],
+    ])(
+      "保存の途中に取り消し、その保存が成功した時も、%s",
+      async (_result, typed, left) => {
+        const [first, next] = [openField(), openField()];
+        first.persist.mockRejectedValueOnce(disk);
+        first.type("前の入力");
+        await settle();
+        first.close();
+        const finish = holdSave(next);
+        next.type(typed, "前の入力");
+        await settle();
+        next.cancel();
+        await finish();
+        expect(kept()).toEqual(left.map((value) => entry(KEY, value)));
+        expect(first.onError).toHaveBeenCalledOnce();
+      },
+    );
+
+    it("取り消して待ちに入れた入力は、打った欄が開いていても、ほかの欄で書いた値を置き換えない", async () => {
+      const [first, next, third] = [openField(), openField(), openField()];
       first.persist.mockRejectedValueOnce(disk);
       first.type("前の入力");
       await settle();
-      first.close();
-      const finish = holdSave(next);
       next.type("前の入力の続き", "前の入力");
+      third.type("ほかの欄の入力");
       await settle();
+      first.persist.mockRejectedValue(conflict);
       next.cancel();
-      await finish();
+      await expect(flushPendingSynopsisSaves()).rejects.toThrow();
+      expect(third.persist.mock.calls).toEqual([["ほかの欄の入力"]]);
+      expect(first.persist.mock.calls.at(-1)).toEqual([
+        "前の入力",
+        { expected: "元の値" },
+      ]);
       expect(kept()).toEqual([entry(KEY, "前の入力")]);
-      expect(first.onError).toHaveBeenCalledOnce();
     });
 
     it("同じ入力を見せた 2 つの欄で交互に打っても、それぞれの最後の入力を持つ", async () => {
