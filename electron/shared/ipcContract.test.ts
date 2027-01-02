@@ -14341,6 +14341,33 @@ describe("AI チャットコマンド", () => {
     expect(calls.some((c) => c.method === "getAiSettings")).toBe(true);
   });
 
+  it.each([true, false, undefined, null, "true", 1])(
+    "単発の再送停止は真偽か省略だけを通す（%j）",
+    async (disableRetry429) => {
+      const { backend, calls } = fakeBackend();
+      const option = disableRetry429 === undefined ? {} : { disableRetry429 };
+      const result = await dispatchInvoke(
+        "send_chat_message",
+        { ...option, messages: [], auditContext: nativeAiAuditContext },
+        { backend, shell: noShell, secrets: fakeSecrets("") },
+      );
+      const sent = calls.filter(({ method }) => method === "sendChatMessage");
+      if (
+        disableRetry429 === undefined ||
+        typeof disableRetry429 === "boolean"
+      ) {
+        expect(result.ok).toBe(true);
+        expect(sent).toHaveLength(1);
+        expect(sent[0].args[0]).toMatchObject(option);
+        if (disableRetry429 === undefined)
+          expect(sent[0].args[0]).not.toHaveProperty("disableRetry429");
+      } else {
+        expect(result.ok).toBe(false);
+        expect(sent).toHaveLength(0);
+      }
+    },
+  );
+
   it("send_chat_message は設定を読み secrets でキー解決して注入する", async () => {
     const { backend, calls } = fakeBackend();
     const secrets = fakeSecrets("sk-abc");

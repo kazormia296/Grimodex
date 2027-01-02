@@ -325,6 +325,12 @@ export const AI_AUDIT_RENDERER_CALLSITES: readonly AiAuditRendererCallsite[] = [
     auditProperty: "pathId",
   },
   {
+    pathId: "narrative_plot_review_extract",
+    sourceRef: "src/application/narrative-extraction/aiTasks/d4ReviewSend.ts",
+    dispatchCall: "sendChatMessageWithThinking",
+    auditProperty: "pathId",
+  },
+  {
     pathId: "narrative_plot_thread_synthesize",
     sourceRef:
       "src/application/narrative-extraction/aiTasks/runPlotThreadSynthesisTask.ts",
@@ -920,6 +926,21 @@ export const AI_PATHS: AiPathEntry[] = [
     testRef: SINGLE_SHOT_AUDIT_TEST,
     testName: "AI audit path: narrative_structured_repair",
     note: "Observation／Synthesis の JSON 失敗時に最大 1 回だけ呼ぶ構造化修復 Path。 門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
+  },
+  {
+    id: "narrative_plot_review_extract",
+    label: "筋の抽出候補",
+    surface: "narrative-extraction/aiTasks/d4ReviewSend.ts runD4ReviewSend",
+    layer: "single-shot",
+    transport: "send_chat_message",
+    auditOwner: "renderer-single-shot",
+    captureLevel: "full-observable",
+    auditTestRef: SINGLE_SHOT_AUDIT_TEST,
+    auditTestName: "AI audit path: narrative_plot_review_extract",
+    verifier: "contract",
+    testRef: SINGLE_SHOT_AUDIT_TEST,
+    testName: "AI audit path: narrative_plot_review_extract",
+    note: "確認した範囲の本文と設定から引用付きの筋を提案する。門を開けた起動では Electron main の Mastra Agent 経由で同じ Native transport を呼ぶ。監査の書き手は renderer のまま。",
   },
   {
     id: "narrative_plot_thread_synthesize",
