@@ -1036,6 +1036,9 @@ async function prepareCapturedNonScene(
         collectContext: (sourceRequest, deps) =>
           collectNonSceneContext(sourceRequest, {
             ...deps,
+            ...(input.omitUnboundedConversationContext && {
+              listSummaries: async () => [],
+            }),
             async completeSceneBodies(context) {
               if (noteIds.size) {
                 await fillSelectedNoteBodies(
@@ -1977,6 +1980,7 @@ function createProductionNonSceneSourceDeps(
       }),
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
+    listSummaries: chatApi.listSummaries,
     listContextDetails: listContextDetailsByEntryIds,
     loadMapBoardMarkdown: (sourceRequest, entries, visibility) =>
       loadMapBoardMarkdown(

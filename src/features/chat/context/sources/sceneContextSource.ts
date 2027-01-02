@@ -82,10 +82,10 @@ import {
 } from "../../semanticRecall";
 import { resolveRecallMentions } from "../../semanticRecallMentions";
 import {
-  splitStaleSummaries,
-  summariesToSend,
-  summaryMarkerId,
-} from "../../conversationHistory";
+  appendOptionalDiagnostic,
+  collectConversationSummary,
+  collectOptionalSource,
+} from "./conversationSummarySource";
 import {
   resolveSemanticRerankerLanguage,
   type SemanticRerankerLanguage,
@@ -230,46 +230,6 @@ export interface SceneContextSourceDeps extends CodexContextReadDeps {
 }
 
 const EMPTY_FORESHADOW: SceneForeshadowContext = { setups: [], payoffs: [] };
-
-interface OptionalSourceDescriptor {
-  source: string;
-  code: string;
-  message: string;
-}
-
-interface OptionalSourceResult<T> {
-  value: T;
-  diagnostic?: ContextDiagnostic;
-}
-
-async function collectOptionalSource<T>(
-  descriptor: OptionalSourceDescriptor,
-  load: () => Promise<T>,
-  fallback: T,
-): Promise<OptionalSourceResult<T>> {
-  const startedAt = Date.now();
-  try {
-    return { value: await load() };
-  } catch (cause) {
-    return {
-      value: fallback,
-      diagnostic: {
-        ...descriptor,
-        severity: "warning",
-        latencyMs: Date.now() - startedAt,
-        cause,
-      },
-    };
-  }
-}
-
-function appendOptionalDiagnostic<T>(
-  diagnostics: ContextDiagnostic[],
-  result: OptionalSourceResult<T>,
-): T {
-  if (result.diagnostic) diagnostics.push(result.diagnostic);
-  return result.value;
-}
 
 export function createSceneContextSourceDeps(
   overrides: Partial<SceneContextSourceDeps> = {},
@@ -1253,29 +1213,11 @@ export async function collectSceneContext(
     });
   }
 
-  let conversationSummary: string | undefined;
-  if (request.sessionId) {
-    const summaries = appendOptionalDiagnostic(
-      diagnostics,
-      await collectOptionalSource<ChatSummary[]>(
-        {
-          source: "conversation-summaries",
-          code: "CONVERSATION_SUMMARIES_UNAVAILABLE",
-          message:
-            "Conversation summaries are unavailable; continuing without them.",
-        },
-        () => deps.listSummaries(request.sessionId!),
-        [],
-      ),
-    );
-    // 一覧に印の行がある要約は、履歴として送る。ここに重ねない。
-    const sentRowIds = new Set(request.messages.map(({ id }) => id));
-    conversationSummary =
-      summariesToSend(splitStaleSummaries(summaries).kept)
-        .filter(({ id }) => !sentRowIds.has(summaryMarkerId(id)))
-        .map(({ summary }) => summary)
-        .join("\n\n") || undefined;
-  }
+  const conversationSummary = await collectConversationSummary(
+    request,
+    deps.listSummaries,
+    diagnostics,
+  );
   deps.markStart(
     `buildSceneCtx.conversationTokenize.${request.messages.length}`,
   );

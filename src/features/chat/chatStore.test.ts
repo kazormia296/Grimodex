@@ -353,7 +353,8 @@ vi.mock("@/features/map/mapApi", () => ({
   listAiBranches: vi.fn(() => Promise.resolve([])),
 }));
 
-vi.mock("@/features/codex/codexMatcher", () => ({
+vi.mock("@/features/codex/codexMatcher", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/codex/codexMatcher")>()),
   findMentionedEntries: vi.fn(() => []),
 }));
 
@@ -12938,6 +12939,118 @@ describe("useChatStore", () => {
 
       expect(useChatStore.getState().cacheInvalidatedReason).toBeNull();
     });
+
+    it.each([
+      ["scene", null, "scene-1"],
+      ["project", null, ""],
+      ["folder", "folder-1", ""],
+      ["codex", "entry-1", ""],
+      ["snippet", "snippet-1", ""],
+    ] as const)(
+      "%s の会話を開き直した後の送信に、保存済みの要約を 1 回だけ入れる",
+      async (chatScope, scopeAnchorId, activeSceneId) => {
+        const { buildSystemPrompt } = await import("./contextBuilder");
+        vi.mocked(buildSystemPrompt).mockClear();
+        const rows = (["user", "assistant", "user", "assistant"] as const).map(
+          (role, i) => ({
+            ...makeMessage(role, i < 2 ? "畳んだ行" : "続きの行", `row-${i}`),
+            sessionId: "reopened",
+            isSummarized: i === 1 ? 1 : 0,
+            createdAt: `2026-01-01T00:00:0${i}.000Z`,
+          }),
+        );
+        const target = {
+          ...session1,
+          id: "reopened",
+          nodeId:
+            chatScope === "scene"
+              ? activeSceneId
+              : chatScope === "folder"
+                ? scopeAnchorId
+                : null,
+          codexAnchorId: chatScope === "codex" ? scopeAnchorId : null,
+          snippetAnchorId: chatScope === "snippet" ? scopeAnchorId : null,
+        };
+        vi.mocked(chatApi.getSessionForProject).mockResolvedValue(target);
+        mockListMessages.mockResolvedValue(rows);
+        vi.mocked(chatApi.listSummaries).mockResolvedValue([
+          {
+            id: "g1",
+            sessionId: "reopened",
+            summary: "保存された要約",
+            sourceMessageIds: ["row-1"],
+            sourceMsgCount: 1,
+            generation: 1,
+            createdAt: "2026-01-01T00:00:05.000Z",
+          },
+        ]);
+        const { useTreeStore } = await import("@/features/tree/treeStore");
+        const { listCodexEntriesForContext } =
+          await import("@/features/codex/api");
+        const { getSnippet } = await import("@/features/snippets/api");
+        vi.mocked(useTreeStore.getState).mockReturnValue({
+          nodes: [
+            {
+              id: "folder-1",
+              projectId: "proj-1",
+              parentId: null,
+              nodeType: "folder",
+              title: "章",
+              sortOrder: "a0",
+              synopsis: null,
+              charCount: 0,
+            },
+          ],
+          projectId: "proj-1",
+        } as never);
+        vi.mocked(listCodexEntriesForContext).mockResolvedValue([
+          {
+            id: "entry-1",
+            projectId: "proj-1",
+            name: "項目",
+            type: "character",
+            contextMode: "mentioned",
+            childrenBudget: "compact",
+          } as never,
+        ]);
+        vi.mocked(getSnippet).mockResolvedValue({
+          id: "snippet-1",
+          projectId: "proj-1",
+          title: "断片",
+          content: "{}",
+        } as never);
+        onTestFinished(() => {
+          vi.mocked(chatApi.listSummaries).mockResolvedValue([]);
+          vi.mocked(useTreeStore.getState).mockReturnValue({
+            nodes: [],
+          } as never);
+          vi.mocked(listCodexEntriesForContext).mockResolvedValue([]);
+          vi.mocked(getSnippet).mockResolvedValue(undefined);
+        });
+        useChatStore.setState({
+          agentMode: false,
+          ragEnabled: false,
+          activeSceneId,
+          chatScope,
+          scopeAnchorId,
+          activeSessionId: null,
+          sessions: [target],
+        });
+        await useChatStore.getState().selectSession("reopened");
+        mockStreamResponse("ok");
+        await useChatStore.getState().sendMessage("続き");
+
+        expect(useChatStore.getState().error).toBeNull();
+        expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+        const history = mockSendChatMessageStream.mock.calls[0]![0].filter(
+          ({ role }) => role !== "system",
+        ).map(({ content }) => content);
+        expect(history).toEqual(["畳んだ行", "続きの行", "続きの行", "続き"]);
+        expect(
+          vi.mocked(buildSystemPrompt).mock.lastCall?.[0].conversationSummary,
+        ).toBe("保存された要約");
+      },
+    );
 
     it("clears a stale badge on a non-scene (global) send where the old in-turn clear never ran", async () => {
       // 本バグの本丸: scene 以外のスコープ (project/folder/codex/snippet) は
