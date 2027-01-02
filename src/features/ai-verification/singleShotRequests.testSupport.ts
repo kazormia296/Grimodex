@@ -238,7 +238,14 @@ export const shots = {
   audit: {
     file,
     surface: "foreshadow_audit_chapter",
-    product: () => auditChapter(audit),
+    product: () =>
+      auditChapter(
+        audit,
+        captureAiOperationAuthority(
+          getCurrentProjectId(),
+          "foreshadow_audit_chapter",
+        ),
+      ),
     live: async () => [
       prompts().foreshadow.buildAuditChapterPrompt(
         await auditInput(audit, audit.scenes),
@@ -271,7 +278,14 @@ export const shots = {
   proposal: {
     file,
     surface: "foreshadow_propose_past_setups",
-    product: () => proposePastSetups(proposal),
+    product: () =>
+      proposePastSetups(
+        proposal,
+        captureAiOperationAuthority(
+          getCurrentProjectId(),
+          "foreshadow_propose_past_setups",
+        ),
+      ),
     live: async () => [
       prompts().foreshadow.buildProposePastSetupsPrompt(
         await proposalInput(proposal),
@@ -281,7 +295,14 @@ export const shots = {
   strength: {
     file,
     surface: "foreshadow_evaluate_setup_strength",
-    product: () => evaluateSetupStrength(strength),
+    product: () =>
+      evaluateSetupStrength(
+        strength,
+        captureAiOperationAuthority(
+          getCurrentProjectId(),
+          "foreshadow_evaluate_setup_strength",
+        ),
+      ),
     live: async () => [
       prompts().foreshadow.buildEvaluateSetupStrengthPrompt(
         await strengthInput(strength, "ja"),
