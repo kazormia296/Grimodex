@@ -9,23 +9,39 @@ fn cases() -> Value {
 fn maps_whole_documents_for_their_field() {
     let cases = cases();
     let docs = cases["documents"].as_object().unwrap();
-    for id in [
+    let ids = [
         "common",
         "mention",
         "beat",
         "quote",
         "decorated",
         "body-attrs",
-    ] {
-        assert!(docs.contains_key(id), "{id}");
-    }
-    for (id, case) in docs {
+        "headings",
+        "lists",
+        "quote-list",
+        "rules",
+        "body-block-attrs",
+        "heading-level",
+        "list-start",
+        "unknown-block-attr",
+        "table",
+        "link",
+        "scene-break",
+    ];
+    assert_eq!(docs.len(), ids.len());
+    for id in ids {
+        let case = &docs[id];
         for (name, field) in [("body", Field::Body), ("basic", Field::Basic)] {
             let result = inspect(field, &case["doc"]);
             match case[name].as_str().unwrap() {
                 "accepted" => {
-                    let mapped: Vec<_> = result
-                        .unwrap()
+                    let runs = result.unwrap_or_else(|e| panic!("{id} {name}: {e:?}"));
+                    assert_eq!(
+                        runs.last().map_or(0, |r| r.range.end),
+                        crate::pm_text::pm_doc_text_len(&case["doc"].to_string()),
+                        "{id} {name}"
+                    );
+                    let mapped: Vec<_> = runs
                         .into_iter()
                         .map(|r| {
                             json!([
@@ -87,8 +103,100 @@ fn validates_even_after_unsupported_syntax() {
         json!({"type":"bulletList","content":[{"type":"paragraph"}]}),
     ] {
         let doc =
-            json!({"type":"doc","content":[cases["documents"]["quote"]["doc"]["content"][0],node]});
+            json!({"type":"doc","content":[cases["documents"]["table"]["doc"]["content"][0],node]});
         assert_eq!(inspect(Field::Body, &doc), Err(Held::Invalid));
+    }
+}
+
+#[test]
+fn holds_the_whole_document_for_bad_blocks_inside_or_after_a_quote() {
+    let cases = cases();
+    let quote = &cases["documents"]["quote"]["doc"]["content"][0];
+    for (block, reason) in [
+        (json!({"type":"future"}), Held::Invalid),
+        (
+            json!({"type":"heading","attrs":{"extra":1}}),
+            Held::Unsupported,
+        ),
+        (
+            json!({"type":"orderedList","content":[{"type":"paragraph"}]}),
+            Held::Invalid,
+        ),
+    ] {
+        for content in [
+            json!([quote, block]),
+            json!([{"type":"blockquote","content":[quote, block]}]),
+        ] {
+            let doc = json!({"type":"doc","content":content});
+            for field in [Field::Body, Field::Basic] {
+                assert_eq!(inspect(field, &doc).as_ref(), Err(&reason), "{doc}");
+            }
+        }
+    }
+}
+
+#[test]
+fn block_lint_disabled_follows_paragraph_rules() {
+    for name in ["heading", "listItem", "blockquote"] {
+        for lint in [Value::Null, json!(["x"]), json!(["x", 1]), json!(false)] {
+            let mut block = json!({"type":name,"attrs":{"lintDisabled":lint}});
+            if name != "heading" {
+                block["content"] = json!([{"type":"paragraph"}]);
+            }
+            if name == "listItem" {
+                block = json!({"type":"bulletList","content":[block]});
+            }
+            let doc = json!({"type":"doc","content":[block]});
+            assert_eq!(inspect(Field::Basic, &doc), Err(Held::Unsupported), "{doc}");
+            let expected = if lint.is_null() || lint == json!(["x"]) {
+                Ok(vec![])
+            } else {
+                Err(Held::Unsupported)
+            };
+            assert_eq!(inspect(Field::Body, &doc), expected, "{doc}");
+        }
+    }
+}
+
+#[test]
+fn list_tight_is_boolean_and_body_only() {
+    for kind in ["bulletList", "orderedList"] {
+        for tight in [json!(true), json!(false), json!(1), Value::Null] {
+            let doc = json!({"type":"doc","content":[{"type":kind,"attrs":{"tight":tight},
+                "content":[{"type":"listItem","content":[{"type":"paragraph"}]}]}]});
+            assert_eq!(inspect(Field::Basic, &doc), Err(Held::Unsupported), "{doc}");
+            let expected = if tight.is_boolean() {
+                Ok(vec![])
+            } else {
+                Err(Held::Unsupported)
+            };
+            assert_eq!(inspect(Field::Body, &doc), expected, "{doc}");
+        }
+    }
+}
+
+#[test]
+fn heading_and_list_attributes_require_saved_integer_ranges_and_string_types() {
+    for field in [Field::Body, Field::Basic] {
+        for level in [json!(0), json!(7), json!(1.5), json!("2")] {
+            let doc = json!({"type":"doc","content":[{"type":"heading","attrs":{"level":level}}]});
+            assert_eq!(inspect(field, &doc), Err(Held::Unsupported), "{doc}");
+        }
+        for (attrs, expected) in [
+            (json!({"start":0,"type":"a"}), Ok(0)),
+            (json!({"start":9007199254740991_u64}), Ok(0)),
+            (
+                json!({"start":9007199254740992_u64}),
+                Err(Held::Unsupported),
+            ),
+            (json!({"start":-1}), Err(Held::Unsupported)),
+            (json!({"start":1.5}), Err(Held::Unsupported)),
+            (json!({"type":1}), Err(Held::Unsupported)),
+        ] {
+            let doc = json!({"type":"doc","content":[{"type":"orderedList","attrs":attrs,
+                "content":[{"type":"listItem","content":[{"type":"paragraph"}]}]}]});
+            assert_eq!(inspect(field, &doc).map(|r| r.len()), expected, "{doc}");
+        }
     }
 }
 

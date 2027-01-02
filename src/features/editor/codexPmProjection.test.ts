@@ -20,7 +20,7 @@ import {
 
 type Case = (typeof cases)[keyof typeof cases];
 
-// この二例には、同じ印で結合される隣接 text がない。schema の既定値の補完と
+// 各例には、同じ印で結合される隣接 text がない。schema の既定値の補完と
 // mark の整列は許すが、元の属性（特に文字列 ID）の読み捨ては許さない。
 function checkRead(raw: JSONContent, node: PMNode) {
   const { marks = [], content = [], ...fields } = raw;
@@ -139,7 +139,12 @@ function openDetail(raw: string, basic: boolean) {
 
 describe("Codex の合成投影候補", () => {
   it("両言語で使う必須ケースが揃っている", () => {
-    expect(Object.keys(cases).sort()).toEqual(["basic", "body"]);
+    expect(Object.keys(cases).sort()).toEqual([
+      "after-rule",
+      "basic",
+      "blocks",
+      "body",
+    ]);
   });
 
   it("64重の引用は basic のスキーマで読み直しても本文と構造を保つ", () => {
@@ -259,10 +264,17 @@ describe("Codex の合成投影候補", () => {
     }
   });
 
-  it.each([null, "f"])(
-    "中央: 取出した JSON を再読込・再保存する (phase=%s)",
-    async (phaseId) => {
-      const c = cases.body;
+  it.each([
+    ["body", null],
+    ["body", "f"],
+    ["blocks", null],
+    ["blocks", "f"],
+    ["after-rule", null],
+    ["after-rule", "f"],
+  ] as const)(
+    "中央: %s の JSON を再読込・再保存する (phase=%s)",
+    async (id, phaseId) => {
+      const c = cases[id];
       const original = centralRead(JSON.stringify(c.input));
       const candidate = centralRead(JSON.stringify(c.candidate));
       let before = original,
@@ -277,11 +289,18 @@ describe("Codex の合成投影候補", () => {
     },
   );
 
-  it.each(["basic", "body"] as const)(
-    "%s: 人の編集と履歴を JSON に保存して開き直す",
-    (field) => {
+  it.each([
+    ["basic", "basic"],
+    ["body", "body"],
+    ["basic", "blocks"],
+    ["body", "blocks"],
+    ["basic", "after-rule"],
+    ["body", "after-rule"],
+  ] as const)(
+    "詳細欄 %s: %s の入力と候補に対する人の編集と履歴を JSON に保存して開き直す",
+    (field, id) => {
       const basic = field === "basic";
-      const c = cases[field];
+      const c = cases[id];
       for (const initial of [c.input, c.candidate]) {
         const raw = JSON.stringify(initial);
         const { editor, saved, unmount } = openDetail(raw, basic);
