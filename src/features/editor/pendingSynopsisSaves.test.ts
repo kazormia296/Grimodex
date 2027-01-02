@@ -379,7 +379,7 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
       ["保存の途中", 1000],
       ["保存の前", 0],
     ])(
-      "閉じた欄の%sに別の欄で打っても、書けなかった前の入力を持ち、1 回だけ知らせる",
+      "閉じた欄の%sに別の欄で打った時、書けなかった前の入力を持ち、知らせは 1 回にする",
       async (_when, wait) => {
         const first = openField();
         const next = openField();
