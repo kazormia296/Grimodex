@@ -6,6 +6,8 @@ import {
 } from "@tiptap/pm/state";
 import { Mapping, ReplaceStep } from "@tiptap/pm/transform";
 import type { EditorView } from "@tiptap/pm/view";
+import { codexCompletionKey } from "../codexCompletion/CodexCompletionPlugin";
+import type { CodexInlineReorderInfo } from "../reorder/types";
 import { applyRubyToRange } from "../rubyRange";
 import {
   createAppearsBefore,
@@ -16,9 +18,10 @@ import {
   type TypedRange,
 } from "./autoRubyMatch";
 
-/** 打った範囲。無い時は、自動ルビの対象が無い。 */
+/** 途中に打鍵以外の挿入があれば、その前後を別々に追う。 */
 interface AutoRubyState {
   typed: TypedRange | null;
+  ranges: TypedRange[];
 }
 
 /** keep：自分が付けたルビ。clear：見終えた。from：これより前は見終えた。 */
@@ -42,7 +45,7 @@ export interface AutoRubyOptions {
   onAsk: (ask: Extract<AutoRubyResult, { kind: "ask" }>) => void;
 }
 
-/** 変換中の置き換えか、キャレットでの直接入力だけを拾う。 */
+/** 範囲を増やすのは、変換の確定・名前の補完・キャレットでの直接入力だけ。 */
 function isTyping(
   tr: Transaction,
   step: ReplaceStep,
@@ -56,64 +59,130 @@ function isTyping(
   )
     return false;
   if (tr.getMeta("composition") !== undefined) return true;
+  if (tr.getMeta(codexCompletionKey)?.type === "accept") return true;
   return (
     tr.isGeneric && step.from === selection.from && step.to === selection.to
   );
 }
 
-function nextTyped(
-  typed: TypedRange | null,
-  tr: Transaction,
-  selection: Selection,
-): TypedRange | null {
-  const meta = tr.getMeta(autoRubyKey) as AutoRubyMeta | undefined;
-  if (meta === "clear") return null;
-  if (typeof meta === "object") {
-    return typed && meta.from < typed.to
-      ? { from: Math.max(typed.from, meta.from), to: typed.to }
-      : null;
+function pending(parts: TypedRange[]): AutoRubyState {
+  const ranges: TypedRange[] = [];
+  for (const { from, to } of parts.sort((a, b) => a.from - b.from)) {
+    if (from >= to) continue;
+    const last = ranges.at(-1);
+    if (last && last.to >= from) last.to = Math.max(last.to, to);
+    else ranges.push({ from, to });
   }
-  if (!tr.docChanged) return typed;
-  if (meta === "keep") {
-    return typed && mapRange(typed, tr.mapping);
-  }
-
-  let range = typed;
-  for (const step of tr.steps) {
-    const map = step.getMap();
-    let changes = false;
-    map.forEach(() => {
-      changes = true;
-    });
-    // 作者の印や書式だけの変更は、字も位置も変えない。
-    if (!changes) continue;
-    if (!(step instanceof ReplaceStep)) return null;
-    range = range && mapRange(range, map);
-    // 改行は打った範囲を増やさず、直前の名前から離れたことだけを伝える。
-    if (
-      step.slice.openStart &&
-      step.from === step.to &&
-      !step.slice.content.textBetween(0, step.slice.content.size)
-    )
-      continue;
-    if (!isTyping(tr, step, selection)) return null;
-    const from = map.map(step.from, -1);
-    const to = map.map(step.to, 1);
-    range =
-      range && from <= range.to && to >= range.from
-        ? { from: Math.min(from, range.from), to: Math.max(to, range.to) }
-        : { from, to };
-  }
-  return range;
+  const typed = ranges.length
+    ? { from: ranges[0]!.from, to: ranges.at(-1)!.to }
+    : null;
+  return { typed, ranges };
 }
 
-function mapRange(
-  range: TypedRange,
-  mapping: { map(pos: number, assoc?: number): number },
-): TypedRange | null {
-  const from = mapping.map(range.from, 1);
-  const to = mapping.map(range.to, -1);
-  return from < to ? { from, to } : null;
+/** 置換の両端を写すだけでは、置換された字まで打鍵に含まれてしまう。 */
+function mapSurvivors(ranges: TypedRange[], tr: Transaction): TypedRange[] {
+  for (const map of tr.mapping.maps) {
+    if (!ranges.length) return [];
+    ranges = ranges.flatMap(({ from, to }) => {
+      const kept: TypedRange[] = [];
+      let start = from;
+      const keepUntil = (end: number) => {
+        if (start < end) {
+          kept.push({ from: map.map(start, 1), to: map.map(end, -1) });
+        }
+      };
+      map.forEach((oldFrom, oldTo) => {
+        if (oldTo <= from || oldFrom >= to) return;
+        keepUntil(oldFrom);
+        start = oldTo;
+      });
+      keepUntil(to);
+      return kept;
+    });
+  }
+  return ranges;
+}
+
+/** ブロックや文の移動は、通常の位置写像では削除と挿入に見える。 */
+function movedRanges(ranges: TypedRange[], tr: Transaction): TypedRange[] {
+  const moved: TypedRange[] = [];
+  const move = (start: number, end: number, dest: number) => {
+    for (const range of ranges) {
+      const from = Math.max(start, range.from);
+      const to = Math.min(end, range.to);
+      if (from < to) {
+        moved.push({ from: dest + from - start, to: dest + to - start });
+      }
+    }
+  };
+  const reorder = tr.getMeta("codexHighlightReorder") as
+    | CodexInlineReorderInfo
+    | { start: number; firstSize: number; secondSize: number }
+    | undefined;
+  if (reorder && "segments" in reorder) {
+    for (const { oldFrom, oldTo, newFrom, newTo } of reorder.segments) {
+      move(oldFrom, Math.min(oldTo, oldFrom + newTo - newFrom), newFrom);
+    }
+  } else if (reorder) {
+    const { start, firstSize, secondSize } = reorder;
+    move(start, start + firstSize, start + secondSize);
+    move(start + firstSize, start + firstSize + secondSize, start);
+  } else {
+    // ビートの移動は同じノードを挿し直し、文字化は段落に同じ内容を渡す。
+    const [first, second] = tr.steps;
+    if (!(first instanceof ReplaceStep) || first.from === first.to)
+      return moved;
+    const beat = tr.before.nodeAt(first.from);
+    if (beat?.type.name !== "sceneBeat") return moved;
+    if (
+      tr.steps.length === 2 &&
+      first.slice.size === 0 &&
+      second instanceof ReplaceStep &&
+      second.slice.content.firstChild === beat &&
+      second.slice.size === first.to - first.from
+    ) {
+      move(first.from, first.to, second.from);
+    } else if (first.slice.content.firstChild?.content === beat.content) {
+      move(first.from, first.from + beat.nodeSize, first.from);
+    }
+  }
+  return moved;
+}
+
+function nextTyped(
+  state: AutoRubyState,
+  tr: Transaction,
+  selection: Selection,
+): AutoRubyState {
+  const meta = tr.getMeta(autoRubyKey) as AutoRubyMeta | undefined;
+  if (meta === "clear") return pending([]);
+  if (typeof meta === "object") {
+    return pending(
+      state.ranges.map(({ from, to }) => ({
+        from: Math.max(from, meta.from),
+        to,
+      })),
+    );
+  }
+  if (!tr.docChanged) return state;
+  if (meta === "keep") {
+    return pending(
+      state.ranges.map(({ from, to }) => ({
+        from: tr.mapping.map(from, 1),
+        to: tr.mapping.map(to, -1),
+      })),
+    );
+  }
+  const step = tr.steps[0];
+  const typing = step instanceof ReplaceStep && isTyping(tr, step, selection);
+  if (!state.typed && !typing) return state;
+  const ranges = mapSurvivors(state.ranges, tr);
+  if (typing) {
+    ranges.push({ from: step.from, to: step.from + step.slice.size });
+  } else if (state.typed) {
+    ranges.push(...movedRanges(state.ranges, tr));
+  }
+  return pending(ranges);
 }
 
 /**
@@ -128,11 +197,8 @@ export function createAutoRubyPlugin(
   return new Plugin<AutoRubyState>({
     key: autoRubyKey,
     state: {
-      init: () => ({ typed: null }),
-      apply: (tr, value, prev) => {
-        const typed = nextTyped(value.typed, tr, prev.selection);
-        return typed === value.typed ? value : { typed };
-      },
+      init: () => pending([]),
+      apply: (tr, value, prev) => nextTyped(value, tr, prev.selection),
     },
     view(editorView) {
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -165,19 +231,24 @@ export function createAutoRubyPlugin(
         );
         // 1 回の入力に複数の名前が入ることがある（まとめて確定した時）。
         for (let guard = 0; guard < 50; guard++) {
-          const typed = autoRubyKey.getState(view.state)?.typed;
-          if (!typed || !view.editable) return;
+          const state = autoRubyKey.getState(view.state);
+          if (!state?.typed || !view.editable) return;
           const { selection, doc } = view.state;
+          const { typed } = state;
           const left =
             blurred || selection.to < typed.from || selection.from > typed.to;
-          const result = findAutoRuby(
-            doc,
-            typed,
-            left ? null : Math.max(selection.from, typed.from),
-            entries,
-            options.shouldAsk,
-            appearsBefore,
-          );
+          let result: AutoRubyResult | null = null;
+          for (const range of state.ranges) {
+            result = findAutoRuby(
+              doc,
+              range,
+              left ? null : Math.max(selection.from, typed.from),
+              entries,
+              options.shouldAsk,
+              appearsBefore,
+            );
+            if (result) break;
+          }
           if (result?.kind === "apply") {
             const applied = applyRubyToRange(
               view,
