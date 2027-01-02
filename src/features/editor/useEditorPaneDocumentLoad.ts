@@ -78,6 +78,7 @@ import {
 } from "./document/loadFailure";
 import { previousSceneSave } from "./document/previousSceneSave";
 import { recordReloadBody, reloadCheck } from "./document/reloadGuard";
+import { recordShownForeshadowMarks } from "./document/shownForeshadowMarks";
 import type { LoadedEditorDocument } from "./document/types";
 import { getDocText } from "@/features/editor/RubyNode";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
@@ -880,6 +881,7 @@ export function useEditorPaneDocumentLoad({
           setLoadedPhaseId(
             loadedBinding.kind === "codex" ? loadedBinding.phaseId : null,
           );
+          recordShownForeshadowMarks(editor!);
           mutationGate.commitLoad(loadedBinding, editor!);
           splitLineage.load(loadedBinding.kind);
           loadedTimelapseDescriptorRef.current =

@@ -2698,7 +2698,7 @@ fn setup_create_ai_with_context(
                 }
             }
             validate_setup_anchor_ownership(conn, &input.foreshadow_id, &input.scene_id)?;
-            let semantic_key = setup_semantic_key_for_upsert(
+            let mut semantic_key = setup_semantic_key_for_upsert(
                 &input.id,
                 &input.foreshadow_id,
                 &input.scene_id,
@@ -2706,6 +2706,38 @@ fn setup_create_ai_with_context(
                 input.to_pos,
                 existing.as_ref().map(|(_, _, key, ..)| key.as_str()),
             );
+            // A setup that is in the body refuses another one on the same words,
+            // whichever of them holds the natural key. An orphan keeps the
+            // position it had and refuses nothing.
+            let moves = existing.as_ref().is_none_or(|(_, _, _, from, to, _)| {
+                (*from, *to) != (input.from_pos, input.to_pos)
+            });
+            let in_body: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM foreshadow_setups
+                  WHERE foreshadow_id = ?1 AND scene_id = ?2 AND from_pos = ?3
+                    AND to_pos = ?4 AND id <> ?5 AND is_orphan = 0)",
+                params![
+                    input.foreshadow_id,
+                    input.scene_id,
+                    input.from_pos,
+                    input.to_pos,
+                    input.id
+                ],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !(moves && in_body),
+                "the foreshadow already has a setup at this position"
+            );
+            let held_by_orphan: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM foreshadow_setups
+                  WHERE semantic_key = ?1 AND id <> ?2 AND is_orphan <> 0)",
+                params![semantic_key, input.id],
+                |row| row.get(0),
+            )?;
+            if held_by_orphan {
+                semantic_key = format!("{semantic_key}#dup:{}", input.id);
+            }
             let changed = existing.as_ref().is_none_or(
                 |(_, _, existing_key, existing_from, existing_to, existing_orphan)| {
                     *existing_from != input.from_pos
@@ -5640,6 +5672,58 @@ mod tests {
             .expect("load setup after rejected collision");
         assert_eq!(after_collision[0]["from_pos"], Value::Number(6.into()));
         assert_eq!(after_collision[0]["to_pos"], Value::Number(10.into()));
+    }
+
+    #[test]
+    fn setup_create_ai_ignores_the_position_an_orphan_still_holds() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let foreshadow_id = insert_foreshadow(&db, &project_id);
+        let scene_id = insert_scene(&db, &project_id);
+        insert_setup(&db, &foreshadow_id, &scene_id, 1, 5, true);
+        let setups = || {
+            db.execute(
+                "SELECT * FROM foreshadow_setups ORDER BY is_orphan DESC",
+                &[],
+                "all",
+            )
+            .expect("load the setups")
+        };
+        let orphan = setups().remove(0);
+        let adopt = |id: &str, version: i64| {
+            let mut input = setup_create_ai_input(&project_id, id, &foreshadow_id, &scene_id, 1, 5);
+            input.base_version = version;
+            setup_create_ai(&db, input)
+        };
+
+        adopt("again", 0).expect("adopt the same words again");
+        let after = setups();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], orphan, "the orphan stays as it was");
+        let natural_key = setup_semantic_key(&foreshadow_id, &scene_id, 1, 5);
+        assert_eq!(after[1]["semantic_key"], format!("{natural_key}#dup:again"));
+
+        // The words have a live setup now, as if the orphan were not there.
+        let error = adopt("twice", 1).expect_err("the same words twice");
+        assert!(
+            error.to_string().contains("already has a setup"),
+            "{error:#}"
+        );
+        assert_eq!(setups(), after);
+
+        // The orphan is gone and its key is free. The words are still taken.
+        db.execute(
+            "DELETE FROM foreshadow_setups WHERE is_orphan <> 0",
+            &[],
+            "run",
+        )
+        .expect("drop the orphan");
+        let error = adopt("thrice", 1).expect_err("the same words after the orphan left");
+        assert!(
+            error.to_string().contains("already has a setup"),
+            "{error:#}"
+        );
+        assert_eq!(setups(), after[1..]);
     }
 
     #[test]

@@ -40,6 +40,11 @@ import {
   type SceneBodyBaseline,
 } from "./sceneBodySaveRetry";
 import {
+  forgetRemovedForeshadowMarks,
+  recordShownForeshadowMarks,
+  removedForeshadowMarks,
+} from "./document/shownForeshadowMarks";
+import {
   applyPendingForeshadowRefresh,
   applyPendingForeshadowRefreshForFlush,
   deferForeshadowRefresh,
@@ -481,6 +486,7 @@ function MountedSceneBlock({
       // annotation anchor / beat キャッシュ / 帰属 / semantic index) は
       // persistSceneBody が正本。タブエディタ (EditorPane) と同一経路。
       const docAtStart = ed.state.doc;
+      const removedMarks = removedForeshadowMarks(ed, docAtStart);
       const loadGenAtStart = loadGenerationRef.current;
       const confirm = direct?.();
       const persistedContent = docAtStart.toJSON();
@@ -502,6 +508,7 @@ function MountedSceneBlock({
           : {}),
         ...(context.preexistingDraft ? { preexistingDraft: true } : {}),
         writer: "editor-autosave",
+        removedForeshadowMarks: removedMarks,
         unplacedBeatsDoc,
       });
       if (persisted.foreshadowRows.length > 0 && !ed.isDestroyed) {
@@ -512,6 +519,8 @@ function MountedSceneBlock({
       }
       if (persisted?.contentVersion !== undefined) {
         sceneVersionRef.current = persisted.contentVersion;
+        if (loadGenAtStart === loadGenerationRef.current)
+          forgetRemovedForeshadowMarks(ed, persisted.removedForeshadowMarks);
         // 土台は、保存の開始から変わらないか、版の引き継ぎだけで進んだ時に置き換える。
         const baseline = sceneBodyBaselineRef.current;
         if (
@@ -1064,6 +1073,7 @@ function MountedSceneBlock({
               errorOnInvalidContent: true,
             });
           });
+          recordShownForeshadowMarks(currentEditor);
           sceneBodyBaselineRef.current = null;
           discardPendingForeshadowRefresh(currentEditor);
         } catch (error) {
@@ -1181,6 +1191,7 @@ function MountedSceneBlock({
             next as Parameters<typeof editor.commands.setContent>[0],
             { emitUpdate: false },
           );
+          recordShownForeshadowMarks(editor);
           sceneBodyBaselineRef.current = null;
         } finally {
           finishExternalUpdate();
@@ -1383,6 +1394,7 @@ function MountedSceneBlock({
           emitUpdate: false,
           errorOnInvalidContent: true,
         });
+        recordShownForeshadowMarks(editor!);
         fillPlacedBeatPreview(sceneId, parsed);
         debugLog.info(
           "LinearSceneBlock",
