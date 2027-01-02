@@ -3,6 +3,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const {
   mockCreateForeshadowSetup,
+  mockDeleteSetup,
+  readScene,
+  writeBody,
+  invokeMock,
   mockSaveForeshadowAnchors,
   mockSaveSceneContent,
   mockCreateRevision,
@@ -14,6 +18,10 @@ const {
   };
   return {
     mockCreateForeshadowSetup: vi.fn(),
+    mockDeleteSetup: vi.fn(),
+    readScene: vi.fn(),
+    writeBody: vi.fn(),
+    invokeMock: vi.fn(),
     mockSaveForeshadowAnchors: vi.fn().mockResolvedValue([]),
     mockSaveSceneContent: vi.fn().mockResolvedValue({ contentVersion: 1 }),
     mockCreateRevision: vi.fn().mockResolvedValue(null),
@@ -27,6 +35,7 @@ vi.mock("./api", async (importOriginal) => {
   return {
     ...actual,
     createForeshadowSetup: mockCreateForeshadowSetup,
+    deleteSetup: mockDeleteSetup,
     listForeshadows: vi.fn().mockResolvedValue([]),
     listSetups: vi.fn().mockResolvedValue([]),
     auditChapter: vi.fn().mockResolvedValue([]),
@@ -40,15 +49,29 @@ vi.mock("./saveAnchors", async (importOriginal) => ({
 
 vi.mock("@/features/tree/api", () => ({
   saveSceneContent: mockSaveSceneContent,
-  loadSceneFull: vi.fn().mockResolvedValue({
-    projectId: "p-1",
-    version: 0,
-    unplacedBeatsDoc: "[]",
-  }),
+  loadSceneFull: readScene,
   loadSceneContent: vi.fn().mockResolvedValue(null),
   loadSceneContents: vi.fn().mockResolvedValue(new Map()),
 }));
 
+vi.mock("@/lib/tauri", async (original) => ({
+  ...(await original<typeof import("@/lib/tauri")>()),
+  invoke: invokeMock,
+}));
+vi.mock("@/lib/shell", async (original) => ({
+  ...(await original<typeof import("@/lib/shell")>()),
+  isElectron: () => true,
+}));
+vi.mock("@/features/timelapse/rebaseline", () => ({
+  rebaselineScenesAtTail: vi.fn(),
+}));
+vi.mock("@/lib/editorAnalysisScheduler", async (original) => ({
+  ...(await original<object>()),
+  scheduleEditorAnalysisTask: vi.fn(),
+}));
+vi.mock("@/features/semantic-search/sceneIndexAfterSave", () => ({
+  scheduleCommittedSceneIndex: vi.fn(),
+}));
 vi.mock("@/features/revision/api", () => ({
   createRevision: mockCreateRevision,
 }));
@@ -85,16 +108,39 @@ import { useForeshadowStore } from "./foreshadowStore";
 import { createBodyTestEditor } from "./foreshadowBody.testSupport";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
+const history = () => useGlobalHistoryStore.getState();
 let unsubscribe: () => void;
 beforeEach(() => {
   publishCurrentProjectId("p-1");
   const editor = createBodyTestEditor();
   editorRef.current = editor;
+  history().clear();
+  let version = 0;
+  readScene.mockReset().mockImplementation(async () => ({
+    projectId: "p-1",
+    content: JSON.stringify(editor.getJSON()),
+    unplacedBeatsDoc: "[]",
+    version,
+  }));
+  writeBody.mockReset().mockImplementation(async () => ({
+    contentVersion: version + 1,
+    foreshadowRows: [],
+    dbTransactionCount: 1,
+  }));
+  mockSaveSceneContent.mockImplementation(() => writeBody());
+  invokeMock.mockReset().mockImplementation(async (command) => {
+    if (command === "save_scene_body_bundle") return writeBody();
+  });
+  mockDeleteSetup.mockReset().mockResolvedValue(makeForeshadowItem(2));
   unsubscribe = onSceneVersionHandoff(
     "scene-ai",
-    () => {},
-    () => ({ editor, version: 0, dirty: false }),
+    ({ to, contentJson }) => {
+      version = to;
+      editor.commands.setContent(JSON.parse(contentJson!));
+    },
+    () => ({ editor, version, dirty: false }),
   );
 });
 afterEach(() => {
@@ -157,6 +203,33 @@ describe("adoptInsertedNewSetup", () => {
       setupsByForeshadowId: {},
     });
   });
+
+  it.each(["undo", "redo"] as const)(
+    "%s の本文の書込みで版が衝突したら、その段だけを外し前の段を残す",
+    async (direction) => {
+      history().push({
+        kind: "snippets",
+        label: "前の段",
+        undo: async () => {},
+        redo: async () => {},
+      });
+      await useForeshadowStore.getState().adoptInsertedNewSetup("f-1", 0);
+      expect(history().past).toHaveLength(2);
+      if (direction === "redo") {
+        await history().undo();
+        expect(history().future).toHaveLength(1);
+      }
+      writeBody.mockRejectedValueOnce(
+        new Error(
+          "scene content conflict or scene not found in project: scene-ai",
+        ),
+      );
+      await expect(history()[direction]()).resolves.toBeUndefined();
+      expect(writeBody).toHaveBeenCalledTimes(direction === "undo" ? 2 : 3);
+      expect(history().past.map(({ label }) => label)).toEqual(["前の段"]);
+      expect(history().future).toEqual([]);
+    },
+  );
 
   it("createForeshadowSetup を AI メタデータ付きで呼ぶ", async () => {
     await useForeshadowStore.getState().adoptInsertedNewSetup("f-1", 0);
