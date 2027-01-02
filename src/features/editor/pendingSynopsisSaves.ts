@@ -34,6 +34,8 @@ type PersistSynopsis = (...args: Parameters<SaveSynopsis>) => Promise<void>;
 
 interface PendingSynopsisSave {
   owner: PendingSynopsisSaveOwner;
+  /** 打った順。 */
+  order: number;
   value: string;
   persist: PersistSynopsis;
   onError?: (error: unknown) => void;
@@ -76,6 +78,7 @@ const slotsByKey = new Map<string, SynopsisSaveSlot>();
 /** 保存できず、自動では書かない入力。全体の書き終えは、これがある間は失敗する。 */
 let heldDrafts: readonly HeldSynopsisDraft[] = [];
 let draftGeneration = 0;
+let lastOrder = 0;
 const changeListeners = new Set<() => void>();
 
 function notifyChange(): void {
@@ -159,6 +162,16 @@ function hold(slot: SynopsisSaveSlot, request: PendingSynopsisSave): void {
   notifyChange();
 }
 
+/** ほかの入力に替わって、もう自動では書かない入力を持ち、まだなら 1 回知らせる。 */
+function holdReplaced(
+  slot: SynopsisSaveSlot,
+  request: PendingSynopsisSave,
+): void {
+  hold(slot, request);
+  if (!request.reported)
+    reportFailure(request, new Error("Replaced before it was saved"));
+}
+
 function releaseHeld(matches: (draft: HeldSynopsisDraft) => boolean): void {
   const kept = heldDrafts.filter((draft) => !matches(draft));
   if (kept.length === heldDrafts.length) return;
@@ -221,24 +234,38 @@ function continues(
 ): next is PendingSynopsisSave {
   return (
     !!next &&
-    (next.owner === earlier.owner ||
+    ((next.owner === earlier.owner && next.order >= earlier.order) ||
       next.shown === earlier.value ||
       continues(next.replaced, earlier))
   );
 }
 
-/** 替えた入力を、替える前の待ちに入れる。別の入力が待っていれば持つ。 */
+/** `request` と、それが替えた入力を、新しい順に並べる。 */
+function withReplaced(request: PendingSynopsisSave): PendingSynopsisSave[] {
+  const chain = [request];
+  for (let next = request.replaced; next; next = next.replaced)
+    chain.push(next);
+  return chain;
+}
+
+/**
+ * 替えた入力を、替える前の待ちに入れる。別の入力が待っている時と、失敗した入力で
+ * 別の欄の保存の途中の時は持つ。
+ */
 function putBack(slot: SynopsisSaveSlot, request?: PendingSynopsisSave): void {
   if (!request) return;
-  if (slot.pending || slot.failed) return hold(slot, request);
-  if (request.failedBefore) {
-    const error = new Error("Replaced before it was saved");
-    slot.failed = { request, error };
-    if (!request.reported) reportFailure(request, error);
+  if (!request.failedBefore && !slot.pending && !slot.failed) {
+    // 替わっている間に、ほかの欄で書いた値があれば置き換えない。
+    request.compare = true;
+    slot.pending = request;
+    if (!slot.running) void startSlot(slot).catch(() => {});
     return;
   }
-  slot.pending = request;
-  if (!slot.running) void startSlot(slot).catch(() => {});
+  if (slot.pending || slot.failed || slot.runningRequest)
+    return holdReplaced(slot, request);
+  const error = new Error("Replaced before it was saved");
+  slot.failed = { request, error };
+  if (!request.reported) reportFailure(request, error);
 }
 
 /** Observes every change of the pending state. Returns the unsubscribe. */
@@ -338,6 +365,9 @@ function startSlot(slot: SynopsisSaveSlot): Promise<void> {
         (draft) =>
           draft.key === slot.key && draft.request.value === request.value,
       );
+      // 取り消しが間に合わずに書けた時は、替えた前の入力を持つ。
+      if (request.cancelled && request.replaced)
+        holdReplaced(slot, request.replaced);
       request.onSaved?.(request.value);
     })
     .catch((error: unknown): never => {
@@ -345,11 +375,16 @@ function startSlot(slot: SynopsisSaveSlot): Promise<void> {
       // older failed attempt must neither veto nor overwrite that latest edit.
       // An edit typed in another field did not show this value, so keep it.
       request.failedBefore = true;
-      if (request.cancelled) putBack(slot, request.replaced);
-      else if (continues(slot.pending, request)) {
-        let last = slot.pending;
-        while (last.replaced) last = last.replaced;
-        if (last.owner !== request.owner && last.shown === request.value)
+      if (request.cancelled) {
+        slot.runningRequest = null;
+        putBack(slot, request.replaced);
+      } else if (continues(slot.pending, request)) {
+        const last = withReplaced(slot.pending).at(-1)!;
+        if (
+          last.owner !== request.owner &&
+          last.shown === request.value &&
+          !withReplaced(request).includes(last)
+        )
           last.replaced = request;
       } else {
         if (slot.pending || (!isOpen(request) && isVersionConflictError(error)))
@@ -407,6 +442,7 @@ export function schedulePendingSynopsisSave(options: {
   ].find((request) => request?.owner === options.owner && !request.cancelled);
   const next: PendingSynopsisSave = {
     owner: options.owner,
+    order: ++lastOrder,
     value: options.value,
     persist: options.persist,
     onError: options.onError,
@@ -427,9 +463,7 @@ export function schedulePendingSynopsisSave(options: {
   // value typed in another field was not on screen there, so it is kept.
   const other = slot.pending ?? slot.failed?.request;
   if (other && !continues(next, other)) {
-    hold(slot, other);
-    if (!other.reported)
-      reportFailure(other, new Error("Replaced before it was saved"));
+    holdReplaced(slot, other);
   } else if (other && other.owner !== options.owner) {
     next.replaced ??= other;
   }
@@ -576,7 +610,10 @@ function discardPendingSynopsisSaves(): void {
     slot.timer = null;
     if (slot.pending) slot.pending.cancelled = true;
     if (slot.failed) slot.failed.request.cancelled = true;
-    if (slot.runningRequest) slot.runningRequest.cancelled = true;
+    if (slot.runningRequest) {
+      slot.runningRequest.cancelled = true;
+      slot.runningRequest.replaced = undefined;
+    }
     slot.pending = null;
     slot.failed = null;
     cleanupSlotIfIdle(slot);

@@ -384,10 +384,11 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
         const first = openField();
         const next = openField();
         let reject!: (error: Error) => void;
-        first.persist.mockReturnValueOnce(
-          new Promise<void>((_resolve, onReject) => {
-            reject = onReject;
-          }),
+        first.persist.mockImplementationOnce(
+          () =>
+            new Promise<void>((_resolve, onReject) => {
+              reject = onReject;
+            }),
         );
         first.type("前の入力");
         await vi.advanceTimersByTimeAsync(wait);
@@ -456,10 +457,11 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
         await settle();
         first.close();
         let reject!: (error: Error) => void;
-        next.persist.mockReturnValueOnce(
-          new Promise<void>((_resolve, onReject) => {
-            reject = onReject;
-          }),
+        next.persist.mockImplementationOnce(
+          () =>
+            new Promise<void>((_resolve, onReject) => {
+              reject = onReject;
+            }),
         );
         next.type("前の入力の続き", "前の入力");
         if (when !== "前") await vi.advanceTimersByTimeAsync(1000);
@@ -497,6 +499,203 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
       next.cancel();
       expect(kept()).toEqual([entry(KEY, "前の入力")]);
       expect(first.onError).toHaveBeenCalledOnce();
+    });
+
+    /** 次の保存を、結果を決めるまで途中にする。 */
+    const holdSave = (field: ReturnType<typeof openField>) => {
+      let finish!: (error?: Error) => void;
+      field.persist.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            finish = (error) => (error ? reject(error) : resolve());
+          }),
+      );
+      return async (error?: Error) => {
+        finish(error);
+        await vi.advanceTimersByTimeAsync(0);
+      };
+    };
+    const disk = new Error("disk");
+
+    it.each([
+      ["成功", undefined, ["前の入力"]],
+      ["失敗", disk, ["前の入力", "ほかの欄の入力"]],
+    ] as const)(
+      "ほかの欄の保存の途中に取り消すと、その保存が%sしても、見せた入力を持つ",
+      async (_how, result, left) => {
+        const [first, next, third] = [openField(), openField(), openField()];
+        first.persist.mockRejectedValueOnce(disk);
+        first.type("前の入力");
+        await settle();
+        first.close();
+        next.persist.mockRejectedValueOnce(disk);
+        next.type("前の入力の続き", "前の入力");
+        await settle();
+        const finish = holdSave(third);
+        third.type("ほかの欄の入力");
+        await settle();
+        next.cancel();
+        await finish(result);
+        expect(kept()).toEqual(left.map((value) => entry(KEY, value)));
+        expect(first.onError).toHaveBeenCalledOnce();
+      },
+    );
+
+    it("保存の途中に取り消し、その保存が成功した時も、見せた入力を持つ", async () => {
+      const [first, next] = [openField(), openField()];
+      first.persist.mockRejectedValueOnce(disk);
+      first.type("前の入力");
+      await settle();
+      first.close();
+      const finish = holdSave(next);
+      next.type("前の入力の続き", "前の入力");
+      await settle();
+      next.cancel();
+      await finish();
+      expect(kept()).toEqual([entry(KEY, "前の入力")]);
+      expect(first.onError).toHaveBeenCalledOnce();
+    });
+
+    it("同じ入力を見せた 2 つの欄で交互に打っても、それぞれの最後の入力を持つ", async () => {
+      const [first, left, right] = [openField(), openField(), openField()];
+      first.persist.mockRejectedValueOnce(disk);
+      first.type("前の入力");
+      await settle();
+      first.close();
+      left.type("前の入力", "前の入力");
+      right.type("右", "前の入力");
+      left.type("左", "前の入力");
+      right.type("右の続き", "前の入力");
+      expect(kept()).toEqual([entry(KEY, "左"), entry(KEY, "右の続き")]);
+      expect(left.onError).toHaveBeenCalledOnce();
+    });
+
+    it("取り消して待ちに入れた入力は、ほかの欄で書いた値を置き換えない", async () => {
+      const [first, next, third] = [openField(), openField(), openField()];
+      first.type("前の入力");
+      first.close();
+      next.type("前の入力の続き", "前の入力");
+      third.type("ほかの欄の入力");
+      await settle();
+      first.persist.mockRejectedValue(conflict);
+      next.cancel();
+      await settle();
+      expect(third.persist.mock.calls).toEqual([["ほかの欄の入力"]]);
+      expect(first.persist.mock.calls).toEqual([
+        ["前の入力", { expected: "元の値" }],
+      ]);
+      expect(kept()).toEqual([entry(KEY, "前の入力")]);
+    });
+
+    it("保存の途中に破棄すると、その保存が失敗しても、見せた入力を持たない", async () => {
+      const [first, next] = [openField(), openField()];
+      first.persist.mockRejectedValueOnce(disk);
+      first.type("前の入力");
+      await settle();
+      first.close();
+      const finish = holdSave(next);
+      next.type("前の入力の続き", "前の入力");
+      await settle();
+      discardQuiescenceProviders();
+      await finish(disk);
+      expect(kept()).toEqual([]);
+      await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+    });
+
+    it("前と同じ文に打ち直して失敗した後も、ほかの欄の入力を持つ", async () => {
+      const [first, second, third, other] = Array.from({ length: 4 }, () =>
+        openField(),
+      );
+      const finishFirst = holdSave(first);
+      first.type("一");
+      await settle();
+      first.close();
+      second.type("一二", "一");
+      await finishFirst();
+      second.persist.mockRejectedValueOnce(disk);
+      await settle();
+      second.close();
+
+      const finishSame = holdSave(third);
+      third.type("一", "一二");
+      await settle();
+      third.type("一三", "一二");
+      await finishSame(disk);
+      const finishNext = holdSave(third);
+      await settle();
+      const finishOther = holdSave(other);
+      other.type("ほかの欄の入力");
+      await finishNext(disk);
+      await settle();
+      third.type("一三四", "一二");
+      await finishOther(disk);
+      expect(kept()).toEqual([
+        entry(KEY, "ほかの欄の入力"),
+        entry(KEY, "一三四"),
+      ]);
+    });
+
+    it("前と同じ文に打ち直した後に保存が 3 回続けて失敗しても、最後の入力を保存できる", async () => {
+      const [first, second, third] = [openField(), openField(), openField()];
+      const finishFirst = holdSave(first);
+      first.type("一");
+      await settle();
+      first.close();
+      second.type("一二", "一");
+      await finishFirst();
+      second.persist.mockRejectedValueOnce(disk);
+      await settle();
+      second.close();
+
+      third.type("一", "一二");
+      for (const next of ["一三", "一三四", "一三四五"]) {
+        const finish = holdSave(third);
+        await settle();
+        third.type(next, "一二");
+        await finish(disk);
+      }
+      await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+      expect(third.persist.mock.calls.at(-1)).toEqual(["一三四五"]);
+      expect(kept()).toEqual([]);
+    });
+
+    it("開いている 2 つの欄の保存が交互に失敗しても、それぞれの最後の入力を持つ", async () => {
+      const fields = [openField(), openField()];
+      fields[0].type("甲0");
+      for (let round = 1; round <= 6; round++) {
+        const finish = holdSave(fields[(round - 1) % 2]);
+        await settle();
+        fields[round % 2].type(`${round % 2 ? "乙" : "甲"}${round}`);
+        await finish(disk);
+      }
+      expect(
+        kept()
+          .map((item) => (item as { value: string }).value)
+          .sort(),
+      ).toEqual(["乙5", "甲6"]);
+      await expect(flushPendingSynopsisSaves()).rejects.toThrow();
+      expect(kept()).toEqual([entry(KEY, "乙5")]);
+    });
+
+    it("閉じた入力を見せた欄で、同じ 2 つの文を交互に打つ保存が失敗し続けても、最後の入力を保存できる", async () => {
+      let field = openField();
+      let text = "一";
+      field.type(text);
+      for (let round = 0; round < 6; round++) {
+        const finish = holdSave(field);
+        await settle();
+        field.close();
+        const shown = text;
+        text = round % 2 ? "一" : "一二";
+        field = openField();
+        field.type(text, shown);
+        await finish(disk);
+      }
+      field.cancel();
+      expect(kept()).toEqual([entry(KEY, "一二")]);
+      field.type("一二三", "一二");
+      await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+      expect(kept()).toEqual([]);
     });
 
     it("続きを 2 つの欄で打った時は、最初の途中の入力を持たない", async () => {

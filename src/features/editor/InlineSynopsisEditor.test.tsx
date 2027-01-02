@@ -483,7 +483,7 @@ describe("InlineSynopsisEditor — alwaysEditing mode", () => {
       );
 
       it("項目がほかで変わっていれば、開いて何もせずに出た欄を閉じる", async () => {
-        save.mockRejectedValue(new Error("version conflict"));
+        save.mockRejectedValue(new Error("disk"));
         open("Changed", false);
         fireEvent.click(screen.getByText("Changed"));
         await act(async () => fireEvent.blur(field()));
@@ -518,7 +518,9 @@ describe("InlineSynopsisEditor — alwaysEditing mode", () => {
           <InlineSynopsisEditor nodeId="s1" synopsis="Original" alwaysEditing />
         </>,
       );
-      fireEvent.click(screen.getByText("Original"));
+      const openFirst = () =>
+        fireEvent.click(screen.getByText("Original", { ignore: "textarea" }));
+      openFirst();
       const [first, second] = screen.getAllByRole("textbox");
       fireEvent.change(first, { target: { value: "First" } });
       await act(async () => fireEvent.blur(first));
@@ -539,7 +541,7 @@ describe("InlineSynopsisEditor — alwaysEditing mode", () => {
         { value: "First" },
       ]);
       // 開き直して、何も打たずに取り消しても持ち続ける。
-      fireEvent.click(screen.getByText("Original"));
+      openFirst();
       fireEvent.keyDown(screen.getAllByRole("textbox")[0], { key: "Escape" });
       expect(collectQuiescenceProviderRecovery()).toMatchObject([
         { value: "First" },
