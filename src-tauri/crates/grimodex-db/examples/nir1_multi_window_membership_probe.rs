@@ -71,15 +71,16 @@ fn main() -> Result<()> {
                     "materials": m.materials, "requests": m.replayed_requests
                 }))?;
                 let digest = hex::encode(Sha256::digest(body.as_bytes()));
-                (
-                    "complete".to_owned(),
-                    json!({
-                        "materialCount": m.materials.len(),
-                        "materialWindows": contexts.len(),
-                        "requestCount": m.replayed_requests.len(),
-                        "resultDigest": digest,
-                    }),
-                )
+                let mut detail = json!({
+                    "materialCount": m.materials.len(),
+                    "materialWindows": contexts.len(),
+                    "requestCount": m.replayed_requests.len(),
+                    "resultDigest": digest,
+                });
+                if m.has_sent_mentions() {
+                    detail["hasSentMentions"] = json!(true);
+                }
+                ("complete".to_owned(), detail)
             }
             MaterialMembershipRead::Unavailable { status, issues } => {
                 let codes = issues.iter().map(|i| i.code).collect::<Vec<_>>();

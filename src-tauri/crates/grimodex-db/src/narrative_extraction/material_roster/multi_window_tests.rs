@@ -673,6 +673,109 @@ fn a_window_outside_the_declaration_is_not_material_but_is_still_proven() {
     assert_eq!(refusal(&missing), "observation-request-roster-invalid");
 }
 
+fn mention_run(split_window: bool, first_end: usize) -> Run {
+    let doc = Doc {
+        text: "@abcd!".into(),
+        sentences: vec![(0, first_end), (first_end, 6)],
+    };
+    let windows = if split_window {
+        vec![
+            Win {
+                doc: 0,
+                range: (0, first_end),
+            },
+            Win {
+                doc: 0,
+                range: (first_end, 6),
+            },
+        ]
+    } else {
+        vec![Win {
+            doc: 0,
+            range: (0, 6),
+        }]
+    };
+    let mut run = build_run(
+        &[doc],
+        &windows,
+        &[vec![(0, 0), (usize::from(split_window), 1)]],
+    );
+    run.snapshot["snapshot"]["documents"][0]["canonical"]["projection"] = json!({"segments":[{"kind":"atomic","nodeType":"mention","canonicalStart":0,"canonicalEnd":5}]});
+    run
+}
+
+fn seal_mention_windows(run: &mut Run, text: Option<&str>, skipped: bool) -> RunReplay {
+    let sent =
+        super::super::sent_mentions::SentMentions::for_replay_test(&run.snapshot, text, skipped);
+    for (i, window) in run.plan["windows"]
+        .as_array()
+        .expect("窓")
+        .iter()
+        .enumerate()
+    {
+        let receipt = &mut run.receipts[i];
+        let request = segments::SnapshotSegments::default()
+            .observation(&run.snapshot, window, receipt, &sent)
+            .expect("観測");
+        receipt["finalRequestDigest"] = json!(request.digests.final_request_digest);
+    }
+    RunReplay::new(Rc::new(sent))
+}
+
+#[test]
+fn sent_mentions_replay_split_windows_sentences_and_quotes_against_original_ranges() {
+    for split_window in [false, true] {
+        for text in [None, Some("@new")] {
+            let mut run = mention_run(split_window, 3);
+            let mut cache = seal_mention_windows(&mut run, text, false);
+            let mut shown = run.raw["observations"].as_array().expect("観測").clone();
+            shown[0]["evidence"][0]["quote"] = json!(text.unwrap_or("@abcd"));
+            shown[1]["evidence"][0]["quote"] = json!("!");
+            let digests = prompt::synthesis(
+                &run.cluster_refs[0],
+                &contract_of(prompt::SYNTHESIS),
+                &shown,
+            )
+            .expect("統合");
+            run.receipts.last_mut().expect("統合")["finalRequestDigest"] =
+                json!(digests.final_request_digest);
+            let (materials, _) = complete(replay_with(&run, &mut cache, 0));
+            assert_eq!(
+                materials[0].content_digest,
+                grimodex_core::canonical_json_digest(&json!("@ab")).expect("元の引用")
+            );
+            assert_eq!(refusal(&run), "request-digest-mismatch");
+            let other = super::super::sent_mentions::SentMentions::for_replay_test(
+                &run.snapshot,
+                Some("@other"),
+                false,
+            );
+            assert_eq!(
+                describe(&replay_with(&run, &mut RunReplay::new(Rc::new(other)), 0)),
+                "error request-digest-mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn sent_mentions_reject_omitted_citations_and_nonempty_skipped_windows() {
+    let mut run = mention_run(false, 5);
+    let mut cache = seal_mention_windows(&mut run, Some(""), false);
+    assert_eq!(
+        describe(&replay_with(&run, &mut cache, 0)),
+        "error omitted-evidence-reference"
+    );
+    let mut cache = seal_mention_windows(&mut run, Some(""), true);
+    run.receipts[0]["terminalStatus"] = json!("skipped");
+    run.receipts[0]["parseStatus"] = json!("not-attempted");
+    assert_eq!(
+        describe(&replay_with(&run, &mut cache, 0)),
+        "error invalid-empty-window"
+    );
+    assert_eq!(refusal(&run), "no-repair-terminal-binding-invalid");
+}
+
 #[test]
 fn a_repaired_run_is_unsupported_at_every_window_count() {
     for n in [1, 2, 3, 8] {

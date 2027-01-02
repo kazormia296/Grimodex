@@ -99,6 +99,7 @@ function persistedSchema(kind: PersistedProseMirrorSchema): Schema {
 function normalizeWithPersistedSchema(
   parsed: unknown,
   schemaKind: PersistedProseMirrorSchema,
+  mentions?: Map<number, MentionAttrs>,
 ):
   | { readonly ok: true; readonly document: unknown }
   | { readonly ok: false; readonly diagnostic: CanonicalTextDiagnostic } {
@@ -108,6 +109,13 @@ function normalizeWithPersistedSchema(
       parsed,
     );
     document.check();
+    if (mentions) {
+      document.descendants(({ type, attrs }, pos) => {
+        if (type.name === "mention") {
+          mentions.set(pos, { id: attrs.id, kind: attrs.kind });
+        }
+      });
+    }
     return { ok: true, document: document.toJSON() };
   } catch {
     return {
@@ -906,6 +914,25 @@ export function serializeProseMirrorDocument(
   input: string,
   schemaKind: PersistedProseMirrorSchema = "database",
 ): CanonicalTextSerializationResult {
+  return serializeDocument(input, schemaKind);
+}
+
+type MentionAttrs = { id: unknown; kind: unknown };
+
+/** 同じ正規本文を得た文書の言及を ProseMirror 位置で引く。 */
+export function readProseMirrorMentions(input: string, expectedText: string) {
+  const mentions = new Map<number, MentionAttrs>();
+  const result = serializeDocument(input, "database", mentions);
+  return result.ok && result.canonical.text === expectedText
+    ? mentions
+    : undefined;
+}
+
+function serializeDocument(
+  input: string,
+  schemaKind: PersistedProseMirrorSchema,
+  mentions?: Map<number, MentionAttrs>,
+): CanonicalTextSerializationResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(input) as unknown;
@@ -954,7 +981,7 @@ export function serializeProseMirrorDocument(
     return { ok: false, diagnostics: [rawValidation.error] };
   }
 
-  const normalized = normalizeWithPersistedSchema(parsed, schemaKind);
+  const normalized = normalizeWithPersistedSchema(parsed, schemaKind, mentions);
   if (!normalized.ok) {
     return { ok: false, diagnostics: [normalized.diagnostic] };
   }
