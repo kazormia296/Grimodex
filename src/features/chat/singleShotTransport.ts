@@ -877,11 +877,12 @@ export async function invokeSingleShotChat(
     throw error;
   }
   if (response === dispatchBlocked && ipcDispatchGuard) {
+    const reason = ipcDispatchGuard.cancellationReason;
     await cancelAiAuditExecution(audit, {
-      reason: ipcDispatchGuard.cancellationReason,
+      reason,
       metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
     });
-    throw new Error(ipcDispatchGuard.cancellationReason);
+    throw new Error(reason);
   }
   // Everything after provider dispatch belongs to the same terminal boundary.
   // Response normalization and digesting are part of that boundary too: a

@@ -3,7 +3,7 @@ import type { readForeshadowReviewFields } from "@/../electron/shared/readDomain
 import {
   parseForeshadowReviewResponse,
   type ForeshadowReviewCandidate,
-  type ForeshadowReviewDropReason,
+  type ForeshadowReviewDrop,
 } from "@/features/foreshadow/extraction/foreshadowReviewInput";
 import type { Sha256Digest } from "@/features/narrative-extraction/source/types";
 import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts";
@@ -29,7 +29,7 @@ export interface ForeshadowReviewInput {
   readonly existingForeshadows: readonly (Readonly<
     ReturnType<typeof readForeshadowReviewFields>
   > & {
-    readonly excludedFromAi: boolean;
+    readonly excludedFromAi?: boolean | null;
   })[];
   readonly codexEntries: readonly {
     readonly id: string;
@@ -55,7 +55,7 @@ export interface ForeshadowReviewInput {
 
 export interface ForeshadowReviewDeps {
   readonly send: D4SendPort;
-  readonly recheck: () => Promise<Sha256Digest>;
+  readonly recheck: () => Promise<Sha256Digest | null>;
   readonly workspace: {
     readonly capture: () => WorkspaceIdentity | null;
     readonly isCurrent: (identity: WorkspaceIdentity) => boolean;
@@ -76,10 +76,7 @@ export type ForeshadowReviewResult =
       readonly ok: true;
       readonly outcome: "no-candidates" | "all-dropped" | "accepted";
       readonly candidates: readonly ForeshadowReviewCandidate[];
-      readonly dropped: readonly {
-        readonly index: number;
-        readonly reason: ForeshadowReviewDropReason;
-      }[];
+      readonly dropped: readonly ForeshadowReviewDrop[];
       readonly sentEntries: readonly {
         readonly id: string;
         readonly name: string;
@@ -102,12 +99,9 @@ export async function runForeshadowReviewExtractionCore(
   if (blockNarrativeAiTask()) return { ok: false, reason: "blocked" };
   if (!input.scenes.length) return { ok: false, reason: "no-scenes" };
 
-  if (
-    input.existingForeshadows.some(
-      ({ excludedFromAi }) => excludedFromAi !== false,
-    )
-  )
-    return { ok: false, reason: "invalid-input" };
+  const visible = input.existingForeshadows.filter(
+    ({ excludedFromAi }) => excludedFromAi === false,
+  );
 
   // 空の場面は指示文にも出ないため、回収先にも使わない。
   const refs = new Map(
@@ -115,7 +109,7 @@ export async function runForeshadowReviewExtractionCore(
       .filter((scene) => scene.bodyText.trim())
       .map(({ sceneId, sourceRef }) => [sceneId, sourceRef]),
   );
-  const existingForeshadows = input.existingForeshadows.map(
+  const existingForeshadows = visible.map(
     ({
       id,
       title,
@@ -225,9 +219,10 @@ export async function runForeshadowReviewExtractionCore(
     detailsExcluded: input.counts.detailsExcluded,
   };
 
-  let digest: Sha256Digest;
+  let digest: Sha256Digest | null;
   try {
     digest = await deps.recheck();
+    if (digest === null) return { ok: false, reason: "invalid-input" };
   } catch {
     return { ok: false, reason: "recheck-failed" };
   }

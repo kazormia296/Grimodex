@@ -593,6 +593,79 @@ beforeEach(() => {
   extractionMocks.restoreChronicleExtractionReview.mockResolvedValue(null);
 });
 
+it("伏線の欄と帯が届いた後も狭い画面で年表の確認とフッターに到達できる", async () => {
+  await page.viewport(320, VIEWPORT_HEIGHT);
+  const dialog = await openWithProposals();
+  expect(screen.queryByText("伏線の提案")).toBeNull();
+  const {
+    FORESHADOW_REVIEW_PROMPT_VERSION,
+    FORESHADOW_REVIEW_RESPONSE_VERSION,
+  } = await import("@/prompts/reviewPromptVersions");
+  act(() =>
+    useChronicleExtractionStore.setState({
+      foreshadowReview: {
+        ok: true,
+        outcome: "accepted",
+        candidates: [],
+        dropped: [],
+        sentEntries: [],
+        sentForeshadowIds: [],
+        counts: { droppedEntries: 0, detailsExcluded: 0 },
+        maxCandidates: 14,
+        atCandidateLimit: false,
+        promptVersion: FORESHADOW_REVIEW_PROMPT_VERSION,
+        responseVersion: FORESHADOW_REVIEW_RESPONSE_VERSION,
+        view: {
+          runId: "review",
+          sceneNames: new Map(),
+          unreadable: [
+            { proposalId: "bad", code: "NEX_D4_UNREADABLE_REVISION" },
+          ],
+          dropped: [
+            {
+              sceneName: null,
+              sceneUnavailableKey: null,
+              reasonKey: "foreshadow.reviewExtract.dropped.invalid-link",
+            },
+          ],
+          proposals: [
+            {
+              hypothesisId: "thread",
+              blocked: false,
+              setupProposals: [],
+              payoffProposals: [],
+              threadProposal: {
+                payload: {
+                  title: "鍵の行方",
+                  intent: { kind: "leave" },
+                  binding: { kind: "create-new" },
+                },
+              },
+            },
+          ],
+        },
+      },
+    }),
+  );
+  for (const label of [
+    "伏線の提案",
+    "鍵の行方",
+    "読めなかった提案 1 件",
+    "取り込めなかった項目 1 件",
+    APPLY_BUTTON,
+  ]) {
+    const el = screen.getByText(label);
+    el.scrollIntoView({ block: "center" });
+    await settle(dialog);
+    const box = el.getBoundingClientRect();
+    expect(box.top).toBeGreaterThanOrEqual(dialog.getBoundingClientRect().top);
+    expect(box.bottom).toBeLessThanOrEqual(
+      dialog.getBoundingClientRect().bottom,
+    );
+  }
+  expectNoUnmockedInvoke();
+});
+
 for (const width of WIDTHS) {
   describe(`幅 ${width}px`, () => {
     beforeEach(async () => {

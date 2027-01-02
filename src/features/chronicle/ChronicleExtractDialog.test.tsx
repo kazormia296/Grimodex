@@ -25,6 +25,28 @@ const extractionMocks = vi.hoisted(() => ({
 }));
 vi.mock("./extractEventsApi", () => extractionMocks);
 
+const coordinator = vi.hoisted(() => vi.fn());
+const reviewForeshadows = vi.hoisted(() => vi.fn());
+vi.mock("@/application/narrative-extraction/extractionCoordinator", () => ({
+  runChronicleExtractionCoordinator: coordinator,
+}));
+vi.mock("@/application/narrative-extraction/chronicleForeshadowReview", () => ({
+  reviewChronicleForeshadows: reviewForeshadows,
+}));
+vi.mock("@/application/narrative-extraction/artifactRepository", () => ({
+  loadInlineJsonArtifact: async () => null,
+}));
+vi.mock("@/application/narrative-extraction/d4ForeshadowReview", { spy: true });
+const discardUnreadable = vi.hoisted(() => vi.fn());
+const readBundle = vi.hoisted(() => vi.fn());
+vi.mock("@/application/narrative-extraction/nativeApi", () => ({
+  narrativeExtractionGetRunReviewBundle: readBundle,
+  narrativeExtractionDiscardUnreadableD4Proposal: discardUnreadable,
+}));
+vi.mock("@/application/narrative-extraction/runRepository", () => ({
+  getRun: async () => ({ run: { status: "completed", coverageJson: {} } }),
+}));
+
 const editorMocks = vi.hoisted(() => ({
   saveScene: vi.fn(),
 }));
@@ -150,10 +172,13 @@ beforeEach(() => {
   );
 });
 
+import { changeUiLanguage } from "@/lib/i18n";
 import { ChronicleExtractDialog } from "./ChronicleExtractDialog";
 import type { ChronicleProposalActionRef } from "./extraction/chronicleProposalActions";
 import { chronicleCurrentSceneOptionValue } from "./chronicleExtractScene";
+import type { D4GateReason } from "@/application/narrative-extraction/aiTasks/d4SendContract";
 import { SceneBodyLengthError } from "@/application/narrative-extraction/sceneBodyLength";
+import { saveForeshadowReview } from "@/application/narrative-extraction/d4ForeshadowReview";
 import type { ChronicleScope } from "./chronicleScope";
 import {
   resetChronicleExtractionStoreForTests,
@@ -347,6 +372,10 @@ function seedProjection(
     },
     proposals: [proposal],
   });
+}
+
+async function requestForeshadowReview(): Promise<void> {
+  fireEvent.click(await screen.findByRole("button", { name: /伏線を見直す/u }));
 }
 
 async function analyze(): Promise<void> {
@@ -709,6 +738,365 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     expect(batchButton()).toBeEnabled();
   });
 
+  const notices = {
+    ja: {
+      incomplete:
+        "見直しを完了できませんでした。もう一度見直すと取り込める場合があります。",
+      range:
+        "見直す範囲が大きすぎるため、送りませんでした。場面を減らして、もう一度見直してください。",
+      model:
+        "このモデルは伏線の見直しに対応していないため、送りませんでした。別のモデルを選んでください。",
+    },
+    en: {
+      incomplete:
+        "The review could not be completed. Running the review again may import them.",
+      range:
+        "The review range is too large, so nothing was sent. Select fewer scenes and try again.",
+      model:
+        "This model doesn't support the foreshadowing review, so nothing was sent. Choose a different model.",
+    },
+  };
+  const expectedNotice = {
+    changed: "incomplete",
+    "recheck-failed": "incomplete",
+    "invalid-input": "incomplete",
+    "send-failed": "incomplete",
+    truncated: "incomplete",
+    "over-estimate": "range",
+    "undecided-band": "model",
+    "no-scenes": null,
+    "no-workspace": null,
+    blocked: null,
+    "send-refused": null,
+    "invalid-response": null,
+  } as const satisfies Record<D4GateReason, keyof typeof notices.ja | null>;
+
+  function receiveFailure(reason: D4GateReason) {
+    const store = useChronicleExtractionStore.getState();
+    act(() =>
+      store.receiveForeshadowReview(store.projection!, { ok: false, reason }),
+    );
+  }
+
+  it.each(Object.keys(expectedNotice) as D4GateReason[])(
+    "伏線の見直し：%s の案内だけを日英で表示する",
+    async (reason) => {
+      seedProjection();
+      renderBatch();
+      expect(screen.queryByRole("status")).toBeNull();
+      receiveFailure(reason);
+      const key = expectedNotice[reason];
+      try {
+        for (const lng of ["ja", "en"] as const) {
+          await act(() => changeUiLanguage(lng));
+          if (key === null) {
+            expect(screen.queryByRole("status")).toBeNull();
+          } else {
+            const status = screen.getByRole("status");
+            expect(status).toBeVisible();
+            expect(status.textContent).toBe(notices[lng][key]);
+          }
+        }
+      } finally {
+        await act(() => changeUiLanguage("ja"));
+      }
+    },
+  );
+
+  it.each([
+    ["切替", { path: SCOPE_B.workspacePath, openRevision: 1 }],
+    ["開き直し", { path: SCOPE_A.workspacePath, openRevision: 2 }],
+    ["閉鎖", null],
+  ] as const)("伏線の見直し：作業場の%s後は changed を出さない", (_, next) => {
+    seedProjection();
+    renderBatch();
+    receiveFailure("changed");
+    expect(screen.getByText(notices.ja.incomplete)).toBeVisible();
+    act(() => setCurrentWorkspaceIdentity(next));
+    expect(screen.queryByRole("status")).toBeNull();
+    receiveFailure("changed");
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("伏線の見直し：未知の理由に既定の案内を出さない", () => {
+    seedProjection();
+    renderBatch();
+    receiveFailure("future-reason" as D4GateReason);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("伏線の見直し：次の解析開始時に前の案内を消す", async () => {
+    renderBatch();
+    await analyze();
+    for (const reason of [
+      "send-failed",
+      "over-estimate",
+      "undecided-band",
+    ] as const) {
+      receiveFailure(reason);
+      expect(screen.getByRole("status").textContent).toBe(
+        notices.ja[expectedNotice[reason]],
+      );
+      extractionMocks.startChronicleExtraction.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "解析" }));
+      await waitFor(() =>
+        expect(extractionMocks.startChronicleExtraction).toHaveBeenCalledOnce(),
+      );
+      expect(screen.queryByRole("status")).toBeNull();
+    }
+  });
+
+  it("再表示で同じ見直しの bundle を読み直し、破棄後もその run の結果で更新する", async () => {
+    seedProjection();
+    const runId = "review-2";
+    const ref = { runId, projectId: SCOPE_A.projectId };
+    const bundle = {
+      ...ref,
+      proposals: [],
+      proposalSet: {
+        ...ref,
+        setKind: "d4.foreshadow.review@1",
+        proposalSetId: "s",
+      },
+    };
+    const unreadable = [
+      { proposalId: "unreadable", code: "NEX_D4_UNREADABLE_REVISION" },
+    ];
+    readBundle
+      .mockResolvedValueOnce({ ...bundle, unreadable })
+      .mockResolvedValueOnce({ ...bundle, unreadable: [] });
+    useChronicleExtractionStore.setState({
+      foreshadowReview: {
+        ok: true,
+        outcome: "accepted",
+        candidates: [],
+        dropped: [],
+        sentEntries: [],
+        sentForeshadowIds: [],
+        counts: { droppedEntries: 0, detailsExcluded: 0 },
+        maxCandidates: 14,
+        atCandidateLimit: false,
+        promptVersion: "foreshadow-review-prompt@3",
+        responseVersion: "foreshadow-review-response@1",
+        view: {
+          runId,
+          sceneNames: new Map(),
+          dropped: [],
+          proposals: [],
+          unreadable: [],
+        },
+      },
+    });
+    vi.stubGlobal(
+      "confirm",
+      vi.fn(() => true),
+    );
+    try {
+      renderBatch();
+      fireEvent.click(
+        await screen.findByRole("button", { name: "この提案を破棄" }),
+      );
+      await waitFor(() =>
+        expect(discardUnreadable).toHaveBeenCalledWith(
+          ref.projectId,
+          "unreadable",
+        ),
+      );
+      await waitFor(() =>
+        expect(screen.queryByText("読めなかった提案 1 件")).toBeNull(),
+      );
+      expect(readBundle.mock.calls.slice(-2)).toEqual([[ref], [ref]]);
+      expect(screen.getByText("抽出候補")).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  async function closeBeforeReview(options: { request: boolean }) {
+    const { startChronicleExtraction } =
+      await import("./chronicleExtractionApi");
+    extractionMocks.startChronicleExtraction.mockImplementationOnce(
+      startChronicleExtraction,
+    );
+    readBundle.mockResolvedValueOnce({
+      runId: "run-1",
+      projectId: SCOPE_A.projectId,
+      proposals: [],
+    });
+    let finishExtraction!: () => void;
+    const extracting = new Promise<void>((resolve) => {
+      finishExtraction = resolve;
+    });
+    const result = {
+      runId: "run-1",
+      proposals: [],
+      savedProposals: [],
+      savedProposalSetId: "set",
+      snapshot: {
+        origin: { projectId: SCOPE_A.projectId },
+        documents: [
+          {
+            ref: "D000001",
+            origin: { nodeId: "scene-a" },
+            title: "雨の駅",
+            canonical: { text: "雨の駅の本文" },
+          },
+        ],
+      },
+    };
+    coordinator.mockReturnValueOnce(extracting.then(() => result));
+    let finish!: () => void;
+    reviewForeshadows.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () =>
+          resolve({
+            ok: true,
+            outcome: "all-dropped",
+            candidates: [],
+            dropped: [{ index: 8, reason: "invalid-link", sceneId: "scene-a" }],
+          });
+      }),
+    );
+    const dialog = (open: boolean) => (
+      <ChronicleExtractDialog
+        open={open}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />
+    );
+    const { rerender } = render(dialog(true));
+    await analyze();
+    await waitFor(() => expect(coordinator).toHaveBeenCalledOnce());
+    finishExtraction();
+    if (options.request) {
+      await requestForeshadowReview();
+      await waitFor(() => expect(reviewForeshadows).toHaveBeenCalledOnce());
+    } else {
+      expect(
+        await screen.findByRole("button", { name: /伏線を見直す/u }),
+      ).toBeVisible();
+      expect(reviewForeshadows).not.toHaveBeenCalled();
+    }
+    rerender(dialog(false));
+    return { finish, reopen: () => rerender(dialog(true)) };
+  }
+
+  it("抽出が終わっても見直しは送らず、作者が押したときだけ送る", async () => {
+    const { finish, reopen } = await closeBeforeReview({ request: false });
+    reopen();
+    await requestForeshadowReview();
+    await waitFor(() => expect(reviewForeshadows).toHaveBeenCalledOnce());
+    finish();
+    await waitFor(() =>
+      expect(
+        useChronicleExtractionStore.getState().foreshadowReview?.view?.dropped,
+      ).toHaveLength(1),
+    );
+    expect(saveForeshadowReview).toHaveBeenCalledOnce();
+    const current = vi.mocked(saveForeshadowReview).mock.calls[0][3];
+    expect(current()).toBe(true);
+    publishScope({ ...SCOPE_A, openRevision: 2 });
+    expect(current()).toBe(false);
+  });
+
+  it("作者が押した後、作業場を開き直したら見直しを受信も保存もしない", async () => {
+    const { finish } = await closeBeforeReview({ request: true });
+    publishScope({ ...SCOPE_A, openRevision: 2 });
+    finish();
+    await reviewForeshadows.mock.results[0].value;
+    await vi.dynamicImportSettled();
+    expect(saveForeshadowReview).not.toHaveBeenCalled();
+    expect(useChronicleExtractionStore.getState().foreshadowReview).toBeNull();
+  });
+
+  it("開始時の保存先には閉じた後でも結果が届き、同じ抽出を開き直すと帯が出る", async () => {
+    const { finish, reopen } = await closeBeforeReview({ request: true });
+    finish();
+    await waitFor(() =>
+      expect(
+        useChronicleExtractionStore.getState().foreshadowReview?.view?.dropped,
+      ).toHaveLength(1),
+    );
+    reopen();
+    expect(await screen.findByText("取り込めなかった項目 1 件")).toBeVisible();
+    expect(screen.getByText(/雨の駅/u)).toBeVisible();
+    expect(screen.queryByText("伏線の提案")).toBeNull();
+    expect(screen.queryByText(/読めなかった提案/u)).toBeNull();
+  });
+
+  it("見直し中も承認でき、閉じて開き直した後に見直しが終わっても提案が残る", async () => {
+    const { startChronicleExtraction } =
+      await import("./chronicleExtractionApi");
+    const receive = vi.fn();
+    extractionMocks.startChronicleExtraction.mockImplementationOnce((request) =>
+      startChronicleExtraction(request, receive),
+    );
+    seedProjection({ status: "unreviewed" });
+    const proposal =
+      useChronicleExtractionStore.getState().projection!.proposals[0];
+    useChronicleExtractionStore.getState().clearProjection();
+    readBundle.mockResolvedValueOnce({
+      runId: "run-1",
+      projectId: SCOPE_A.projectId,
+      proposals: [
+        {
+          ...proposal,
+          proposalSetId: "proposal-set-1",
+          currentRevisionId: proposal.revisionId,
+          payloadJson: proposal.payload,
+        },
+      ],
+    });
+    coordinator.mockResolvedValueOnce({
+      runId: "run-1",
+      snapshot: {
+        documents: [
+          {
+            origin: { kind: "project-node", nodeId: "scene-a" },
+            canonical: { text: "本文" },
+          },
+        ],
+      },
+      proposals: [proposal.payload],
+      savedProposals: [{ ...proposal, proposalKey: "event-1:0" }],
+      savedProposalSetId: "proposal-set-1",
+    });
+    let finish!: () => void;
+    reviewForeshadows.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const dialog = (open: boolean) => (
+      <ChronicleExtractDialog
+        open={open}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+      />
+    );
+    const { rerender } = render(dialog(true));
+    await analyze();
+    await requestForeshadowReview();
+    try {
+      await waitFor(() => expect(reviewForeshadows).toHaveBeenCalledOnce());
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "承認" })).toBeEnabled(),
+      );
+      expect(receive).not.toHaveBeenCalled();
+      rerender(dialog(false));
+      rerender(dialog(true));
+      expect(await screen.findByText("抽出候補")).toBeVisible();
+    } finally {
+      await act(async () => {
+        finish();
+      });
+    }
+    expect(receive).toHaveBeenCalledOnce();
+    expect(screen.getByText("抽出候補")).toBeVisible();
+  });
+
   it("LLM待機中にscopeが変わると候補を破棄してDialogを閉じる", async () => {
     let resolveStart!: (value: { runId: string }) => void;
     extractionMocks.startChronicleExtraction.mockReturnValueOnce(
@@ -1044,6 +1432,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
           workspacePath: SCOPE_A.workspacePath,
           openRevision: SCOPE_A.openRevision,
         }),
+        useChronicleExtractionStore.getState().foreshadowReceiver,
       ),
     );
     expect(extractionMocks.startChronicleExtraction).not.toHaveBeenCalled();

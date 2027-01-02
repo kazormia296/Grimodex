@@ -321,24 +321,28 @@ it("伏線の回収予定は送る場面の sourceRef・範囲・確定状態だ
   expect(instruction).not.toMatch(/scene-last|outside|98765|伏線メモ/);
 });
 
-it("一つでも非公開の伏線があれば invalid-input で送信しない", async () => {
-  const { input, deps } = await prepare();
-  expect(
+it.each([true, undefined, null])(
+  "excludedFromAi=%s の伏線だけを既存一覧を含む指示文全体から外す",
+  async (excludedFromAi) => {
+    const { input, deps } = await prepare();
+    const hidden = {
+      ...existing,
+      id: "excluded-id",
+      title: "非公開の題",
+      intent: "非公開の意図",
+      notes: "非公開のメモ",
+      setups: [{ sceneId: "非公開の仕掛け" }],
+      payoffFromPos: 87654,
+      excludedFromAi,
+    };
     await runForeshadowReviewExtractionCore(
-      {
-        ...input,
-        existingForeshadows: [
-          existing,
-          {
-            ...existing,
-            id: "f2",
-            intent: "非公開の意図",
-            excludedFromAi: true,
-          },
-        ],
-      },
+      { ...input, existingForeshadows: [hidden, existing] },
       deps,
-    ),
-  ).toEqual({ ok: false, reason: "invalid-input" });
-  expect(deps.send).not.toHaveBeenCalled();
-});
+    );
+    expect(deps.send).toHaveBeenCalledOnce();
+    const { instruction } = deps.send.mock.calls[0][0];
+    expect(instruction).toContain("伏線の題");
+    expect(instruction).toContain("一つ目の意図");
+    expect(instruction).not.toMatch(/非公開の|excluded-id|87654/);
+  },
+);
