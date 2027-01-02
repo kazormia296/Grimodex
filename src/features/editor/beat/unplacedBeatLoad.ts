@@ -4,15 +4,21 @@ import { create } from "zustand";
 import i18next from "@/lib/i18n";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
+import type { RetainedBeats } from "@/features/editor/editorSaveRegistry";
 import {
   gridBeatMutationTail,
   isGridBeatMutationRunning,
 } from "./gridBeatMutationQueue";
 import { toInlineBeats } from "./inlineBeatContent";
+import { listPlacedBeatsFromJson } from "./listPlacedBeats";
 import {
+  endBeatDiscard,
   followLoadedBeats,
+  heldBeatDoc,
   isBeatDiscardAllowed,
+  isUnplacedBeatListReplacedSince,
   revokeBeatDiscard,
+  unplacedBeatListMark,
   type UnplacedBeat,
   useUnplacedBeatsStore,
 } from "./unplacedBeatsStore";
@@ -62,6 +68,7 @@ export function useBeginUnplacedBeatLoad() {
     let loadDone = false;
     // 場面を離れた（cancel）後は、遅れて届く settle で、次の読込みの解く先を上書きしない（W10r-1）。
     let cancelled = false;
+    const left = new AbortController();
     function hold(next: boolean) {
       if (held === next) return;
       held = next;
@@ -77,18 +84,17 @@ export function useBeginUnplacedBeatLoad() {
       hold(false);
       // 読込みが失敗した時も、「再読み込み」の許しを次の読込みへ持ち越さない。許しは場面で共有する
       // ので、別の画面の読込みが続いている間は残す。
-      if (!isUnplacedBeatLoading(sceneId)) revokeBeatDiscard(sceneId);
+      if (!isUnplacedBeatLoading(sceneId)) endBeatDiscard(sceneId);
     };
     // 本文の確定と列の読み直しのうち、後に終わった方で一度だけ判定する。
     const checkUnsaved = () => {
       if (cancelled || retrying || rereading || !onUnsaved) return;
       // 読込みの間に打った字が置き場にあれば、未保存の印を付け直す。Grid の書込みの途中は、置き場が
-      // 基点より先に進むので数えない。
-      if (
-        hasUnsavedUnreadableBeats(sceneId) ||
-        (!isGridBeatMutationRunning(sceneId) && hasUnsavedBeatEdits(sceneId))
-      )
-        onUnsaved();
+      // 基点より先に進むので、書込みが終わってから判定する。
+      if (hasUnsavedUnreadableBeats(sceneId)) onUnsaved();
+      else if (isGridBeatMutationRunning(sceneId))
+        void waitUntilGridBeatSettled(sceneId, left.signal).then(checkUnsaved);
+      else if (hasUnsavedBeatEdits(sceneId)) onUnsaved();
     };
     return {
       onUnsaved(callback: () => void) {
@@ -121,6 +127,7 @@ export function useBeginUnplacedBeatLoad() {
       // 同じ場面の次の effect が先に持てるよう、cleanup の同期区間では解かない。
       cancel: () => {
         cancelled = true;
+        left.abort();
         queueMicrotask(() => hold(false));
       },
     };
@@ -345,25 +352,84 @@ export function isUnplacedBeatReadStale(
 
 /**
  * 読んだ列をそのまま置き場に入れず、列の読み直し（rereadUnplacedBeatList）で照合するか。読んでいる間に
- * 置き場が変わった時と、読む前から未保存の編集がある時。保持した下書きが同じ列を持つ時（draftBeats）は、
- * 字は下書きが持つので照合しない。作者が「再読み込み」か破棄を選んだ列は、照合しても読んだ列を採るので、
- * 二度読まない。
+ * 置き場が変わった時と、読む前から未保存の編集がある時。編集を全部下書きが持つ時と、作者が捨てると選んだ時は、
+ * 読んだ列を採る。照合する時は、手元の列を読んだ本文（readBody）と組になる形にしておく。
  */
-export function needsBeatCollation(
+export function prepareBeatCollation(
   sceneId: string,
   start: UnplacedBeatReadStart,
   unplacedBeatsDoc: string | null | undefined,
-  draftBeats: readonly UnplacedBeat[] | undefined,
+  draft: RetainedBeats | null | undefined,
+  readBody: () => unknown,
 ): boolean {
-  if (isUnplacedBeatReadStale(sceneId, start, unplacedBeatsDoc)) return true;
+  const stale = isUnplacedBeatReadStale(sceneId, start, unplacedBeatsDoc);
   if (!hasUnsavedBeatEdits(sceneId) || isBeatDiscardAllowed(sceneId)) {
-    return false;
+    return stale;
   }
-  return (
-    !draftBeats ||
-    beatDocOfList(draftBeats) !==
-      beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId))
+  const held = heldBeatDoc(sceneId, draft);
+  if (held === undefined) return true;
+  const now = useUnplacedBeatsStore.getState().getBeats(sceneId);
+  if (!stale && held === beatDocOfList(now)) return false;
+  pairBeatsWithBody(sceneId, JSON.parse(held), now, readBody());
+  return true;
+}
+
+/**
+ * ビートの配置と取り外しは、本文と列の両方を変える。その本文が手元から外れた（下書きにあるか、捨てた）後に
+ * 列だけを残す時、DB の本文と組になるように行を揃える。その後に打った行は変えない。
+ * - 取り外しただけの行は、本文にあるので手元の列から外す。その後に打った字があれば、本文のビートとは別の行にする。
+ * - 配置した行は、本文にも手元の列にも無いので、基点の行を戻す。
+ */
+function pairBeatsWithBody(
+  sceneId: string,
+  held: UnplacedBeat[],
+  now: UnplacedBeat[],
+  body: unknown,
+): void {
+  const placed = new Set(
+    listPlacedBeatsFromJson(body).map(({ beatId }) => beatId),
   );
+  const read: UnplacedBeat[] = JSON.parse(
+    getUnplacedBeatBasis(sceneId)?.doc ?? "[]",
+  );
+  const has = (rows: UnplacedBeat[], id: string) =>
+    rows.some((row) => row.id === id);
+  const inBody = (id: string) => placed.has(id) && !has(read, id);
+  const kept = now.filter((row) => {
+    const before = held.find(({ id }) => id === row.id);
+    return !(
+      before &&
+      inBody(row.id) &&
+      beatDocOfList([row]) === beatDocOfList([before])
+    );
+  });
+  const returned = read.filter(
+    ({ id }) => !has(held, id) && !has(now, id) && !placed.has(id),
+  );
+  revokeBeatDiscard(sceneId);
+  const store = useUnplacedBeatsStore.getState();
+  if (kept.length !== now.length || returned.length) {
+    store.setBeats(sceneId, [...kept, ...returned], "load");
+  }
+  const typed = kept.filter(({ id }) => inBody(id)).map(({ id }) => id);
+  if (!typed.length) return;
+  // 番号を替えると欄が作り直されるので、変換中なら、確定した字が置き場に入ってから替える。
+  const mark = unplacedBeatListMark(sceneId);
+  const separate = () => {
+    if (isUnplacedBeatListReplacedSince(sceneId, mark)) return;
+    store.setBeats(
+      sceneId,
+      store
+        .getBeats(sceneId)
+        .map((row) =>
+          typed.includes(row.id) ? { ...row, id: crypto.randomUUID() } : row,
+        ),
+      "load",
+    );
+  };
+  const waiting = composing.get(sceneId);
+  if (waiting) waiting.add(separate);
+  else separate();
 }
 
 /** この場面の Grid の書込みが全部終わるまで待つ。中断されたら、その時点で戻る。 */

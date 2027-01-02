@@ -59,7 +59,6 @@ import {
   registerRecoveryDraftProvider,
   registerSaveHandler,
   draftScope,
-  retainedDraftFor,
   retainEditorRecoveryDraft,
   clearRetainedEditorRecoveryDraft,
   unregisterDiscardHandler,
@@ -85,12 +84,14 @@ import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConfli
 import {
   allowBeatDiscard,
   revokeBeatDiscard,
+  takeRetainedBeats,
   useUnplacedBeatsStore,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import { allowBeatDiscardOnClose } from "@/features/editor/beat/discardBeatEdits";
+import { retainedBeatsForLoad } from "@/features/editor/beat/retainedBeatsForLoad";
 import {
-  needsBeatCollation,
+  prepareBeatCollation,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
@@ -100,7 +101,6 @@ import {
 import {
   beatsForBodySave,
   getUnreadableBeatBasis,
-  retainedBeatsOf,
 } from "./beat/unplacedBeatBasis";
 import {
   useAutoSave,
@@ -1026,10 +1026,7 @@ function MountedSceneBlock({
             ? {
                 scope: retainScopeRef.current,
                 version: sceneVersionRef.current,
-                beats: retainedBeatsOf(
-                  sceneId,
-                  useUnplacedBeatsStore.getState().getBeats(sceneId),
-                ),
+                beats: takeRetainedBeats(sceneId),
               }
             : undefined;
         retainEditorRecoveryDraft(documentKey, instanceId, draft, base);
@@ -1368,12 +1365,12 @@ function MountedSceneBlock({
             : null;
         const content = full.content;
         if (
-          needsBeatCollation(
+          prepareBeatCollation(
             sceneId,
             beatReadStart,
             full.unplacedBeatsDoc,
-            retainedDraftFor(documentKey, draftScope(currentProjectId))?.base
-              .beats?.list,
+            retainedBeatsForLoad(documentKey, draftScope(currentProjectId)),
+            () => JSON.parse(content || "{}"),
           )
         ) {
           // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、

@@ -10,9 +10,10 @@ import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
+import { retainedBeatsForLoad } from "@/features/editor/beat/retainedBeatsForLoad";
 import {
   beatsBeforeTyping,
-  needsBeatCollation,
+  prepareBeatCollation,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
@@ -660,11 +661,15 @@ export function useEditorPaneDocumentLoad({
               }),
             );
             if (
-              needsBeatCollation(
+              prepareBeatCollation(
                 nodeId,
                 beatReadStart,
                 loaded.unplacedBeatsDoc,
-                draft?.base.beats?.list,
+                // 外部 file の場面は選ぶ画面を出さないが、字を下書きが持つのは同じ。
+                externalReloadRequested
+                  ? null
+                  : retainedBeatsForLoad(nextDocumentKey, scope),
+                () => editor!.getJSON(),
               )
             ) {
               // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、

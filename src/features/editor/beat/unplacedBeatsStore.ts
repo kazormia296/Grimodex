@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { RetainedBeats } from "../editorSaveRegistry";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import type { BeatType } from "./beatTypes";
 import { toInlineBeats } from "./inlineBeatContent";
@@ -6,6 +7,8 @@ import {
   beatDocOfList,
   clearAllUnplacedBeatBases,
   clearUnplacedBeatBasis,
+  getUnplacedBeatBasis,
+  retainedBeatsOf,
 } from "./unplacedBeatBasis";
 
 export interface UnplacedBeat {
@@ -102,28 +105,83 @@ export function isUnplacedBeatListReplacedSince(
   );
 }
 
-// 帯の「再読み込み」を押した時の列。次の読込みが、この列のままの時だけ未保存の編集を置き換えてよい。
-const discards = new Map<string, string>();
-
-export function allowBeatDiscard(sceneId: string): void {
-  discards.set(
-    sceneId,
-    beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId)),
-  );
+/** ここまでの編集は、下書きが持つか、作者が捨てると選んだ。その時の列・基点・置き場の印。 */
+interface HeldBeatEdits {
+  doc: string;
+  readDoc: string | undefined;
+  mark: UnplacedBeatListMark | undefined;
 }
 
-/** 「編集中の内容を保持」を選んだ時と、読込みが終わった時（失敗を含む）に取り消す。 */
+// 作者が捨てると選んだ時の列。次の読込みが、この列のままの時だけ未保存の編集を置き換えてよい。
+// 帯の「再読み込み」は、その読込みの間だけ。「保存せずに閉じる」など（kept）は、列を入れ替えるまで持つ。
+const discards = new Map<string, HeldBeatEdits & { kept: boolean }>();
+
+export function allowBeatDiscard(sceneId: string, kept = false): void {
+  discards.set(sceneId, {
+    doc: beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId)),
+    readDoc: getUnplacedBeatBasis(sceneId)?.doc,
+    mark: unplacedBeatListMark(sceneId),
+    kept,
+  });
+}
+
+/** 「編集中の内容を保持」を選んだ時と、捨てた編集を手元の列から分けた時に取り消す。 */
 export function revokeBeatDiscard(sceneId: string): void {
   discards.delete(sceneId);
 }
 
+/** 読込みが終わった時（失敗を含む）に、「再読み込み」の許しを取り消す。 */
+export function endBeatDiscard(sceneId: string): void {
+  if (!discards.get(sceneId)?.kept) discards.delete(sceneId);
+}
+
 /** 押した後に打っていれば、列が変わっているので false。 */
 export function isBeatDiscardAllowed(sceneId: string): boolean {
-  const doc = discards.get(sceneId);
+  const held = discards.get(sceneId);
   return (
-    doc !== undefined &&
-    doc === beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId))
+    held !== undefined &&
+    held.readDoc === getUnplacedBeatBasis(sceneId)?.doc &&
+    held.doc ===
+      beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId))
   );
+}
+
+/**
+ * 画面が外れる時に、下書きの本文と組にする列を取る。その前に付いた捨てる印は、この下書きが引き継ぐ。
+ */
+export function takeRetainedBeats(sceneId: string): RetainedBeats | null {
+  discards.delete(sceneId);
+  return retainedBeatsOf(
+    sceneId,
+    useUnplacedBeatsStore.getState().getBeats(sceneId),
+    unplacedBeatListMark(sceneId),
+  );
+}
+
+/**
+ * 手元の列のうち、作者が捨てると選んだか下書きが持つ編集だけを終えた時の列。その後に置き場が丸ごと
+ * 入れ替わったか、基点が進んだなら、手元の列はもうその続きではないので undefined。
+ */
+export function heldBeatDoc(
+  sceneId: string,
+  draft: RetainedBeats | null | undefined,
+): string | undefined {
+  const held: (HeldBeatEdits | undefined)[] = [
+    discards.get(sceneId),
+    draft
+      ? {
+          doc: beatDocOfList(draft.list),
+          readDoc: draft.readDoc,
+          mark: draft.mark,
+        }
+      : undefined,
+  ];
+  return held.find(
+    (edits) =>
+      edits?.mark &&
+      edits.readDoc === getUnplacedBeatBasis(sceneId)?.doc &&
+      !isUnplacedBeatListReplacedSince(sceneId, edits.mark),
+  )?.doc;
 }
 
 /**

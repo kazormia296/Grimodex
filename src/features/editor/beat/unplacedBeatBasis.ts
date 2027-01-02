@@ -1,7 +1,7 @@
 import i18next from "@/lib/i18n";
 import type { RetainedBeats } from "../editorSaveRegistry";
 import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
-import type { UnplacedBeat } from "./unplacedBeatsStore";
+import type { UnplacedBeat, UnplacedBeatListMark } from "./unplacedBeatsStore";
 import { toInlineBeats } from "./inlineBeatContent";
 
 /**
@@ -105,9 +105,10 @@ export function beatsForBodySave(
 export function retainedBeatsOf(
   sceneId: string,
   list: UnplacedBeat[],
+  mark?: UnplacedBeatListMark,
 ): RetainedBeats | null {
   const basis = getUnplacedBeatBasis(sceneId);
-  return basis ? { readDoc: basis.doc, list } : null;
+  return basis ? { readDoc: basis.doc, list, mark } : null;
 }
 
 /** 読んだ列、または書いて成功した列を基点にする。doc が null なら基点を消す。 */

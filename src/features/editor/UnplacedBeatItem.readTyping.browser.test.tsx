@@ -11,7 +11,11 @@ import { notifySameRendererDocumentWrite } from "@/features/concurrency/document
 import { loadSceneFull } from "@/features/tree/api";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasRetiringSave,
+} from "@/hooks/useAutoSave";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { seedWritableProject } from "@/test-utils/writableProject";
@@ -20,9 +24,11 @@ import { treeDocumentKey } from "./document/treeDocumentStorage";
 import { discardAllRegisteredEditorDrafts } from "./editorSaveRegistry";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useEditorSessionStore } from "./editorSessionStore";
+import { placeBeatAtEnd, unplaceBeat } from "./beat/beatOperations";
 import { rereadUnplacedBeatList } from "./beat/unplacedBeatLoad";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { useTabStore } from "./tabStore";
+import i18next from "@/lib/i18n";
 
 vi.mock("./inlineAi/inlineAiApi", async (original) => ({
   ...(await original<typeof import("./inlineAi/inlineAiApi")>()),
@@ -67,11 +73,24 @@ for (const table of [treeNodes, narrativeSceneScopeBindings]) {
 }
 
 let holdReads = false;
+let failSave = false;
 let held: { release: () => void } | null = null;
+
+interface BodySave {
+  sceneId: string;
+  contentJson: string;
+  unplacedBeatsDoc: string;
+  baseVersion: number;
+}
 
 async function invoke(
   command: string,
-  args: { sql?: string; method?: string; params?: SqlValue[] } = {},
+  args: {
+    sql?: string;
+    method?: string;
+    params?: SqlValue[];
+    payload?: BodySave;
+  } = {},
 ) {
   if (command === "db_execute") {
     if (holdReads && /^\s*select/i.test(args.sql ?? "")) {
@@ -101,8 +120,21 @@ async function invoke(
     }
   }
   if (command === "save_scene_body_bundle") {
+    if (failSave) {
+      failSave = false;
+      return { ok: false, error: "save failed (test)" };
+    }
+    // 実物と同じく、版の条件が合わなければ何も書かずに断る。
+    const { sceneId, contentJson, unplacedBeatsDoc, baseVersion } =
+      args.payload!;
+    db.run(
+      "UPDATE tree_nodes SET content=?, unplaced_beats_doc=?, version=version+1 WHERE id=? AND version=?",
+      [contentJson, unplacedBeatsDoc, sceneId, baseVersion],
+    );
+    if (!db.getRowsModified())
+      return { ok: false, error: "scene content conflict (test)" };
     return ok({
-      contentVersion: 1,
+      contentVersion: baseVersion + 1,
       contentUpdatedAt: "",
       foreshadowRows: [],
       dbTransactionCount: 1,
@@ -202,7 +234,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  holdReads = false;
+  holdReads = failSave = false;
   held?.release();
   held = null;
   act(() => {
@@ -388,5 +420,170 @@ describe("画面の読込みの途中に欄で打った字", () => {
     const [row] = db.exec("SELECT unplaced_beats_doc FROM tree_nodes")[0]
       .values;
     expect(row[0]).toBe(beats("外のビート 2"));
+  });
+});
+
+describe("保存できなかった画面を開き直し、本文から外したビートに欄で打つ", () => {
+  const moved = {
+    id: "x",
+    beatType: "dialogue",
+    pov: "character",
+    collapsed: false,
+  };
+  const withMoved = JSON.stringify({
+    type: "doc",
+    content: [
+      ...JSON.parse(bodyDoc("old body")).content,
+      {
+        type: "sceneBeat",
+        attrs: moved,
+        content: [
+          {
+            type: "text",
+            text: "moved",
+            marks: [{ type: "authorship", attrs: { source: "ai" } }],
+          },
+        ],
+      },
+    ],
+  });
+  const list = () => useUnplacedBeatsStore.getState().getBeats(id);
+  const text = (content: unknown) =>
+    (content as { text?: string }[]).map((node) => node.text).join("");
+  const inDb = () => {
+    const [[content, unplaced]] = db.exec(
+      "SELECT content, unplaced_beats_doc FROM tree_nodes",
+    )[0].values;
+    const nodes: {
+      type: string;
+      attrs: typeof moved;
+      content?: { text?: string }[];
+    }[] = JSON.parse(String(content)).content;
+    return {
+      body: nodes
+        .filter(({ type }) => type === "paragraph")
+        .map((node) => text(node.content ?? [])),
+      placed: nodes
+        .filter(({ type }) => type === "sceneBeat")
+        .map(({ attrs, content }) => [attrs.id, text(content)]),
+      unplaced: (JSON.parse(String(unplaced)) as ReturnType<typeof list>).map(
+        (beat) => [beat.id, text(beat.content)],
+      ),
+    };
+  };
+  const bodyEditor = (root: HTMLElement) =>
+    [...root.querySelectorAll<HTMLElement & { editor: Editor }>(".tiptap")]
+      .map(({ editor }) => editor)
+      .find((editor) => !editor.view.dom.closest(".beat-inline-editor"))!;
+  const pane = (
+    <EditorPane
+      nodeId={id}
+      contentType="scene"
+      groupIndex={0}
+      onFocus={() => {}}
+    />
+  );
+  const save = () => act(() => flushAllAutoSaves().catch(() => undefined));
+
+  it("打った字は付随の情報が同じ別のビートになり、続けて打った字はどこにも入らず、保存・開き直し・移動の後もどちらの字もある", async () => {
+    db.run("UPDATE tree_nodes SET content=?", [withMoved]);
+    const first = render(pane);
+    await waitFor(() =>
+      expect(bodyEditor(first.container).isEditable).toBe(true),
+    );
+    act(() => void unplaceBeat(bodyEditor(first.container), "x", id));
+    failSave = true;
+    first.unmount();
+    await waitFor(() => expect(failSave).toBe(false));
+    await waitFor(() =>
+      expect(hasRetiringSave(treeDocumentKey(id))).toBe(false),
+    );
+
+    holdReads = true;
+    const view = render(pane);
+    await waitFor(() => expect(held).not.toBeNull());
+    const fields = view.container.querySelectorAll<
+      HTMLElement & { editor: Editor }
+    >(".beat-inline-editor .ProseMirror");
+    expect(fields).toHaveLength(2);
+    await act(async () => {
+      fields[1].editor.commands.focus("end");
+      await frame();
+    });
+    await act(() => userEvent.keyboard("12"));
+    const before = list()[1];
+    expect(before).toMatchObject(moved);
+    expect(
+      before.content.map(({ text, marks }) => [
+        text,
+        (marks as { attrs: { source: string } }[] | undefined)?.[0].attrs
+          .source,
+      ]),
+    ).toEqual([
+      ["moved", "ai"],
+      ["12", "human"],
+    ]);
+    await releaseRead();
+    const typed = list()[1];
+    expect(typed).toEqual({ ...before, id: typed.id });
+    expect(typed.id).not.toBe("x");
+
+    // 欄は作り直された。続けて打っても、本文にも別の欄にも入らない。
+    await act(() => userEvent.keyboard("34"));
+    expect(list().map(({ content }) => text(content))).toEqual([
+      "seed",
+      "moved12",
+    ]);
+    const open = await waitFor(() => {
+      const button = [...document.querySelectorAll("button")].find(
+        ({ textContent }) =>
+          textContent?.includes(i18next.t("sceneLoad.openSavedBody")),
+      );
+      if (!button) throw new Error("選ぶ画面を待つ");
+      return button;
+    });
+    await act(() => userEvent.click(open));
+    await waitFor(() =>
+      expect(bodyEditor(view.container).isEditable).toBe(true),
+    );
+    await save();
+    const saved = {
+      body: ["old body"],
+      placed: [["x", "moved"]],
+      unplaced: [
+        ["b", "seed"],
+        [typed.id, "moved12"],
+      ],
+    };
+    expect(inDb()).toEqual(saved);
+
+    view.unmount();
+    await waitFor(() =>
+      expect(hasRetiringSave(treeDocumentKey(id))).toBe(false),
+    );
+    act(() => {
+      discardAllAutoSaves();
+      discardAllRegisteredEditorDrafts();
+    });
+    const again = render(pane);
+    await waitFor(() =>
+      expect(bodyEditor(again.container).isEditable).toBe(true),
+    );
+    await settle();
+    expect(list().map((beat) => [beat.id, text(beat.content)])).toEqual(
+      saved.unplaced,
+    );
+    const editor = bodyEditor(again.container);
+    act(() => void placeBeatAtEnd(editor, id, list()[1]));
+    act(() => void unplaceBeat(editor, "x", id));
+    await save();
+    expect(inDb()).toMatchObject({
+      placed: [[typed.id, "moved12"]],
+      unplaced: [
+        ["b", "seed"],
+        ["x", "moved"],
+      ],
+    });
+    expect(bandCount()).toBe(0);
   });
 });

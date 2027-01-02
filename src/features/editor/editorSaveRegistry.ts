@@ -38,7 +38,10 @@ import type {
 import { useEditorSessionStore } from "./editorSessionStore";
 import type { LoadedEditorBinding } from "./document/types";
 import type { Lineage } from "./document/splitLineage";
-import type { UnplacedBeat } from "./beat/unplacedBeatsStore";
+import type {
+  UnplacedBeat,
+  UnplacedBeatListMark,
+} from "./beat/unplacedBeatsStore";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 
 /**
@@ -138,8 +141,13 @@ const recoveryDraftProviders = new Map<
 /**
  * 未配置ビートの組（tree の下書きが持つ。戻すのは場面の下書きだけ）。`readDoc` は退避の時点でこの窓が読んだ DB の列
  * （基点の形）、`list` は下書きの本文と組になる置き場の列。読んだ列が無い時は `null`（照合できない）。
+ * `mark` は退避の時点の置き場の印。手元の列がまだこの下書きの続きかを確かめる。
  */
-export type RetainedBeats = { readDoc: string; list: UnplacedBeat[] };
+export type RetainedBeats = {
+  readDoc: string;
+  list: UnplacedBeat[];
+  mark?: UnplacedBeatListMark;
+};
 type RetainedBase = {
   scope: string;
   version: number;

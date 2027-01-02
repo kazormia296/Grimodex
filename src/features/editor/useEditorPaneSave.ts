@@ -61,7 +61,6 @@ import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   beatDocOfList,
   getUnplacedBeatBasis,
-  retainedBeatsOf,
 } from "@/features/editor/beat/unplacedBeatBasis";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
@@ -71,9 +70,10 @@ import {
 import {
   allowBeatDiscard,
   revokeBeatDiscard,
+  unplacedBeatListMark,
   isUnplacedBeatListReplacedSince,
   unplacedBeatEditRevision,
-  unplacedBeatListMark,
+  takeRetainedBeats,
   useUnplacedBeatsStore,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { allowBeatDiscardOnClose } from "@/features/editor/beat/discardBeatEdits";
@@ -1347,10 +1347,7 @@ export function useEditorPaneSave({
             }),
             beats:
               activeLoadedDocumentKey.kind === "tree"
-                ? retainedBeatsOf(
-                    binding.id,
-                    useUnplacedBeatsStore.getState().getBeats(binding.id),
-                  )
+                ? takeRetainedBeats(binding.id)
                 : undefined,
           },
         );

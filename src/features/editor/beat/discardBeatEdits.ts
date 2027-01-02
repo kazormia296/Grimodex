@@ -9,5 +9,5 @@ import { allowBeatDiscard } from "./unplacedBeatsStore";
 export function allowBeatDiscardOnClose(key: DocumentKey): void {
   if (key.kind !== "tree") return;
   if (useEditorSessionStore.getState().isDocumentDirty(key)) return;
-  allowBeatDiscard(key.id);
+  allowBeatDiscard(key.id, true);
 }

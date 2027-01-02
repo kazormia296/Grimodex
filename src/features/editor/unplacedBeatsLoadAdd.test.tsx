@@ -19,6 +19,7 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
+import { discardCloseDrafts } from "@/application/bootstrap/closeUnload";
 import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import {
@@ -37,6 +38,8 @@ import {
   forgetDiskContents,
   rememberDiskContent,
 } from "@/features/external-mount/diskContentBaseline";
+import { resolveReloadConflict } from "@/features/external-mount/mountManager";
+import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
 import {
   _resetWriteBackTimers,
   flushAllWriteBacksStrict,
@@ -58,7 +61,7 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { setAiProviderReady } from "@/test-utils/aiProviderReady";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { addUnplacedBeatFromGrid } from "./beat/addUnplacedBeatFromGrid";
-import { unplaceBeat } from "./beat/beatOperations";
+import { placeBeatAtEnd, unplaceBeat } from "./beat/beatOperations";
 import {
   beatDocOf,
   beatDocOfList,
@@ -67,10 +70,12 @@ import {
   retainedBeatsOf,
 } from "./beat/unplacedBeatBasis";
 import { generateBeatsFromSynopsis } from "./beat/generateBeatsFromSynopsis";
+import { listPlacedBeatsFromJson } from "./beat/listPlacedBeats";
 import * as stream from "./beat/streamInlineAiText";
 import {
   isUnplacedBeatLoading,
   keepBeatsThroughLoad,
+  setBeatComposing,
 } from "./beat/unplacedBeatLoad";
 import {
   allowBeatDiscard,
@@ -2039,6 +2044,265 @@ describe.each(["central", "linear"] as const)(
   },
 );
 
+describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode) => {
+  const row = (text: string, id = saved.id): UnplacedBeat => ({
+    ...saved,
+    id,
+    content: [{ type: "text", text }],
+  });
+  const second = row("second", "second");
+  const inBody: UnplacedBeat = {
+    ...row("in body", "in-body"),
+    beatType: "dialogue",
+    pov: "character",
+  };
+  const withBeat = ({ content, ...attrs }: UnplacedBeat) =>
+    JSON.stringify({
+      type: "doc",
+      content: [
+        ...JSON.parse(doc("old body")).content,
+        { type: "sceneBeat", attrs, content },
+      ],
+    });
+  const beatsInDb = () => JSON.parse(db.row.unplacedBeatsDoc);
+  const placedInDb = () =>
+    listPlacedBeatsFromJson(JSON.parse(db.row.content)).map(
+      ({ beatId, instructions }) => [beatId, instructions],
+    );
+  const typeBeat = (text: string, id = saved.id) =>
+    act(() => store().updateBeat(ID, id, { content: row(text).content }));
+  const editable = (root: HTMLElement) =>
+    waitFor(() => expect(editorIn(root).isEditable).toBe(true));
+  const loaded = () =>
+    waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
+
+  /** 未保存の変更を持つ画面を外し、その保存を失敗させる。画面を開き直し、途中で打つ。 */
+  async function reopenAfterFailedSave(
+    change: (editor: Editor) => void,
+    when: "保存の待ちの間" | "読みの途中",
+    type: () => void,
+  ) {
+    const first = render(pane(mode));
+    await editable(first.container);
+    act(() => change(editorIn(first.container)));
+    const { wait, release } = gate();
+    const inner = window.grimodex!;
+    let failed = false;
+    vi.stubGlobal("grimodex", {
+      ...inner,
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        if (command === "save_scene_body_bundle" && !failed) {
+          failed = true;
+          if (when === "保存の待ちの間") await wait;
+          return { ok: false, error: "save failed" };
+        }
+        return inner.invoke(command, args);
+      },
+    });
+    first.unmount();
+    await waitFor(() => expect(failed).toBe(true));
+    if (when === "読みの途中")
+      await waitFor(() => expect(hasRetiringSave(key)).toBe(false));
+    const read = holdSelect();
+    const view = render(pane(mode));
+    if (when === "読みの途中") await read.held();
+    type();
+    release();
+    await read.held();
+    await read.release();
+    if (mode === "central")
+      fireEvent.click(
+        await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
+      );
+    await editable(view.container);
+    await loaded();
+    return view;
+  }
+
+  describe.each(["保存の待ちの間", "読みの途中"] as const)(
+    "%sに打つ",
+    (when) => {
+      it("本文から外したビートは DB の本文にだけあり、打った字は保存する", async () => {
+        db.row.content = withBeat(inBody);
+        await reopenAfterFailedSave(
+          (editor) => void unplaceBeat(editor, inBody.id, ID),
+          when,
+          () => typeBeat("typed"),
+        );
+        expect(current()).toEqual([row("typed")]);
+        await flush().catch(() => undefined);
+        expect(beatsInDb()).toEqual([row("typed")]);
+        expect(placedInDb()).toEqual([[inBody.id, "in body"]]);
+      });
+
+      it("本文に置いたビートは未配置の列にあり、打った字は保存する", async () => {
+        db.row.unplacedBeatsDoc = JSON.stringify([saved, second]);
+        await reopenAfterFailedSave(
+          (editor) => void placeBeatAtEnd(editor, ID, second),
+          when,
+          () => typeBeat("typed"),
+        );
+        expect(current()).toEqual([row("typed"), second]);
+        await flush().catch(() => undefined);
+        expect(beatsInDb()).toEqual([row("typed"), second]);
+        expect(placedInDb()).toEqual([]);
+      });
+
+      it("待つ間に削除したビートは、列に足さない", async () => {
+        db.row.content = withBeat(inBody);
+        db.row.unplacedBeatsDoc = JSON.stringify([saved, second]);
+        await reopenAfterFailedSave(
+          (editor) => void unplaceBeat(editor, inBody.id, ID),
+          when,
+          () => act(() => store().removeBeat(ID, second.id)),
+        );
+        expect(current()).toEqual([saved]);
+        await flush().catch(() => undefined);
+        expect(beatsInDb()).toEqual([saved]);
+        expect(placedInDb()).toEqual([[inBody.id, "in body"]]);
+      });
+
+      it("本文から外したビートに打った字は、別のビートとして持ち、どちらの字も保存する", async () => {
+        db.row.content = withBeat(inBody);
+        const view = await reopenAfterFailedSave(
+          (editor) => void unplaceBeat(editor, inBody.id, ID),
+          when,
+          () => typeBeat("typed", inBody.id),
+        );
+        const [, typed] = current();
+        expect(current()).toEqual([
+          saved,
+          { ...inBody, id: typed.id, content: row("typed").content },
+        ]);
+        expect(typed.id).not.toBe(inBody.id);
+        await flush().catch(() => undefined);
+        expect(beatsInDb()).toEqual([saved, typed]);
+        expect(placedInDb()).toEqual([[inBody.id, "in body"]]);
+
+        // どちらも、もう片方に触れずに移せる。
+        const editor = editorIn(view.container);
+        act(() => void placeBeatAtEnd(editor, ID, typed));
+        act(() => void unplaceBeat(editor, inBody.id, ID));
+        await flush().catch(() => undefined);
+        expect(beatsInDb()).toEqual([saved, inBody]);
+        expect(placedInDb()).toEqual([[typed.id, "typed"]]);
+      });
+    },
+  );
+
+  it("変換中のビートは、確定した字が置き場に入ってから別のビートにする", async () => {
+    onTestFinished(() => setBeatComposing(ID, false));
+    db.row.content = withBeat(inBody);
+    await reopenAfterFailedSave(
+      (editor) => void unplaceBeat(editor, inBody.id, ID),
+      "保存の待ちの間",
+      () => {
+        typeBeat("typed", inBody.id);
+        setBeatComposing(ID, true);
+      },
+    );
+    expect(current()).toEqual([
+      saved,
+      { ...inBody, content: row("typed").content },
+    ]);
+    typeBeat("typed 2", inBody.id);
+    act(() => setBeatComposing(ID, false));
+    const [, typed] = current();
+    expect(current()).toEqual([
+      saved,
+      { ...inBody, id: typed.id, content: row("typed 2").content },
+    ]);
+    expect(typed.id).not.toBe(inBody.id);
+  });
+
+  it.each(["本文から外したビート", "打った字"])(
+    "%sがある下書きは、Linear で開き直した後の保存のやり直しで書かず、下書きが持つ",
+    async (what) => {
+      db.row.content = withBeat(inBody);
+      const view = render(pane(mode));
+      await editable(view.container);
+      if (what === "打った字") typeBeat("typed");
+      else act(() => void unplaceBeat(editorIn(view.container), "in-body", ID));
+      const list = current();
+      db.beforeBodySave.mockReturnValueOnce("save failed");
+      view.unmount();
+      await waitFor(() => expect(hasRetiringSave(key)).toBe(false));
+      const linear = render(pane("linear"));
+      await editable(linear.container);
+      await loaded();
+      await flush().catch(() => undefined);
+      expect(beatsInDb()).toEqual([saved]);
+      expect(placedInDb()).toEqual([[inBody.id, "in body"]]);
+      expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+      expect(collectEditorRecoveryDrafts()).toContainEqual(
+        expect.objectContaining({ unplacedBeats: list }),
+      );
+    },
+  );
+
+  /** ビートを本文から外した保存が失敗した場面を、Linear で開き直す。 */
+  async function reopenInLinear() {
+    db.row.content = withBeat(inBody);
+    const view = render(pane(mode));
+    await editable(view.container);
+    act(() => void unplaceBeat(editorIn(view.container), inBody.id, ID));
+    db.beforeBodySave.mockReturnValueOnce("save failed");
+    view.unmount();
+    await waitFor(() => expect(hasRetiringSave(key)).toBe(false));
+    const linear = render(pane("linear"));
+    await editable(linear.container);
+    await loaded();
+    await expect(flush()).rejects.toThrow();
+    return linear;
+  }
+
+  it("止めた保存の下書きは、中央で「戻す」を選ぶと、本文と列の組で保存する", async () => {
+    const linear = await reopenInLinear();
+    linear.unmount();
+    const view = render(pane("central"));
+    fireEvent.click(
+      await screen.findByText(i18next.t("sceneLoad.restoreDraft")),
+    );
+    await ready(view.container);
+    await flush();
+    expect(placedInDb()).toEqual([]);
+    expect(beatsInDb()).toEqual([saved, inBody]);
+    expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(false);
+    expect(collectEditorRecoveryDrafts()).toEqual([]);
+  });
+
+  it("止めた保存は、保存せずに閉じるを選ぶと書かず、次に開くと DB の内容を出す", async () => {
+    const linear = await reopenInLinear();
+    const writes = db.bodyWrites().length;
+    act(() => discardCloseDrafts());
+    expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(false);
+    expect(collectEditorRecoveryDrafts()).toEqual([]);
+    linear.unmount();
+    const view = render(pane(mode));
+    await editable(view.container);
+    await loaded();
+    await flush();
+    expect(db.bodyWrites()).toHaveLength(writes);
+    expect(current()).toEqual([saved]);
+    expect(placedInDb()).toEqual([[inBody.id, "in body"]]);
+  });
+
+  it("本文だけを変えた下書きは、開き直した後も保存をやり直して書く", async () => {
+    const view = render(pane("linear"));
+    await editable(view.container);
+    append(editorIn(view.container), " typed");
+    db.beforeBodySave.mockReturnValueOnce("save failed");
+    view.unmount();
+    await waitFor(() => expect(hasRetiringSave(key)).toBe(false));
+    const linear = render(pane("linear"));
+    await editable(linear.container);
+    await loaded();
+    await flush();
+    expect(docText(db.row.content)).toBe("old body typed");
+    expect(beatsInDb()).toEqual([saved]);
+  });
+});
+
 describe.each(modes)(
   "%s: 読んでいる間に未配置の欄で打った字と、外の変更",
   (mode) => {
@@ -2387,6 +2651,154 @@ describe.each(modes)(
         await loaded();
         expect(current()).toEqual([saved]);
         expect(dirty()).toBe(false);
+      });
+
+      const closeWithoutSaving = (view: { unmount: () => void }) => {
+        act(() => {
+          if (mode === "central") discardDocumentInGroup(ID, 0);
+          else discardRegisteredDocumentDrafts(key);
+        });
+        view.unmount();
+      };
+
+      it("保存せずに閉じた後の読込みが失敗しても、次に開いた時は DB の列を出す", async () => {
+        const view = await open();
+        typeBeat("typed");
+        closeWithoutSaving(view);
+        const failed = failRead();
+        const broken = render(pane(mode));
+        await failed();
+        await loaded();
+        broken.unmount();
+        await open();
+        await loaded();
+        expect(current()).toEqual([saved]);
+        expect(dirty()).toBe(false);
+      });
+
+      it("保存せずに閉じた後に同じビートへ打った字は、開き直しても持ち、保存する", async () => {
+        const view = await open();
+        typeBeat("typed");
+        closeWithoutSaving(view);
+        typeBeat("typed again");
+        await open();
+        await loaded();
+        await expectTypedSaved("typed again");
+      });
+
+      it.runIf(mode === "central")(
+        "保存せずに閉じ、同じ画面に種類の違う文書を出した後も、開き直すと DB の列を出す",
+        async () => {
+          const file = { ...other, sourceUri: "external-root://root/o.md" };
+          useTreeStore.setState({ projectId, nodes: [scene, file] });
+          const load = treeApi.loadSceneFull;
+          vi.spyOn(treeApi, "loadSceneFull").mockImplementation(
+            async (id, ...rest) =>
+              id === file.id
+                ? ({
+                    ...db.row,
+                    id,
+                    content: doc("other body"),
+                    unplacedBeatsDoc: "[]",
+                  } as unknown as Awaited<ReturnType<typeof load>>)
+                : load(id, ...rest),
+          );
+          const view = await open();
+          typeBeat("typed");
+          act(() => {
+            discardDocumentInGroup(ID, 0);
+            view.rerender(pane("central", file));
+          });
+          await waitFor(() => expect(hasRetiringSave(key)).toBe(false));
+          await ready(view.container, "other body");
+          view.rerender(pane("central"));
+          await ready(view.container);
+          await loaded();
+          expect(current()).toEqual([saved]);
+          expect(dirty()).toBe(false);
+        },
+      );
+
+      it.each(["成功", "失敗"])(
+        "読込みの終わりに Grid が書いていても、打った字に未保存の印を付ける（Grid の%s）",
+        async (result) => {
+          const view = await open();
+          const spans = holdSelect("authorship_spans");
+          reload();
+          await spans.held();
+          await waitFor(() => expect(current()).toEqual([saved]));
+          const { wait, release } = gate();
+          const save = treeApi.saveSceneBeatsOnly;
+          const write = vi
+            .spyOn(treeApi, "saveSceneBeatsOnly")
+            .mockImplementationOnce(async (...args) => {
+              await wait;
+              if (result === "失敗") throw new Error("disk full");
+              return save(...args);
+            });
+          let grid!: Promise<unknown>;
+          act(() => {
+            grid = addUnplacedBeatFromGrid(ID, "grid").catch(() => undefined);
+          });
+          await waitFor(() => expect(write).toHaveBeenCalledOnce());
+          typeBeat("typed");
+          await spans.release();
+          await ready(view.container);
+          await loaded();
+          release();
+          await act(async () => {
+            await grid;
+          });
+          await waitFor(() => expect(dirty()).toBe(true));
+          await flush();
+          expect(current()[0]).toEqual(row("typed"));
+          expect(current()).toHaveLength(result === "成功" ? 2 : 1);
+          expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(current());
+        },
+      );
+
+      it("外部ファイルの取り込みを選ぶと、本文と一緒に DB の列を出す", async () => {
+        const sourceUri = "external-root://root/s.md";
+        const node = { ...scene, sourceUri };
+        useTreeStore.setState({ nodes: [node] });
+        db = installSceneStorage(node, JSON.stringify([saved]));
+        const fileKey = { kind: "tree", id: ID, storage: "file" } as const;
+        vi.spyOn(mountApi, "readExternalFile").mockResolvedValue("incoming");
+        vi.spyOn(mountApi, "writeExternalFile").mockResolvedValue(
+          "2026-05-24T12:00:00.000Z",
+        );
+        vi.spyOn(treeApi, "updateNode").mockResolvedValue(undefined);
+        vi.spyOn(treeApi, "saveSceneContent").mockImplementation(
+          async (_id, { content }) => {
+            db.outsideWrite({ content });
+            return {
+              contentVersion: db.row.version,
+              contentUpdatedAt: db.row.updatedAt,
+            };
+          },
+        );
+        onTestFinished(() => {
+          _resetWriteBackTimers();
+          forgetDiskContents();
+          useExternalRootStore.setState({ conflicts: [] });
+        });
+        const view = render(pane(mode, node));
+        await ready(view.container);
+        typeBeat("typed");
+        useExternalRootStore.getState().enqueueConflict({
+          sceneId: ID,
+          rootId: "root",
+          relPath: "s.md",
+          incomingContent: "incoming",
+          incomingMtime: "2026-05-24T12:00:00.000Z",
+        });
+        await act(() => resolveReloadConflict("reload"));
+        await ready(view.container, "incoming");
+        await loaded();
+        expect(current()).toEqual([saved]);
+        expect(useEditorSessionStore.getState().isDocumentDirty(fileKey)).toBe(
+          false,
+        );
       });
 
       it("片方の画面を保存せずに閉じても、もう片方の画面で未保存の字は開き直しで置き換えない", async () => {

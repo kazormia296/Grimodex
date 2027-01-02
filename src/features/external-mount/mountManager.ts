@@ -28,6 +28,7 @@ import { generateNKeysBetween } from "@/features/tree/fractionalIndex";
 import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { allowBeatDiscard } from "@/features/editor/beat/unplacedBeatsStore";
 import {
   reloadLoadedEditorStickies,
   settleEditorStickyMutations,
@@ -3083,6 +3084,8 @@ export async function resolveReloadConflict(
             () => {
               databaseReplaced = true;
               markAuthoritativeMutation();
+              // file を選んだので、ビートの未保存の編集も本文と一緒に捨てる。読み直しの前に印を付ける。
+              allowBeatDiscard(sceneId, true);
             },
           );
         } catch (error) {
