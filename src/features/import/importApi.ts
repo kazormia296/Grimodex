@@ -716,7 +716,7 @@ export async function importTree(
   await insertNodes(roots, null);
   // 取り込んだ場面の言及は、全部を書き終えた後の 1 回の走査で揃える。
   if (createdSceneIds.length > 0) {
-    scheduleMentionBackfill(getCurrentProjectId());
+    scheduleMentionBackfill(destination.projectId);
   }
 
   if (imported > 0) {

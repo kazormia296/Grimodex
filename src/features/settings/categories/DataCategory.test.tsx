@@ -7,7 +7,15 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
@@ -175,6 +183,11 @@ describe("DataCategory profile activation item (DA-2 ST3)", () => {
 });
 
 describe("DataCategory Chat history lifecycle admission", () => {
+  // 中断した実行の確かめは最初に使う時に読み込む。その時間を、文言を待つ時間に入れない。
+  beforeAll(async () => {
+    await import("@/application/chat/agentRunInterruptionGate");
+  }, 60_000);
+
   beforeEach(() => {
     _resetQuiescenceLeasesForTests();
     vi.clearAllMocks();

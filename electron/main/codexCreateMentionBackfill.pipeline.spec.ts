@@ -856,7 +856,8 @@ it.each(
         ],
       }),
     );
-    if (!foreign) await useCodexStore.getState().remove(entryId);
+    if (!foreign)
+      await withoutReservation(() => useCodexStore.getState().remove(entryId));
     await fill();
     await settled([`${id}/seed`, `${other}/seed`]);
 
@@ -868,6 +869,9 @@ it.each(
 it("原稿の取り込みの後、入れた場面を 1 回ずつ照合する", async () => {
   const { settled } = await indexedWorkspace("原稿の取り込み", false);
   const { importChapters } = await renderer("@/features/import/importApi");
+  const { captureImportDestination } = await renderer(
+    "@/features/import/importDestination",
+  );
   const schedule = vi.spyOn(
     await renderer("@/features/codex/mentionBackfill"),
     "scheduleMentionBackfill",
@@ -878,17 +882,20 @@ it("原稿の取り込みの後、入れた場面を 1 回ずつ照合する", a
   );
   const added = ["new-1", "new-2", "new-3"];
   try {
-    const { errors, sceneIds } = await importChapters([
-      {
-        id: "chapter",
-        title: "章",
-        scenes: added.map((id) => ({
-          id,
-          title: id,
-          body: "アリスと別人が来た。",
-        })),
-      },
-    ]);
+    const { errors, sceneIds } = await importChapters(
+      captureImportDestination(),
+      [
+        {
+          id: "chapter",
+          title: "章",
+          scenes: added.map((id) => ({
+            id,
+            title: id,
+            body: "アリスと別人が来た。",
+          })),
+        },
+      ],
+    );
     expect({ errors, sceneIds }).toEqual({ errors: [], sceneIds: added });
     await settled([
       ALICE,
