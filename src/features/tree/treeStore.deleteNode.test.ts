@@ -1370,7 +1370,8 @@ describe("保存待ちの入力がある項目の削除", () => {
 
     await useGlobalHistoryStore.getState().redo();
 
-    expect(flush.mock.calls).toEqual([["tree", "INNER"]]);
+    // やり直しは、どの項目にも書き終えを呼ぶ。保存待ちの無い F の失敗では止めない。
+    expect(flush.mock.calls.map(([, id]) => id)).toEqual(["F", "INNER"]);
     expect(api.deleteNode).toHaveBeenCalledTimes(draftOnly ? 1 : 0);
     expect(
       useTreeStore
