@@ -40,6 +40,8 @@ export type ResponseBlock =
       id: string;
       name: string;
       input: Record<string, unknown>;
+      /** 引数を読めなかった呼び出し。実行せずに断る。保存も送信もしない。 */
+      inputUnreadable?: true;
     }
   | { type: "thinking"; content: string; summary?: string; signature?: string };
 

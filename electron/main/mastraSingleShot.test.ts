@@ -131,6 +131,35 @@ describe("single-shot send_agent_message", () => {
     );
   });
 
+  it.each(["tool_use", "length"])(
+    "引数を読めなかった道具があっても、応答を変えずに画面へ返す（%s）",
+    async (stopReason) => {
+      const reply = JSON.stringify({
+        blocks: [
+          { type: "text", content: "途中の本文" },
+          {
+            type: "tool_use",
+            id: "bad",
+            name: "search_codex",
+            input: {},
+            inputUnreadable: true,
+          },
+          { type: "tool_use", id: "good", name: "search_codex", input: {} },
+        ],
+        stopReason,
+      });
+      const send = vi.fn(async () => reply);
+      await expect(
+        singleShotAgentBackend(
+          backend(send),
+          true,
+          runRoundTrip,
+        ).sendAgentMessage?.(args, { provider: "provider-a" }, "key"),
+      ).resolves.toBe(reply);
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each([
     { thinking: { type: "enabled", budgetTokens: 1024 } },
     { messages: [{ role: "other", content: "x" }] },

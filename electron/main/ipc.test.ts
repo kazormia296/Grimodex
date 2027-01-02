@@ -2545,6 +2545,46 @@ describe("応答に添える道具の許可", () => {
     );
   }
 
+  it("引数を読めなかった呼び出しには許可を出さない", async () => {
+    const result = await issue({
+      blocks: [
+        { ...block("bad"), input: {}, inputUnreadable: true },
+        block("good"),
+      ],
+    });
+    expect(Object.keys(result.agentAuthorityCapabilities!)).toEqual(["good"]);
+  });
+
+  it("引数を読めなかった事を、台帳の記録に伝える", async () => {
+    const recordResponse = vi.fn(async (_input: unknown) => "recorded");
+    await recordLegacyAgentResponse(
+      { recordResponse } as never,
+      senderId,
+      {
+        chatMessageId: "assistant-1",
+        auditContext: {
+          projectId,
+          executionId,
+          operationId: "turn",
+          pathId: "chat_agent_main",
+        },
+      },
+      {
+        blocks: [
+          { ...block("bad"), input: {}, inputUnreadable: true },
+          block("good"),
+        ],
+      },
+      "model",
+    );
+    expect(recordResponse.mock.calls[0]![0]).toMatchObject({
+      toolUses: [
+        { id: "bad", name: toolName, input: {}, inputUnreadable: true },
+        { id: "good", name: toolName, input },
+      ],
+    });
+  });
+
   const names = [
     "__proto__",
     "toString",

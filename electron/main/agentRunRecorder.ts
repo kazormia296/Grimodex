@@ -234,7 +234,13 @@ interface ExecutionInput extends RunKey {
 interface ResponseInput extends ExecutionInput {
   chatMessageId: string;
   model: string;
-  toolUses: readonly { id: string; name: string; input: unknown }[];
+  toolUses: readonly {
+    id: string;
+    name: string;
+    input: unknown;
+    /** 引数を読めなかった呼び出し。台帳に載せず、回を再開できない扱いにする。 */
+    inputUnreadable?: boolean;
+  }[];
   responseBlocks?: readonly Readonly<Record<string, unknown>>[];
 }
 
@@ -2160,21 +2166,42 @@ export function createAgentRunRecorder({
               chatMessageId !== run.persistenceKey.assistantMessageId
             )
               return "failed";
-            const validToolUses = toolUses.filter(
+            const withValidId = toolUses.filter(
               ({ id }) =>
                 typeof id === "string" && id !== "" && id === id.trim(),
             );
+            const idsAreValid = withValidId.length === toolUses.length;
+            const validToolUses = withValidId.filter(
+              ({ inputUnreadable }) => !inputUnreadable,
+            );
+            const isActive = async () => {
+              await prepare(scope, run);
+              return (
+                toolUses.length === 0 || activeStatuses.has(run.state.status)
+              );
+            };
+            const markNotResumable = () =>
+              writeState(scope, run, "agentRunMarkNotResumable", {
+                runId: run.state.runId,
+                expectedStatus: run.state.status,
+                reason: "ledger_write_failed",
+              });
             const previous = scope.executions.get(executionId);
             if (previous?.run === run && previous.recorded) {
               scope.executions.set(executionId, { run, recorded: false });
             }
+            // 引数を読めない呼び出しは、道具の入口で断られて実行されない。台帳に載せない代わりに、
+            // 再開できない印を先に書く（追記の直後に止まっても、その回を再開の対象にしない）。
+            const markFirst =
+              idsAreValid && validToolUses.length !== toolUses.length;
+            if (markFirst) {
+              if (!(await isActive())) return "failed";
+              await markNotResumable();
+            }
             let result: ResponseResult = "recorded";
             let binding: ExecutionBinding | undefined;
             try {
-              if (
-                run.route === "mastra" &&
-                validToolUses.length !== toolUses.length
-              ) {
+              if (run.route === "mastra" && !idsAreValid) {
                 result = "marked_not_resumable";
               } else if (validToolUses.length === 0) {
                 await prepare(scope, run);
@@ -2207,24 +2234,16 @@ export function createAgentRunRecorder({
                 return "failed";
               }
               result =
-                validToolUses.length === 0 ? "failed" : "marked_not_resumable";
+                validToolUses.length === 0 && !markFirst
+                  ? "failed"
+                  : "marked_not_resumable";
             }
             if (
               result === "marked_not_resumable" ||
               validToolUses.length !== toolUses.length
             ) {
-              await prepare(scope, run);
-              if (
-                toolUses.length > 0 &&
-                !activeStatuses.has(run.state.status)
-              ) {
-                return "failed";
-              }
-              await writeState(scope, run, "agentRunMarkNotResumable", {
-                runId: run.state.runId,
-                expectedStatus: run.state.status,
-                reason: "ledger_write_failed",
-              });
+              if (!(await isActive())) return "failed";
+              if (!markFirst) await markNotResumable();
             }
             if (
               result !== "failed" &&

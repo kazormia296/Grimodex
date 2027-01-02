@@ -336,6 +336,7 @@ describe("Mastra memory processors", () => {
       const { InMemoryStore } = await import("@mastra/core/storage");
       const { Memory } = await import("@mastra/memory");
       const { createSummaryModel } = await import("./agentRuntime.js");
+      let stopReason = "end_turn";
       const send = vi.fn(async (_args: AgentWireArgs) => ({
         blocks: [
           {
@@ -343,7 +344,7 @@ describe("Mastra memory processors", () => {
             content: "<observations>\n- Blue notebook.\n</observations>",
           },
         ],
-        stopReason: "end_turn" as const,
+        stopReason,
       }));
       const guard = vi.fn();
       const role = (pathId: "memory_observer" | "memory_reflector") =>
@@ -447,6 +448,15 @@ describe("Mastra memory processors", () => {
       expect(JSON.stringify(send.mock.calls[0]![0].messages)).not.toContain(
         "thread-title",
       );
+
+      // 途中で切れた・内容の制限・提供元の失敗で終わった要約も、普通に終わった時と同じく 1 回だけ送る。
+      for (stopReason of ["length", "content_filter", "error"]) {
+        for (const name of ["observer", "reflector"] as const) {
+          send.mockClear();
+          await callSummaryRole(engine, name);
+          expect(send).toHaveBeenCalledOnce();
+        }
+      }
     },
   );
 

@@ -1893,6 +1893,148 @@ describe("T-a runtime tool adapter", () => {
     });
   });
 
+  it.each([
+    {
+      name: "読めない呼び出しと読める呼び出しが混ざる",
+      stopReason: "tool_use",
+      executed: ["good", "same"],
+      sends: 3,
+    },
+    {
+      name: "長さの上限で切れた",
+      stopReason: "length",
+      executed: [],
+      sends: 1,
+    },
+    {
+      name: "内容の制限で切れた",
+      stopReason: "content_filter",
+      executed: [],
+      sends: 1,
+    },
+    {
+      name: "提供元が途中で失敗した",
+      stopReason: "error",
+      executed: [],
+      sends: 1,
+    },
+  ])(
+    "$name応答の道具を、旧い loop と同じに扱う",
+    async ({ stopReason, executed, sends }) => {
+      const legacy = await vi.importActual<{
+        runAgentLoop(options: never): Promise<{ finalText: string }>;
+      }>("../../../src/features/chat/agent/agentLoop");
+      const name = "search_events";
+      const call = (id: string, query: string) => ({
+        type: "tool_use" as const,
+        id,
+        name,
+        input: { query },
+      });
+      // 提供元が次の応答で同じ ID を使っても、前の応答の断りを引き継がない。
+      const replies = (): AgentWireResponse[] => [
+        {
+          blocks: [
+            { type: "text", content: "途中の本文" },
+            {
+              type: "tool_use",
+              id: "same",
+              name,
+              input: {},
+              inputUnreadable: true,
+            },
+            call("good", "a"),
+          ],
+          stopReason,
+        },
+        { blocks: [call("same", "b")], stopReason: "tool_use" },
+        response("end_turn"),
+      ];
+      const toolResults = (messages: readonly unknown[]) =>
+        messages.filter(
+          (message) => (message as { role?: unknown }).role === "tool_result",
+        );
+
+      const sent: AgentWireArgs[] = [];
+      const mainExecuted: unknown[] = [];
+      const { audit, events } = auditHarness(true);
+      const mainReplies = replies();
+      const binding: MastraAgentToolBinding = {
+        name,
+        description: "probe",
+        async execute(args, { toolCallId }) {
+          mainExecuted.push([toolCallId, args]);
+          return { text: "ok", summary: "ok", tokensUsed: 1 };
+        },
+      };
+      await createMastraAgentRuntime().runTurn(
+        toolTurnInput(
+          async (args) => {
+            sent.push(structuredClone(args));
+            return mainReplies[sent.length - 1]!;
+          },
+          {
+            audit,
+            bindings: [binding],
+            toolDefinitions: [TOOL_SNAPSHOT],
+            maxToolCalls: 10,
+            maxUserQuestions: 1,
+            tokenBudget: 1000,
+            countTokens: (text) => text.length,
+          },
+        ),
+      );
+
+      const legacySent: unknown[][] = [];
+      const legacyExecuted: unknown[] = [];
+      const legacyReplies = replies();
+      await legacy.runAgentLoop({
+        messages: [{ role: "user", content: "start" }],
+        tools: [{ name }],
+        tokenBudget: 1000,
+        maxToolCalls: 10,
+        maxUserQuestions: 1,
+        sendToLLM: async (messages: unknown[]) => {
+          legacySent.push(structuredClone(messages));
+          return legacyReplies[legacySent.length - 1]!;
+        },
+        executeTool: async (
+          toolName: string,
+          toolCallId: string,
+          args: unknown,
+        ) => {
+          legacyExecuted.push([toolCallId, args]);
+          return {
+            name: toolName,
+            toolCallId,
+            content: null,
+            summary: "ok",
+            tokensUsed: 1,
+          };
+        },
+        onProgress: () => undefined,
+        onTextChunk: () => undefined,
+        callLimitMessage: "calls",
+        tokenBudgetMessage: "tokens",
+        userQuestionLimitMessage: "questions",
+      } as never);
+
+      expect(mainExecuted).toEqual(legacyExecuted);
+      expect(mainExecuted.map((entry) => (entry as unknown[])[0])).toEqual(
+        executed,
+      );
+      expect(sent).toHaveLength(sends);
+      expect(legacySent).toHaveLength(sends);
+      expect(toolResults(sent.at(-1)!.messages)).toEqual(
+        toolResults(legacySent.at(-1)!),
+      );
+      // 印は、次の送信にも監査にも残さない。
+      expect(JSON.stringify([sent, legacySent, events])).not.toContain(
+        "inputUnreadable",
+      );
+    },
+  );
+
   it("caps thrown and unavailable tool errors like the legacy loop", async () => {
     const legacy = await vi.importActual<{
       runAgentLoop(options: never): Promise<unknown>;

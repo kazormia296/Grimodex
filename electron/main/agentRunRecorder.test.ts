@@ -3491,6 +3491,144 @@ describe("AgentRun recorder", () => {
     expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
   });
 
+  describe.each(["legacy", "mastra"] as const)(
+    "引数を読めない呼び出しがある応答（%s）",
+    (route) => {
+      const unreadable = {
+        id: "bad",
+        name: "read",
+        input: {},
+        inputUnreadable: true,
+      };
+      const readable = response.toolUses[0]!;
+      const mixed = { ...response, toolUses: [unreadable, readable] };
+      const unmarked = new Error("the mark was not written");
+
+      async function started() {
+        const f = fixture();
+        await f.recorder.start(
+          route === "legacy" ? checkpointTurn : { ...turn, route },
+        );
+        const calls: string[] = [];
+        for (const name of [
+          "agentRunMarkNotResumable",
+          "agentRunAppendToolCalls",
+          "agentRunAddAuditExecutionId",
+          "agentRunWriteCheckpoint",
+        ] as const) {
+          const work = f.backend[name].getMockImplementation()!;
+          f.backend[name].mockImplementation(async (payload) => {
+            calls.push(name);
+            return work(payload);
+          });
+        }
+        const ledger = () =>
+          f.backend.agentRunAppendToolCalls.mock.calls.flatMap(([payload]) =>
+            (payload as { entries: AgentRunLedgerEntry[] }).entries.map(
+              ({ toolCallId }) => toolCallId,
+            ),
+          );
+        return { ...f, calls, ledger };
+      }
+      const checkpoint = route === "legacy" ? ["agentRunWriteCheckpoint"] : [];
+
+      it("再開できない印を先に 1 回だけ書き、読める分を記録する", async () => {
+        const { backend, recorder, calls, ledger } = await started();
+        expect(await recorder.recordResponse(mixed)).toBe("recorded");
+        expect(calls).toEqual([
+          "agentRunMarkNotResumable",
+          "agentRunAppendToolCalls",
+          ...checkpoint,
+        ]);
+        expect(backend.agentRunMarkNotResumable).toHaveBeenCalledWith({
+          runId: "run-1",
+          expectedStatus: "running",
+          reason: "ledger_write_failed",
+        });
+        expect(ledger()).toEqual([readable.id]);
+        expect(recorder.resolveRun(resolveInput)).toMatchObject({
+          kind: "recorded",
+        });
+      });
+
+      it("全部を読めない時は、印の後に監査の ID だけを足す", async () => {
+        const { recorder, calls } = await started();
+        expect(
+          await recorder.recordResponse({
+            ...response,
+            toolUses: [unreadable],
+          }),
+        ).toBe("recorded");
+        expect(calls).toEqual([
+          "agentRunMarkNotResumable",
+          "agentRunAddAuditExecutionId",
+          ...checkpoint,
+        ]);
+      });
+
+      it("印を書けなければ、追記も控えもしない", async () => {
+        const { backend, recorder, calls } = await started();
+        backend.agentRunMarkNotResumable.mockRejectedValueOnce(unmarked);
+        expect(await recorder.recordResponse(mixed)).toBe("failed");
+        expect(calls).toEqual([]);
+        expect(recorder.resolveRun(resolveInput)).toEqual({
+          kind: "unrecorded",
+        });
+      });
+
+      it("印の後の追記に失敗したら、記録済みにせず、印を重ねない", async () => {
+        const { backend, recorder } = await started();
+        backend.agentRunAppendToolCalls.mockRejectedValueOnce(
+          new Error("append failed"),
+        );
+        expect(await recorder.recordResponse(mixed)).toBe(
+          "marked_not_resumable",
+        );
+        expect(backend.agentRunMarkNotResumable).toHaveBeenCalledOnce();
+        expect(recorder.resolveRun(resolveInput)).toEqual({
+          kind: "unrecorded",
+        });
+      });
+
+      it("全部を読めない応答の監査の ID を足せない時も、記録済みにしない", async () => {
+        const { backend, recorder } = await started();
+        backend.agentRunAddAuditExecutionId.mockRejectedValueOnce(
+          new Error("audit failed"),
+        );
+        expect(
+          await recorder.recordResponse({
+            ...response,
+            toolUses: [unreadable],
+          }),
+        ).toBe("marked_not_resumable");
+        expect(backend.agentRunMarkNotResumable).toHaveBeenCalledOnce();
+      });
+
+      it("動いていない回には、印も追記も書かない", async () => {
+        const { recorder, calls } = await started();
+        await recorder.interruptSender(turn.senderId, "renderer_lost");
+        expect(await recorder.recordResponse(mixed)).toBe("failed");
+        expect(calls).toEqual([]);
+      });
+
+      it("ID が不正な呼び出しも混ざる時は、ID が不正な時の扱いにする", async () => {
+        const { recorder, calls, ledger } = await started();
+        expect(
+          await recorder.recordResponse({
+            ...mixed,
+            toolUses: [...mixed.toolUses, { ...readable, id: "" }],
+          }),
+        ).toBe(route === "legacy" ? "recorded" : "marked_not_resumable");
+        expect(calls).toEqual([
+          ...(route === "legacy" ? ["agentRunAppendToolCalls"] : []),
+          "agentRunMarkNotResumable",
+          ...checkpoint,
+        ]);
+        expect(ledger()).toEqual(route === "legacy" ? [readable.id] : []);
+      });
+    },
+  );
+
   it("adds only the audit execution ID when all tool call IDs are blank", async () => {
     const { backend, recorder } = fixture();
     await recorder.start(turn);

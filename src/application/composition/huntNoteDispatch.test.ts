@@ -314,7 +314,7 @@ beforeAll(async () => {
             message: "fixture-stop",
           });
       }
-      return { ok: true, value: {} };
+      return { ok: true, value: { blocks: [] } };
     },
   });
 });
