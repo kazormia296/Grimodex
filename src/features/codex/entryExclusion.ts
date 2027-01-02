@@ -1,3 +1,4 @@
+import { bumpAiVisibilityVersion } from "@/features/ai-context/aiVisibilityVersion";
 /** `codexStore` と送信の判定の両方が読むので、どちらにも置かない。 */
 const pending = new Set<{ id: string }>();
 const unverified = new Set<string>();
@@ -8,7 +9,11 @@ export function beginEntryExclusion(id: string): () => void {
   const change = { id };
   pending.add(change);
   started.set(id, entryExclusionGeneration(id) + 1);
-  return () => pending.delete(change);
+  bumpAiVisibilityVersion();
+  return () => {
+    bumpAiVisibilityVersion();
+    return pending.delete(change);
+  };
 }
 
 /** 保存を始めた回数。押した時と読み直した後で比べ、その間に保存が始まったかを見る。 */
@@ -22,11 +27,14 @@ export function isEntryExclusionPending(id: string): boolean {
 }
 
 export function markEntryUnverified(id: string): void {
+  if (unverified.has(id)) return;
   unverified.add(id);
+  bumpAiVisibilityVersion();
 }
 
 export function clearEntryUnverified(id: string): void {
-  unverified.delete(id);
+  if (!unverified.delete(id)) return;
+  bumpAiVisibilityVersion();
 }
 
 export function isEntryUnverified(id: string): boolean {
@@ -48,11 +56,14 @@ export function captureEntryExclusionCheck() {
 const contextModeUnsaved = new Set<string>();
 
 export function markEntryContextModeUnsaved(id: string): void {
+  if (contextModeUnsaved.has(id)) return;
   contextModeUnsaved.add(id);
+  bumpAiVisibilityVersion();
 }
 
 export function clearEntryContextModeUnsaved(id: string): void {
-  contextModeUnsaved.delete(id);
+  if (!contextModeUnsaved.delete(id)) return;
+  bumpAiVisibilityVersion();
 }
 
 export function isEntryContextModeUnsaved(id: string): boolean {

@@ -353,6 +353,7 @@ describe("エージェント送信のコールバック", () => {
           executionId: firstExecutionId,
           parentExecutionId: null,
           chatMessageId: deps.assistantMessageId,
+          visibilityGuard: expect.any(Object),
         },
         deps.agentThinkingParams,
         finalizedCache,

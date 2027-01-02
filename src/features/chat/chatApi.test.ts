@@ -980,6 +980,7 @@ describe("chatApi - Ollama endpoint snapshots", () => {
         resolvedToolProtocol: "native",
         expectedOllamaEndpoint: "http://127.0.0.1:11434",
       }),
+      expect.anything(),
     );
   });
 });

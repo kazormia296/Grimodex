@@ -1,3 +1,4 @@
+import { createSendVisibilityGuard } from "@/features/ai-context/sendVisibilityGuard";
 /**
  * Context Creator API
  * AI がプロジェクトデータを検索し、コンテキストに追加すべき Codex エントリを提案する。
@@ -195,6 +196,8 @@ export async function runContextCreator(
   // 同じ chokepoint を UI presentation から独立に通す（内部再入・再配線対策）。
   if (blockIfPolicyOff("chat")) return [];
   if (blockIfUnlicensed()) return [];
+  // 1 回の依頼の中の送信は、同じ版の控えで比べる。
+  const visibilityGuard = createSendVisibilityGuard();
 
   const operation = captureAiOperationAuthority(
     useTreeStore.getState().projectId,
@@ -336,6 +339,7 @@ export async function runContextCreator(
           operationId: operation.operationId,
           executionId,
           parentExecutionId: priorAuditExecutionId,
+          visibilityGuard,
         },
         route.thinking,
         finalized.transport.systemCacheSegments,
