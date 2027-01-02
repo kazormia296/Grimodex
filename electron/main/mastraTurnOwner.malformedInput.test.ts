@@ -121,7 +121,10 @@ it("引数が object でない呼出しでは、承認の用意も札の表示�
 it.each([
   ["応答が無い", null],
   ["並びが配列でない", { blocks: "text", stopReason: "end_turn" }],
-  ["並びに空の要素がある", { blocks: [null], stopReason: "tool_use" }],
+  [
+    "並びに空の要素と書込みがある",
+    { blocks: [null, { type: "tool_use", ...good }], stopReason: "tool_use" },
+  ],
 ])(
   "応答の形が違う回は、許可の発行も書込みもせず、形の違いとして監査に残す：%s",
   async (_, response) => {
@@ -134,6 +137,7 @@ it.each([
     const rows = JSON.stringify(append.mock.calls);
     expect(rows).toContain("execution.failed");
     expect(rows).toContain('"agentErrorKind":"invalid-response"');
+    expect(h.issueWriteCapabilities).not.toHaveBeenCalled();
     expect(h.bindWriteCapability).not.toHaveBeenCalled();
     expect(h.writer).not.toHaveBeenCalled();
   },

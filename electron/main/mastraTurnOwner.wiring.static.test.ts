@@ -23,8 +23,8 @@ import { IPC, type Envelope } from "../shared/ipcContract.js";
 import type { ProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
 
-// 起動を実際に行うため、負荷の高い時の既定の 5 秒では時間切れになり得る。
-vi.setConfig({ testTimeout: 30_000 });
+// 最初の試験は index.ts と依存先の読み込みを含み、負荷の高い機械では 30 秒を超える。
+vi.setConfig({ testTimeout: 120_000 });
 
 afterEach(() => {
   vi.doUnmock("@mastra/core/tools");
