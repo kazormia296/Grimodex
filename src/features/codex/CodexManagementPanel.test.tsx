@@ -1276,6 +1276,7 @@ describe("CodexManagementPanel", () => {
     it.each([null, ""])("複製の概要が %j のときの指定", async (summary) => {
       vi.mocked(getCodexEntry).mockResolvedValueOnce({ ...source, summary });
       await duplicate();
+      expect(mockCreateCodexEntry).toHaveBeenCalledTimes(1);
       const [data, opts] = mockCreateCodexEntry.mock.calls[0];
       expect(data.summary).toBe(summary ?? undefined);
       expect(data).not.toHaveProperty("summaryForm");
@@ -1285,8 +1286,13 @@ describe("CodexManagementPanel", () => {
     });
 
     it("複製の作成が拒まれたら、一覧に加えず作成失敗を知らせる", async () => {
-      mockCreateCodexEntry.mockRejectedValueOnce(new Error("rejected"));
+      vi.mocked(getCodexEntry).mockResolvedValueOnce({
+        ...source,
+        summary: '{"type": "doc"}',
+      });
+      mockCreateCodexEntry.mockRejectedValueOnce(new Error("invalid summary"));
       await duplicate();
+      expect(mockCreateCodexEntry).toHaveBeenCalledTimes(1);
       await waitFor(() =>
         expect(mockToastError).toHaveBeenCalledWith(
           i18next.t("codex.store.createFailed"),

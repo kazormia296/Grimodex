@@ -2,6 +2,7 @@ use super::*;
 use grimodex_core::summary_document::{summary_doc_from_plain, summary_plain};
 
 const EMPTY: &str = r#"{"type":"doc","content":[]}"#;
+const STORED: Option<SummaryForm> = Some(SummaryForm::Stored);
 
 fn raw(db: &Database) -> String {
     codex_root_and_spans(db, ENTRY)["summary"]
@@ -107,17 +108,6 @@ fn wire(
     project: &str,
     version: i64,
     summary: Option<&str>,
-    origin: NarrativeChangeOrigin,
-    receipt: Option<&Value>,
-) -> anyhow::Result<Value> {
-    wire_form(db, project, version, summary, None, origin, receipt)
-}
-
-fn wire_form(
-    db: &Database,
-    project: &str,
-    version: i64,
-    summary: Option<&str>,
     summary_form: Option<SummaryForm>,
     origin: NarrativeChangeOrigin,
     receipt: Option<&Value>,
@@ -139,16 +129,12 @@ fn wire_form(
 }
 
 #[test]
-fn wire_create_stores_text_and_documents() {
-    let plain = summary_doc_from_plain("概要");
+fn wire_create_stores_plain_and_document_input() {
+    let document = summary_doc_from_plain("概要");
     for (input, form, expected) in [
         (None, None, String::new()),
         (Some("概要"), None, summary_doc_from_plain("概要")),
-        (
-            Some(plain.as_str()),
-            Some(SummaryForm::Stored),
-            summary_doc_from_plain("概要"),
-        ),
+        (Some(document.as_str()), STORED, summary_doc_from_plain("概要")),
     ] {
         let db = test_db();
         let project = insert_project(&db);
@@ -165,20 +151,12 @@ fn wire_create_stores_text_and_documents() {
 }
 
 #[test]
-fn wire_update_stores_text_and_documents() {
+fn wire_update_stores_plain_and_document_input() {
     let (db, project) = setup(Some("元値"));
-    wire(&db, &project, 1, Some("別"), Human, None).unwrap();
+    wire(&db, &project, 1, Some("別"), None, Human, None).unwrap();
     assert_eq!(raw(&db), summary_doc_from_plain("別"));
-    wire_form(
-        &db,
-        &project,
-        2,
-        Some(&summary_doc_from_plain("概要")),
-        Some(SummaryForm::Stored),
-        Human,
-        None,
-    )
-    .unwrap();
+    let document = summary_doc_from_plain("概要");
+    wire(&db, &project, 2, Some(&document), STORED, Human, None).unwrap();
     assert_eq!(raw(&db), summary_doc_from_plain("概要"));
 }
 
@@ -201,41 +179,29 @@ fn wire_documents_compare_normalized_bytes_including_mark_edits() {
     let (db, project) = setup(Some(&plain));
     replace(&db, vec![span(Some(OLD))]);
     let before = physical(&db);
-    for (version, input, form) in [
-        (1, plain.as_str(), Some(SummaryForm::Stored)),
-        (2, "概要", None),
-    ] {
-        wire_form(&db, &project, version, Some(input), form, Human, None).unwrap();
+    for (version, input, form) in [(1, plain.as_str(), STORED), (2, "概要", None)] {
+        wire(&db, &project, version, Some(input), form, Human, None).unwrap();
         assert_eq!(raw(&db), plain);
         assert_eq!(physical(&db), before);
     }
     let mut doc: Value = serde_json::from_str(&plain).unwrap();
     doc["content"][0]["content"][0]["marks"] =
         json!([{"type":"authorship","attrs":{"source":"human"}}]);
-    let stored = normalize_summary_for_storage(&doc.to_string(), &SummaryOrigin::Unmarked, None);
-    wire_form(
-        &db,
-        &project,
-        3,
-        Some(&stored),
-        Some(SummaryForm::Stored),
-        Human,
-        None,
-    )
-    .unwrap();
+    let canonical = normalize_summary_for_storage(&doc.to_string(), &SummaryOrigin::Unmarked, None);
+    wire(&db, &project, 3, Some(&canonical), STORED, Human, None).unwrap();
     let marked = raw(&db);
     assert_eq!(summary_plain(&marked), "概要");
     assert_ne!(marked, plain);
     assert!(marked.contains("authorship"));
     assert_eq!(rows(&db), json!([]));
-    wire(&db, &project, 4, Some("概要"), Human, None).unwrap();
+    wire(&db, &project, 4, Some("概要"), None, Human, None).unwrap();
     assert_eq!(raw(&db), marked);
 }
 
 #[test]
 fn clear_compares_null_empty_and_document_and_keeps_phase_rows() {
     for current in [None, Some(""), Some(EMPTY), Some(DOCUMENT)] {
-        for form in [None, Some(SummaryForm::Stored)] {
+        for form in [None, STORED] {
             let (db, project) = setup(current);
             replace(&db, vec![span(Some(OLD))]);
             db.with_conn(|conn| {
@@ -245,7 +211,7 @@ fn clear_compares_null_empty_and_document_and_keeps_phase_rows() {
                 Ok(())
             }).unwrap();
             let before = physical(&db);
-            wire_form(&db, &project, 1, Some(""), form, Human, None).unwrap();
+            wire(&db, &project, 1, Some(""), form, Human, None).unwrap();
             assert_eq!(raw(&db), "");
             assert_eq!(
                 physical(&db),
@@ -320,7 +286,7 @@ fn renderer_agent_summary_round_trips_via_wire() {
     assert_eq!(rows(&db), json!([]));
     let saved = raw(&db);
     for (version, origin) in [(2, Undo), (3, Redo), (4, Undo)] {
-        wire(&db, &project, version, None, origin, Some(&receipt)).unwrap();
+        wire(&db, &project, version, None, None, origin, Some(&receipt)).unwrap();
         assert_eq!(raw(&db), if origin == Undo { "元値" } else { &saved });
         assert_eq!(
             rows(&db),
@@ -342,7 +308,7 @@ fn no_spans_history(mcp: bool) {
         update.authorship_span_lanes = Some(vec![]);
         agent_codex_update_with_request_impl(&db, update, Some("clear"), None).unwrap()
     } else {
-        wire(&db, &project, 1, Some("変更"), Human, None).unwrap()
+        wire(&db, &project, 1, Some("変更"), None, Human, None).unwrap()
     };
     let saved = raw(&db);
     assert_eq!(
@@ -371,7 +337,7 @@ fn no_spans_history(mcp: bool) {
             )
             .unwrap();
         } else {
-            wire(&db, &project, version, None, origin, Some(&receipt)).unwrap();
+            wire(&db, &project, version, None, None, origin, Some(&receipt)).unwrap();
         }
         assert_eq!(raw(&db), if origin == Undo { "元値" } else { &saved });
         if origin == Undo {
@@ -527,7 +493,7 @@ fn resolved_lanes_validate_all_ranges_and_share_the_recording_rule() {
 fn renderer_replay_of_raw_edits_preserves_identical_scoped_rows() {
     let (db, project) = setup(Some(DOCUMENT));
     replace(&db, vec![span(Some(OLD))]);
-    let receipt = wire(&db, &project, 1, Some("概要"), Human, None).unwrap();
+    let receipt = wire(&db, &project, 1, Some("概要"), None, Human, None).unwrap();
     db.with_conn(|conn| {
         let mut item = span(Some(OLD));
         item["scope"] = json!("base");
@@ -553,7 +519,7 @@ fn renderer_replay_of_raw_edits_preserves_identical_scoped_rows() {
     let original = physical(&db);
     assert_eq!(rows(&db), json!([span(Some(OLD))]));
     for (version, origin, expected) in [(2, Undo, DOCUMENT), (3, Redo, "概要")] {
-        wire(&db, &project, version, None, origin, Some(&receipt)).unwrap();
+        wire(&db, &project, version, None, None, origin, Some(&receipt)).unwrap();
         assert_eq!(raw(&db), expected);
         assert_eq!(physical(&db), original);
     }
@@ -561,10 +527,7 @@ fn renderer_replay_of_raw_edits_preserves_identical_scoped_rows() {
 
 #[test]
 fn wire_request_hash_distinguishes_inputs_stored_as_empty() {
-    for (first, second) in [
-        (None, Some(SummaryForm::Stored)),
-        (Some(SummaryForm::Stored), None),
-    ] {
+    for (first, second) in [(None, STORED), (STORED, None)] {
         let db = test_db();
         let project = insert_project(&db);
         let context = codex_history_renderer_context(&db, Human, None);

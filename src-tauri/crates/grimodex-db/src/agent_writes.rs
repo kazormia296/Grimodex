@@ -2217,13 +2217,13 @@ fn ensure_mcp_replay_surface(
 const LANE_SUMMARY_MODEL: &str = "__lane_summary__";
 const LANE_CONTENT_MODEL: &str = "__lane_content__";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum SummaryForm {
     Stored,
 }
 
-// 欄の省略だけを None とし、明示された null は文字列として拒む。
-fn stored_summary_form<'de, D: serde::Deserializer<'de>>(
+// 欄の省略だけを None とし、明示された null は受けない。
+fn deserialize_summary_form<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<SummaryForm>, D::Error> {
     match String::deserialize(deserializer)?.as_str() {
@@ -2239,7 +2239,7 @@ enum SummaryWriter {
 }
 
 impl SummaryWriter {
-    fn renderer(
+    fn for_renderer(
         form: Option<SummaryForm>,
         summary: Option<&str>,
         context: &RendererCanonicalWriteContext,
@@ -4346,7 +4346,7 @@ pub fn renderer_codex_create_impl(
 pub struct RendererCodexCreateWire {
     #[serde(flatten)]
     pub payload: AgentCodexCreatePayload,
-    #[serde(default, deserialize_with = "stored_summary_form")]
+    #[serde(default, deserialize_with = "deserialize_summary_form")]
     summary_form: Option<SummaryForm>,
     pub link_receipt_id: Option<String>,
     #[serde(default)]
@@ -4360,7 +4360,7 @@ pub fn renderer_codex_create_wire_impl(
 ) -> anyhow::Result<Value> {
     let payload = wire.payload;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    let writer = SummaryWriter::renderer(
+    let writer = SummaryWriter::for_renderer(
         wire.summary_form,
         payload.summary.as_deref(),
         &context,
@@ -4814,7 +4814,7 @@ pub fn renderer_codex_update_impl(
 pub struct RendererCodexUpdateWire {
     #[serde(flatten)]
     pub payload: AgentCodexUpdatePayload,
-    #[serde(default, deserialize_with = "stored_summary_form")]
+    #[serde(default, deserialize_with = "deserialize_summary_form")]
     summary_form: Option<SummaryForm>,
     #[serde(default)]
     pub require_scan_staging: bool,
@@ -4827,7 +4827,7 @@ pub fn renderer_codex_update_wire_impl(
 ) -> anyhow::Result<Value> {
     let payload = wire.payload;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    let writer = SummaryWriter::renderer(
+    let writer = SummaryWriter::for_renderer(
         wire.summary_form,
         payload.summary.as_deref(),
         &context,

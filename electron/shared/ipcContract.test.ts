@@ -12242,6 +12242,8 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         { summaryForm: "stored" },
         { fields: { summaryForm: "stored" } },
         { fields: [{ summaryForm: null }] },
+        { fields: { summaryForm: null } },
+        { items: [{ summaryForm: "stored" }] },
       ]) {
         expect.soft(await send(extra)).toMatchObject({
           ok: false,
@@ -12279,6 +12281,9 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         for (const payload of [
           identity,
           replay,
+          { ...identity, summary: "文字" },
+          { ...replay, summary: "文字" },
+          { ...identity, summary: "文書", summaryForm: "stored" },
           { ...identity, summaryForm: "stored", summary: "" },
         ]) {
           expect(
@@ -12299,6 +12304,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         })),
         { ...identity, summaryForm: "stored" },
         { ...identity, summaryForm: "stored", summary: null },
+        { ...identity, summaryForm: "stored", summary: 1 },
         { ...replay, summaryForm: "stored", summary: "文" },
       ])(
         "$origin: $summaryForm と $summary の組み合わせを拒む",
@@ -12359,6 +12365,36 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       );
     }
     expect(calls.map((call) => call.method)).toEqual(["agentCodexMutate"]);
+  });
+
+  it("codex_mutate は段階のやり直しの指定をそのまま渡す", async () => {
+    const { backend, calls } = fakeBackend();
+    const payload = {
+      ...mutationIdentity("summary-replay"),
+      origin: "redo",
+      authorityRoute: "history-replay",
+      caller: "undo-redo-command",
+      controls: [
+        "original-transaction",
+        "journal-lineage",
+        "typed-writer",
+        "occ",
+        "change-event",
+        "change-feed",
+      ],
+      originalTransactionId: "transaction",
+      undoJournalId: "journal",
+      summaryForm: "stored",
+      summaryOverride: "概要",
+    };
+    expect(
+      await dispatchInvoke(
+        "codex_mutate",
+        { payload },
+        { backend, shell: noShell },
+      ),
+    ).toMatchObject({ ok: true });
+    expect(calls).toEqual([{ method: "codexMutate", args: [payload] }]);
   });
 
   it("renderer Codex alias: human-direct writer is mapped separately from Agent command", async () => {
