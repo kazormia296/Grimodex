@@ -8,7 +8,7 @@ import { useChatStore } from "@/features/chat/chatStore";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { isCurrentMutationAuthority } from "@/features/concurrency/mutationAuthority";
-import { readForeshadowListWithLabelsWire } from "@/features/foreshadow/api";
+import { readForeshadowListWithLabelsWire } from "@/features/foreshadow/listWithLabelsRead";
 import { digestStableJson } from "@/features/narrative-extraction/source/digest";
 import type { NarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/types";
 import {

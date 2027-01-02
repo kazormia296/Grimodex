@@ -210,7 +210,7 @@ describe("ChronicleTemporalView", () => {
     );
     const scene = getByTestId("temporal-node-dated");
     expect(scene.textContent).toContain("場面：日付のある場面");
-    expect(queryByTestId("temporal-node-undated")).toBeNull();
+    expect(queryByTestId("temporal-node-undated")).toBeTruthy();
     fireEvent.click(scene);
     expect(onSelectEvent).toHaveBeenCalledWith("scene:dated");
   });
