@@ -162,6 +162,62 @@ export async function prepareAndApplyChronicleCommit(
   return { prepared, applied, status };
 }
 
+// 筋と印は承認した版からネイティブ側で組み立てる。画面から命令を渡さない。
+export async function applyPlotCandidate(
+  source: Pick<PrepareCommitPayload, "projectId" | "runId" | "proposalSetId">,
+  application: CommitApplicationRef,
+  current: () => boolean,
+) {
+  const requestId = crypto.randomUUID();
+  const sessionId = crypto.randomUUID();
+  const prepared = await narrativeExtractionPrepareCommit({
+    ...source,
+    sessionId,
+    requestId,
+    operations: [],
+    applications: [application],
+    planDigest: "",
+  });
+  if (
+    !current() ||
+    !prepared.ok ||
+    prepared.requestId !== requestId ||
+    prepared.operationCount !== 1 ||
+    !prepared.preparedCommitId ||
+    prepared.version === undefined
+  )
+    throw new Error("NEX_D4_REVIEW_INCOMPLETE");
+  const { projectId } = source;
+  const applied = await narrativeExtractionApplyCommit({
+    projectId,
+    sessionId,
+    requestId,
+    preparedCommitId: prepared.preparedCommitId,
+    expectedVersion: prepared.version,
+  });
+  if (
+    applied.status !== "applied" ||
+    applied.commitId !== prepared.preparedCommitId
+  )
+    throw new Error("NEX_D4_REVIEW_INCOMPLETE");
+  // 再開した別の版や別の取り込みを対象にしない。
+  const commitId = applied.commitId;
+  const undoRequestId = crypto.randomUUID();
+  return {
+    async undo() {
+      if (!current()) throw new Error("NEX_D4_REVIEW_INCOMPLETE");
+      const result = await narrativeExtractionUndoCommit({
+        projectId,
+        sessionId,
+        commitId,
+        requestId: undoRequestId,
+      });
+      if (result.commitId !== commitId || result.status !== "undone")
+        throw new Error("NEX_D4_REVIEW_INCOMPLETE");
+    },
+  };
+}
+
 export async function undoChronicleCommit(
   payload: UndoCommitPayload,
 ): Promise<ApplyCommitResult> {
