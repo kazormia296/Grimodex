@@ -53,17 +53,22 @@ export async function listCodexTags(
   });
   const tags = new Map<
     string,
-    { id: string; name: string; usageCount: number }
+    { id: string; name: string; usageCount: number; linked: boolean }
   >();
   for (const { id, name, entryId } of rows) {
-    const tag = tags.get(id) ?? { id, name, usageCount: 0 };
-    if (entryId !== null && texts.has(entryId)) tag.usageCount++;
+    const tag = tags.get(id) ?? { id, name, usageCount: 0, linked: false };
+    if (entryId !== null) {
+      tag.linked = true;
+      if (texts.has(entryId)) tag.usageCount++;
+    }
     tags.set(id, tag);
   }
   // Stable sort keeps the previous SQLite tie order by descending tag id.
-  const content = [...tags.values()].sort(
-    (a, b) => b.usageCount - a.usageCount,
-  );
+  // 付いている項目が全部 AI から見えないタグは、名前も返さない。未使用のタグは返す。
+  const content = [...tags.values()]
+    .filter((tag) => !tag.linked || tag.usageCount > 0)
+    .sort((a, b) => b.usageCount - a.usageCount)
+    .map(({ id, name, usageCount }) => ({ id, name, usageCount }));
   const json = JSON.stringify(content);
   return {
     name: "list_codex_tags",

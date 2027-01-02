@@ -1746,6 +1746,7 @@ pub struct CodexTagSummary {
 }
 
 /// Mirrors `toolExecutors.ts` `listCodexTags`.
+/// 付いている項目が全部 AI から見えないタグは、名前も返さない。未使用のタグは返す。
 pub fn list_codex_tags(
     conn: &Connection,
     project_id: &str,
@@ -1759,6 +1760,7 @@ pub fn list_codex_tags(
          LEFT JOIN codex_entries e ON e.id = cet.entry_id AND {CODEX_VISIBLE_WITHOUT_SCENE}
          WHERE ct.project_id = ?1 AND (?2 IS NULL OR ct.type_filter IS NULL OR ct.type_filter LIKE ?2)
          GROUP BY ct.id
+         HAVING COUNT(cet.entry_id) = 0 OR COUNT(e.id) > 0
          ORDER BY usage_count DESC"
     ))?;
     let rows = stmt.query_map(params![project_id, filter_pattern], |row| {
@@ -6197,12 +6199,15 @@ pub(crate) mod tests {
                 ('shared', 'p1', 'shared', NULL),
                 ('location', 'p1', 'location', 'location'),
                 ('hidden-only', 'p1', 'hidden-only', 'character'),
+                ('all-hidden', 'p1', 'all-hidden', 'character'),
                 ('unused', 'p1', 'unused', NULL);
              INSERT INTO codex_entry_tags (entry_id, tag_id)
                 SELECT id, 'shared' FROM codex_entries;
              INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES
                 ('no-phase', 'location'),
                 ('hidden-base', 'hidden-only'),
+                ('hidden-base', 'all-hidden'),
+                ('unknown-base', 'all-hidden'),
                 ('hidden-phase', 'hidden-only'),
                 ('unknown-phase', 'hidden-only'),
                 ('unknown-base', 'hidden-only');",
@@ -6248,6 +6253,15 @@ pub(crate) mod tests {
             }
             assert_eq!(counts, expected, "type_filter = {type_filter:?}");
         }
+        let result = crate::tools::codex::search_codex_by_tags(
+            &server,
+            crate::tools::codex::SearchCodexByTagsParams {
+                tags: vec!["all-hidden".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.content[0].as_text().unwrap().text, "[]");
     }
 
     #[tokio::test]
