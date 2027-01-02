@@ -1137,7 +1137,7 @@ export function createMastraTurnOwner(
   const stopTurn = (turn: Turn, observed = true) => {
     turn.userStop = true;
     if (observed) turn.cancelObserved = true;
-    else turn.stopStream?.();
+    turn.stopStream?.();
     if (!observed || turn.detached) void closeAndDrain(turn, "stopped");
   };
 
@@ -3741,17 +3741,23 @@ export function createMastraTurnOwner(
               } finally {
                 // 成否によらず、この後の読みは今の保存値から作る。
                 turnReadBindings?.clear();
-                // 強制中断・決定の記録失敗では pending のまま回収に任せる。
-                if (
-                  settlement &&
-                  turn.forcedCause === null &&
-                  !exchange?.recordFailed
-                )
-                  await settlement(
-                    exchange?.result.kind === "rejected"
-                      ? "rejected"
-                      : "failed",
-                  );
+                if (settlement && turn.forcedCause === null) {
+                  // 決定を記録できなければ行だけを閉じ、結び付きは次の回収に残す。
+                  if (exchange?.recordFailed)
+                    recordDetachedResult(
+                      key,
+                      pending.tokensUsed,
+                      "failed",
+                      { kind: "aborted" },
+                      null,
+                    );
+                  else
+                    await settlement(
+                      exchange?.result.kind === "rejected"
+                        ? "rejected"
+                        : "failed",
+                    );
+                }
               }
             };
             const result = settle();
