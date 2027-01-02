@@ -191,7 +191,6 @@ pub struct AiMarkAttrs<'a> {
 pub enum SummaryOrigin<'a> {
     Text,
     Unmarked,
-    Text,
     Ai(AiMarkAttrs<'a>),
 }
 
@@ -786,7 +785,10 @@ mod tests {
             normalize_stored_summary("短文", None),
             Some(summary_doc_from_plain("短文"))
         );
-        assert_eq!(normalize_stored_summary(CANONICAL, None), Some(CANONICAL.to_owned()));
+        assert_eq!(
+            normalize_stored_summary(CANONICAL, None),
+            Some(CANONICAL.to_owned())
+        );
         for value in [
             r#"{"type":"doc"}"#,
             r#"{"type":"doc","content":[{"type":"paragraph"}]}"#,
