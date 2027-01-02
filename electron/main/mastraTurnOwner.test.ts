@@ -5152,6 +5152,144 @@ describe("M4 read bindings (T-b)", () => {
     ).toEqual(legacy.sentMessages);
   });
 
+  it("窓を超える時は結果を短くし、道具を閉じて答えさせる", async () => {
+    const read = (id: string) => ({
+      type: "tool_use" as const,
+      id,
+      name: "list_chapters",
+      input: {},
+    });
+    /** 道具を 3 件まとめて 2 回呼ぶ相手。3 回目に答える。 */
+    const run = async (contextWindow: number) => {
+      progressDeliveries.length = 0;
+      let declared: boolean | undefined;
+      const counted: string[] = [];
+      const h = harness({
+        responses: [
+          ...["a", "b"].map((step) => ({
+            blocks: [1, 2, 3].map((n) => read(`${step}-${n}`)),
+            stopReason: "tool_use",
+          })),
+          {
+            blocks: [{ type: "text", content: "Done." }],
+            stopReason: "end_turn",
+          },
+        ],
+        runTurn: async (input) => {
+          await driveCoreReadOwnerLoop(input, true);
+          declared = input.isToolDeclared?.("list_chapters");
+        },
+        readDbExecute: mainReadFixture("x".repeat(500)),
+        tokenizer: {
+          ...createPerCodePointTokenizer(),
+          countTokens(text: string) {
+            counted.push(text);
+            return Array.from(text).length;
+          },
+        },
+      });
+      const request = startRequest(TURN_A, { tools: ["list_chapters"] });
+      const result = completed(
+        await h.owner.start(h.newContext().context, {
+          ...request,
+          loop: { ...request.loop, contextWindow, tokenBudget: 100_000 },
+        }),
+      );
+      const sizes = progressDeliveries.flatMap(([, , payload]) => {
+        const { usage } = (
+          payload as { event: { usage?: { reservedTotalTokens?: number } } }
+        ).event;
+        return usage?.reservedTotalTokens ?? [];
+      });
+      const instructions = counted.filter(
+        (text) => text === request.loop.fallbackSystem,
+      );
+      return {
+        h,
+        loop: result.loopResult!,
+        sizes,
+        declared,
+        counts: instructions.length,
+      };
+    };
+    const whole = await run(1_000_000);
+    expect(whole.loop.stoppedReason).toBe("completed");
+    expect(whole.declared).toBe(true);
+    expect(whole.counts).toBeGreaterThan(0);
+    const needed = whole.sizes[2]!;
+    const messagesOf = ({ h }: typeof whole) => h.sends[2]!.args.messages;
+
+    const fits = await run(needed);
+    expect(fits.loop.stoppedReason).toBe("completed");
+    expect(messagesOf(fits)).toEqual(messagesOf(whole));
+
+    for (const missing of [1, 1_500]) {
+      const cut = await run(needed - missing);
+      expect(cut.loop.stoppedReason).toBe("limit_tokens");
+      expect(cut.declared).toBe(false);
+      // 数え直しでも、変わらない行は 1 回の送信につき 1 回だけ数える。
+      expect(cut.counts).toBe(whole.counts);
+      expect(cut.loop.toolCallRecords).toHaveLength(6);
+      expect(cut.sizes[2]).toBeLessThanOrEqual(needed - missing);
+      expect(messagesOf(cut).at(-1)).toMatchObject({
+        role: "user",
+        content: "tokens",
+      });
+      expect(messagesOf(cut)).toHaveLength(messagesOf(whole).length + 1);
+      expect(JSON.stringify(messagesOf(cut))).toContain("[truncated: ");
+    }
+  });
+
+  it("前の回の結果で窓を超える時は、最初の送信では短くするだけで、次の送信で道具を閉じる", async () => {
+    const sent: AgentAuditRequest[] = [];
+    const declared: (boolean | undefined)[] = [];
+    const h = harness({
+      runTurn: async (input) => {
+        const request = auditRequestFor(input, [
+          { role: "user", content: "First." },
+          {
+            role: "assistant",
+            content: "",
+            toolUses: [{ id: "old", name: "list_chapters", input: {} }],
+          },
+          {
+            role: "tool_result",
+            toolUseId: "old",
+            content: "x".repeat(20_000),
+            isError: false,
+          },
+          { role: "assistant", content: "Earlier." },
+          ...input.messages,
+        ]);
+        for (const sendIndex of [0, 1]) {
+          const { prepared } = await sendPreparedRequest(
+            input,
+            request,
+            sendIndex,
+          );
+          sent.push(prepared);
+          declared.push(input.isToolDeclared?.("list_chapters"));
+        }
+      },
+      readDbExecute: mainReadFixture("x"),
+    });
+    const request = startRequest(TURN_A, { tools: ["list_chapters"] });
+    const result = completed(
+      await h.owner.start(h.newContext().context, request),
+    );
+    expect(result.loopResult?.stoppedReason).toBe("limit_tokens");
+    expect(declared).toEqual([true, false]);
+    for (const { messages } of sent)
+      expect(
+        messages.find(({ role }) => role === "tool_result")?.content,
+      ).toContain("[truncated: ");
+    expect(sent[0]!.messages.at(-1)).toEqual(request.messages.at(-1));
+    expect(sent[1]!.messages.at(-1)).toMatchObject({
+      role: "user",
+      content: "tokens",
+    });
+  });
+
   it("keeps selected binding order when UI and read tools are interleaved", async () => {
     const tools = ["run_app_command", "get_scene"] as const;
     const h = harness({

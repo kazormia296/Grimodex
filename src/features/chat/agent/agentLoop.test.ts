@@ -7,6 +7,15 @@ vi.mock("../contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 
+import {
+  renderAgentConversationPayloads,
+  renderAgentToolPayloads,
+} from "../../../../electron/shared/agentPayloadRenderer";
+import {
+  finalizeTurnPayload,
+  type TurnPayloadProvider,
+  type TurnToolProtocol,
+} from "../../../../electron/shared/turnPayloadFinalizer";
 import { runAgentLoop, type AgentLoopOptions } from "./agentLoop";
 import type {
   AgentLLMResponse,
@@ -631,6 +640,189 @@ describe("runAgentLoop — tool_result content shaping", () => {
     expect(content).toContain("...[truncated: 元 411 tokens]");
     expect(content.startsWith('{"text":"' + "x".repeat(16))).toBe(true);
     expect(content.length).toBeLessThan(100);
+  });
+});
+
+describe("runAgentLoop — 窓の超過", () => {
+  type Route = [
+    name: string,
+    provider: TurnPayloadProvider,
+    apiVariant: string | null,
+    toolProtocol: TurnToolProtocol,
+  ];
+  const routes: Route[] = [
+    ["Anthropic", "anthropic", null, "native"],
+    ["OpenAI", "openai", null, "native"],
+    ["Responses", "openai", "responses", "native"],
+    ["Hermes", "openai-compatible", null, "hermes"],
+    ["Ollama", "ollama", null, "native"],
+  ];
+  const anthropic = routes[0]!;
+
+  /** 1 回の応答で道具を 8 件呼び、次に答える相手。送る形で数え、窓を超えたら送らない。 */
+  async function run(
+    [, provider, apiVariant, toolProtocol]: Route,
+    contextWindow: number,
+    resume?: AgentLoopOptions["resume"],
+    options: Partial<AgentLoopOptions> = {},
+  ) {
+    const sizes: number[] = [];
+    const sent: AgentMessagePayload[][] = [];
+    const call: AgentLLMResponse = {
+      blocks: Array.from({ length: 8 }, (_, index) => ({
+        type: "tool_use" as const,
+        id: `read-${index}`,
+        name: "search_codex",
+        input: {},
+      })),
+      stopReason: "tool_use",
+    };
+    const sendToLLM = vi.fn<AgentLoopOptions["sendToLLM"]>(
+      async (messages, tools) => {
+        const route = { provider, apiVariant, toolProtocol };
+        const { usage } = finalizeTurnPayload(
+          {
+            route: {
+              ...route,
+              surface: "agent",
+              model: "test",
+              contextWindow,
+              contextWindowIsEffective: true,
+              wireOutputTokens: 100,
+            },
+            system: { fallback: "" },
+            messages,
+            renderedConversationPayloads: renderAgentConversationPayloads(
+              route,
+              messages,
+            ),
+            renderedToolPayloads: renderAgentToolPayloads(route, tools),
+          },
+          (text) => text.length,
+        );
+        sizes.push(usage.reservedTotalTokens);
+        sent.push([...messages]);
+        return sent.length > 1 || resume ? endResponse() : call;
+      },
+    );
+    const executeTool = vi.fn(async (_name: string, toolCallId: string) =>
+      toolResult({
+        toolCallId,
+        content: Array.from({ length: 40 }, (_, n) => ({ n, 名前: "場面" })),
+        tokensUsed: 1,
+      }),
+    );
+    const result = await runAgentLoop(
+      baseOptions({
+        sendToLLM,
+        executeTool,
+        ...options,
+        ...(resume && {
+          resume: { ...resume, batch: { response: call, done: new Map() } },
+        }),
+      }),
+    );
+    return { result, sizes, sent, sendToLLM };
+  }
+  const resultsOf = (messages: AgentMessagePayload[]) =>
+    messages.flatMap((row) => (row.role === "tool_result" ? row.content : []));
+
+  it.each(routes)(
+    "%s: 入る時は何も変えず、超える時は結果を短くして答えさせる",
+    async (...route) => {
+      const whole = await run(route, 1_000_000);
+      expect(whole.result.stoppedReason).toBe("completed");
+      const needed = whole.sizes[1]!;
+
+      const fits = await run(route, needed);
+      expect(fits.result).toMatchObject({
+        stoppedReason: "completed",
+        finalText: "done",
+      });
+      expect(fits.sent).toEqual(whole.sent);
+
+      for (const missing of [1, 60, 2_000, 4_000]) {
+        const { result, sizes, sent } = await run(route, needed - missing);
+        expect(result).toMatchObject({
+          stoppedReason: "limit_tokens",
+          finalText: "done",
+        });
+        // 窓を超えた送信は相手に届かず、答えの送信は 1 回だけ。
+        expect(sizes).toHaveLength(2);
+        expect(sizes[1]).toBeLessThanOrEqual(needed - missing);
+        expect(sent[1]!.at(-1)).toEqual({
+          role: "user",
+          content: "TOKEN_LIMIT",
+        });
+        expect(resultsOf(sent[1]!)).toHaveLength(8);
+        expect(resultsOf(sent[1]!)).not.toEqual(resultsOf(whole.sent[1]!));
+        expect(result.toolCallRecords).toEqual(whole.result.toolCallRecords);
+      }
+    },
+  );
+
+  it("回数の上限と重なった時は、知らせは 1 つで、理由は回数のまま", async () => {
+    const whole = await run(anthropic, 1_000_000, undefined, {
+      maxToolCalls: 8,
+    });
+    const { result, sent } = await run(
+      anthropic,
+      whole.sizes[1]! - 2_000,
+      undefined,
+      { maxToolCalls: 8 },
+    );
+    expect(result).toMatchObject({
+      stoppedReason: "limit_calls",
+      finalText: "done",
+    });
+    expect(sent[1]!.filter(({ role }) => role === "user")).toEqual([
+      { role: "user", content: "hi" },
+      { role: "user", content: "CALL_LIMIT" },
+    ]);
+  });
+
+  it("控えから再開した最初の送信でも、同じように短くする", async () => {
+    const resume: AgentLoopOptions["resume"] = {
+      totalCalls: 0,
+      userQuestionCalls: 0,
+      totalTokens: 0,
+      limitMessageInserted: false,
+      limitReason: null,
+      cost: null,
+      tokensIn: null,
+      tokensOut: null,
+      toolCallRecords: [],
+      citations: [],
+    };
+    const whole = await run(anthropic, 1_000_000, resume);
+    expect(whole.result.stoppedReason).toBe("completed");
+    const { result, sizes } = await run(
+      anthropic,
+      whole.sizes[0]! - 2_000,
+      resume,
+    );
+    expect(result).toMatchObject({
+      stoppedReason: "limit_tokens",
+      finalText: "done",
+    });
+    expect(sizes).toHaveLength(1);
+  });
+
+  it("切る結果が無い送信と、窓のほかの失敗は、そのまま失敗する", async () => {
+    await expect(run(anthropic, 150)).rejects.toMatchObject({
+      code: "AI_CONTEXT_WINDOW_EXCEEDED",
+    });
+    const sendToLLM = vi
+      .fn<AgentLoopOptions["sendToLLM"]>()
+      .mockResolvedValueOnce(toolUseResponse("search_codex"))
+      .mockRejectedValueOnce(new Error("network"));
+    const executeTool = vi.fn(async () =>
+      toolResult({ content: "x".repeat(500) }),
+    );
+    await expect(
+      runAgentLoop(baseOptions({ sendToLLM, executeTool })),
+    ).rejects.toThrow("network");
+    expect(sendToLLM).toHaveBeenCalledTimes(2);
   });
 });
 

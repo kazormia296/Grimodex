@@ -113,11 +113,12 @@ export function getAgentLimitReason(
   return null;
 }
 
+/** `limitReason` は、回数と予算の外の理由（窓の超過）で止める時だけ渡す。 */
 export function insertLimitMessage(
   state: AgentLoopRuleState,
+  limitReason = getAgentLimitReason(state),
 ): AgentLoopRuleState {
   if (state.aborted) return state;
-  const limitReason = getAgentLimitReason(state);
   return limitReason
     ? { ...state, limitMessageInserted: true, limitReason }
     : state;

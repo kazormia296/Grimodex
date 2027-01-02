@@ -1,4 +1,8 @@
 import {
+  getWindowOverflowTokens,
+  shortenLargestReadResult,
+} from "../../../../electron/shared/agentWindowOverflow";
+import {
   chatToolRecordParams,
   createFigureTurn,
   createPageTurn,
@@ -259,6 +263,27 @@ export async function runAgentLoop(
     stoppedReason: aborted ? "aborted" : (limitReason ?? "completed"),
   });
 
+  /** 窓を超えたら、集めた結果を入る分まで短くし、道具を閉じて答えさせる。 */
+  const send = async (): Promise<AgentLLMResponse> => {
+    while (true) {
+      try {
+        return await sendToLLM(conversation, tools);
+      } catch (error) {
+        const overflow = getWindowOverflowTokens(error);
+        const shortened =
+          overflow > 0 &&
+          shortenLargestReadResult(conversation, overflow, countTokens);
+        if (!shortened) throw error;
+        conversation.splice(0, conversation.length, ...shortened);
+        if (!limitMessageInserted) {
+          limitReason = "limit_tokens";
+          limitMessageInserted = true;
+          conversation.push(agentLoopLimitMessage(limitReason, options));
+        }
+      }
+    }
+  };
+
   while (true) {
     // 次の LLM 呼び出し前に中断確認（Stop 後に新ターンを発火させない）。
     if (options.shouldAbort?.()) {
@@ -268,7 +293,7 @@ export async function runAgentLoop(
 
     const batch = pendingBatch;
     pendingBatch = undefined;
-    const response = batch?.response ?? (await sendToLLM(conversation, tools));
+    const response = batch?.response ?? (await send());
     accumulate(response);
 
     // Collect any text blocks from this response
