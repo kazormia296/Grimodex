@@ -71,8 +71,7 @@ import { useImeDiagnostics } from "@/features/editor/useImeDiagnostics";
 import { useCharacterFade } from "@/features/editor/useCharacterFade";
 import { useTateChuYoko } from "@/features/editor/useTateChuYoko";
 import { useShowInvisibles } from "@/features/editor/useShowInvisibles";
-import { useCodexCompletion } from "@/features/editor/codexCompletion/useCodexCompletion";
-import { useAutoRuby } from "@/features/editor/autoRuby/useAutoRuby";
+import { useCodexTypingAids } from "@/features/editor/useCodexTypingAids";
 import { useEditorViewReady } from "@/features/editor/useEditorViewReady";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { isInlineAiSaveBlocked } from "@/features/editor/editorEventPolicy";
@@ -1322,12 +1321,7 @@ export function EditorPane({
   useCharacterFade(mountedEditor);
   useTateChuYoko(mountedEditor);
   useShowInvisibles(mountedEditor);
-  useCodexCompletion(mountedEditor, !isEntryMode && !readOnly);
-  useAutoRuby(
-    mountedEditor,
-    activeNode?.nodeType === "scene" ? activeNode.id : null,
-    !isEntryMode && !readOnly,
-  );
+  useCodexTypingAids(mountedEditor, activeNode, !isEntryMode && !readOnly);
   useAttribution(dbNativeEditor);
 
   // インライン AI コマンドの起動を1箇所に集約する。slash メニュー(下の
