@@ -167,7 +167,10 @@ export const chatCodexChecks = new WeakMap<
   TurnContextRequest,
   {
     explicitCodexIds: ReadonlySet<string>;
-    checkChatCodex: (snapshot: VisibilitySnapshot) => Set<string>;
+    checkChatCodex: (snapshot: VisibilitySnapshot) => {
+      excluded: Set<string>;
+      manualOnly: Set<string>;
+    };
   }
 >();
 
@@ -177,20 +180,33 @@ export function recheckCodexContextModes(
   anchor: TemporalAnchor,
   deps: CodexContextReadDeps,
   explicitIds: ReadonlySet<string>,
+  bodyIds?: ReadonlySet<string>,
 ): Promise<void> {
   const { projectId } = request;
-  const check = (snapshot: VisibilitySnapshot) => {
+  const bodyReads = new Map<string, ReadonlySet<string>>();
+  for (const id of bodyIds ?? []) bodyReads.set(id, new Set());
+  // 項目の会話では、最新の段階を本文の起点に要求しない。
+  const sceneId =
+    "activeSceneId" in request ? request.activeSceneId.trim() : "";
+  const bodyAnchor: TemporalAnchor = sceneId
+    ? { kind: "scene", sceneId }
+    : { kind: "base" };
+  const check = (
+    snapshot: VisibilitySnapshot,
+    at: TemporalAnchor,
+    expectedModes: ReadonlyMap<string, ReadonlySet<string>>,
+  ) => {
     const { entries, phases } = snapshot;
     const { resolvedById } = resolveCodexContextRows(
       entries,
       phases,
-      anchor,
+      at,
       snapshot,
     );
     const excluded = new Set<string>();
     const manualOnly = new Set<string>();
     for (const entry of entries) {
-      const expected = reads.get(entry.id);
+      const expected = expectedModes.get(entry.id);
       if (!expected) continue;
       const state = resolvedById.get(entry.id);
       const mode = (state ?? entry).contextMode;
@@ -204,12 +220,20 @@ export function recheckCodexContextModes(
     }
     return { excluded, manualOnly };
   };
+  const checkAll = (snapshot: VisibilitySnapshot) => {
+    const result = check(snapshot, anchor, reads);
+    if (bodyReads.size) {
+      const body = check(snapshot, bodyAnchor, bodyReads);
+      for (const id of body.excluded) result.excluded.add(id);
+    }
+    return result;
+  };
   return rereadCodexContext(async () => {
     const { entries, phases } = await deps.listCodexContextSnapshot(projectId);
     if (entries.some((entry) => entry.projectId !== projectId)) {
       throw new CodexContextReadError();
     }
-    const prepared = check({
+    const prepared = checkAll({
       entries: toCodexContextIndexEntries(entries),
       phases,
       ...deps.getTemporalResolution(projectId),
@@ -219,13 +243,17 @@ export function recheckCodexContextModes(
       chatCodexChecks.set(request, {
         explicitCodexIds: explicitIds,
         checkChatCodex(snapshot) {
-          if (snapshot.entries.some(({ id }) => !reads.has(id)))
+          if (
+            snapshot.entries.some(
+              ({ id }) => !reads.has(id) && !bodyReads.has(id),
+            )
+          )
             throw new CodexContextReadError();
-          const { excluded, manualOnly } = check(snapshot);
+          const { excluded, manualOnly } = checkAll(snapshot);
           for (const id of manualOnly)
-            if (!prepared.manualOnly.has(id) && !explicitIds.has(id))
-              excluded.add(id);
-          return excluded;
+            if (prepared.manualOnly.has(id) || explicitIds.has(id))
+              manualOnly.delete(id);
+          return { excluded, manualOnly };
         },
       });
     }

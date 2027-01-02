@@ -264,7 +264,7 @@ function respond(
   current:
     | AgentRunInterruptedStatus
     | {
-        status: "unavailable" | "mastra_active";
+        status: "none" | "unavailable" | "mastra_active";
         runId?: string;
         version?: number;
       } = run,
@@ -1242,6 +1242,128 @@ async function setupApprovalRecovery(recovery: AgentRunInterruptedStatus) {
   return entry;
 }
 
+it.each([
+  ["成功", true, false, ["送信"]],
+  ["失敗", false, false, ["知らせ", "送信"]],
+  ["編集して送り直す時の失敗", false, true, ["知らせ"]],
+] as const)(
+  "依頼の削除（%s）を待っていた送信は、履歴の確認が閉じてから決める",
+  async (_, succeeds, edits, expected) => {
+    respond({ status: "none" });
+    const { chat, checkAgentRunEntry, loadAgentRunInterruptionGate } =
+      await setup();
+    await loadAgentRunInterruptionGate();
+    const { createChatPersistenceStoreActions } =
+      await import("./chatPersistenceStoreActions");
+    const { afterEditDeletion } = await import("./chatPendingEditDeletion");
+    let settle!: () => void;
+    const deleteMessages = vi.fn(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          settle = succeeds
+            ? resolve
+            : () => reject(new Error("delete failed"));
+        }),
+    );
+    const order: string[] = [];
+    const { deleteMessage } = createChatPersistenceStoreActions({
+      get: chat.getState,
+      set: chat.setState,
+      repository: {
+        addMessage: mocks.addMessage,
+        saveMessagePrompt: vi.fn(),
+        deleteMessages,
+        listSummaries: vi.fn(async () => []),
+        listMessages: vi.fn(async () => []),
+      },
+      runtime: {
+        hasPendingCompletedTurnPersistence: () => false,
+        hasPendingCompletedTurnPersistenceForMessage: () => false,
+        notifyPendingCompletedTurnPersistence: vi.fn(),
+        notifySaveFailure: vi.fn(),
+        notifyDeleteFailure: () => order.push("知らせ"),
+        reportError: vi.fn(),
+        reportWarning: vi.fn(),
+        parseMentionedSceneIds: vi.fn(),
+      },
+    });
+    const row = {
+      ...userMessage,
+      role: "user" as const,
+      sessionId: request.chatSessionId,
+    };
+    chat.setState({ messages: [{ ...row, id: "earlier" }, row] });
+    const deletion = deleteMessage(
+      row.id,
+      edits
+        ? {
+            isCurrent: () => true,
+            canEdit: async () => true,
+            stageDraft: () => ({ apply: vi.fn(), rollback: vi.fn() }),
+          }
+        : undefined,
+    );
+    await waitFor(() => expect(deleteMessages).toHaveBeenCalled());
+    const sending = afterEditDeletion(chat.getState, async () => {
+      if (await checkAgentRunEntry("send", chat.getState)) order.push("送信");
+    });
+    settle();
+    await Promise.all([deletion, sending]);
+    expect(order).toEqual(expected);
+  },
+);
+
+it("依頼の削除に失敗し、入力欄も元の内容にできない時でも、次の送信を始める", async () => {
+  respond({ status: "none" });
+  const { chat, loadAgentRunInterruptionGate } = await setup();
+  await loadAgentRunInterruptionGate();
+  const { createChatPersistenceStoreActions } =
+    await import("./chatPersistenceStoreActions");
+  const { afterEditDeletion } = await import("./chatPendingEditDeletion");
+  const { deleteMessage } = createChatPersistenceStoreActions({
+    get: chat.getState,
+    set: chat.setState,
+    repository: {
+      addMessage: mocks.addMessage,
+      saveMessagePrompt: vi.fn(),
+      deleteMessages: vi.fn().mockRejectedValue(new Error("delete failed")),
+      listSummaries: vi.fn(async () => []),
+      listMessages: vi.fn(async () => []),
+    },
+    runtime: {
+      hasPendingCompletedTurnPersistence: () => false,
+      hasPendingCompletedTurnPersistenceForMessage: () => false,
+      notifyPendingCompletedTurnPersistence: vi.fn(),
+      notifySaveFailure: vi.fn(),
+      notifyDeleteFailure: vi.fn(),
+      reportError: vi.fn(),
+      reportWarning: vi.fn(),
+      parseMentionedSceneIds: vi.fn(),
+    },
+  });
+  const row = {
+    ...userMessage,
+    role: "user" as const,
+    sessionId: request.chatSessionId,
+  };
+  chat.setState({ messages: [row] });
+  await expect(
+    deleteMessage(row.id, {
+      isCurrent: () => true,
+      canEdit: async () => true,
+      stageDraft: () => ({
+        apply: vi.fn(),
+        rollback: () => {
+          throw new Error("rollback failed");
+        },
+      }),
+    }),
+  ).rejects.toThrow("rollback failed");
+  const send = vi.fn(async () => {});
+  await afterEditDeletion(chat.getState, send);
+  expect(send).toHaveBeenCalledOnce();
+});
+
 it("Mastra の承認回収待ちが続いていれば読み直し後に返答の削除を通す", async () => {
   const { start, operation } = await setupApprovalRecovery(
     mastraApprovalRecovery,
@@ -1392,6 +1514,8 @@ it.each([false, true])(
         addMessage: mocks.addMessage,
         saveMessagePrompt: vi.fn(),
         deleteMessages,
+        listSummaries: vi.fn(async () => []),
+        listMessages: vi.fn(async () => []),
       },
       runtime: {
         hasPendingCompletedTurnPersistence: () => false,

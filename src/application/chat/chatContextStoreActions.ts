@@ -239,7 +239,7 @@ export function createChatContextStoreActions(
       const includeMapBoard = seed?.includeMapBoard ?? state.includeMapBoard;
       const mapBoardId = seed ? seed.mapBoardId : state.mapBoardId;
       const conversationMessages = (
-        opts?.conversationMessages ?? state.messages
+        opts?.conversationMessages ?? sendableHistory(state.messages)
       ).map((message) => ({ ...message }));
       const requestedAgentMode = opts?.agentModeOverride ?? state.agentMode;
       const inferredRoutePolicy = opts?.turnRoute
@@ -506,7 +506,9 @@ export function createChatContextStoreActions(
         ragEnabled,
       });
       const previewMessages = [
-        ...get().messages.filter((message) => !message.isSummarized),
+        ...sendableHistory(get().messages).filter(
+          (message) => !message.isSummarized,
+        ),
         ...(draft.markdown
           ? [
               {

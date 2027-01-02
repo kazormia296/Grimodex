@@ -11,7 +11,8 @@ import {
 import type { ChatToolRunContext } from "./chatTurnToolScope";
 import type { AgentToolAuthorization, ToolResult } from "./agentTypes";
 import type { EventRow } from "@/features/chronicle/api";
-import { agentToolLoopOf, type AgentToolLoop } from "./toolTurnCache";
+import { observeEventReads } from "@/../electron/shared/agentEventReads";
+import { agentToolLoopOf } from "./toolTurnCache";
 
 /**
  * renderer の年表 read tool 4 本の薄い層（MP-4b PR-7a、DR-MP4-37）。本体は共有 core
@@ -39,56 +40,6 @@ export const CHRONICLE_NO_PROJECT_CONTENT: Record<
   get_character_timeline: () => ({ events: [] }),
   get_chronicle_state: () => null,
 };
-
-function observeEvents(
-  loop: AgentToolLoop,
-  name: ChronicleReadToolName,
-  events: readonly EventRow[],
-  content: unknown,
-) {
-  if (!content) return;
-  type Item = { id?: string; eventId?: string };
-  const data = content as Item & {
-    events?: Item[];
-    recentEvents?: Item[];
-    offpage?: Item[];
-  };
-  const items =
-    name === "get_event_detail"
-      ? [data]
-      : name === "get_chronicle_state"
-        ? [...(data.recentEvents ?? []), ...(data.offpage ?? [])]
-        : (data.events ?? []);
-  const key = name === "get_chronicle_state" ? "eventId" : "id";
-  const versions = new Map(events.map((e) => [e.id, e.version]));
-  const json = JSON.stringify(content);
-  // 詳細は参加者の欄の終わりまで渡った時に、全部の欄を渡した扱いにする。
-  let fullPrefix: string | undefined;
-  if (name === "get_event_detail") {
-    const participants = (content as { participants?: unknown }).participants;
-    const field = `"participants":${JSON.stringify(participants)}`;
-    const at = json.indexOf(field);
-    if (at >= 0) fullPrefix = json.slice(0, at + field.length);
-  }
-  let offset = 0;
-  for (const item of items) {
-    const id = item[key];
-    if (id === undefined) continue;
-    const version = versions.get(id);
-    if (version === undefined) continue;
-    // 場面にも同じ id があり得るので、結果の順に出来事の行ごと位置を特定する。
-    const row = JSON.stringify(item);
-    const start = json.indexOf(row, offset);
-    if (start < 0) continue;
-    offset = start + row.length;
-    const field = `"${key}":${JSON.stringify(id)}`;
-    const end = start + row.indexOf(field) + field.length;
-    // 一覧が返す欄をすべて持つ行だけを、一覧の読み直しとして数える。
-    const listPrefix =
-      name === "list_events" ? json.slice(0, offset) : undefined;
-    loop.observe(id, version, json.slice(0, end), { listPrefix, fullPrefix });
-  }
-}
 
 function chronicleReadExecutor(
   name: ChronicleReadToolName,
@@ -125,7 +76,7 @@ function chronicleReadExecutor(
         context?.includeSourceBasis,
       );
       if (loop && !result.error)
-        observeEvents(loop, name, events, result.content);
+        observeEventReads(loop, name, events, result.content);
       return result;
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {

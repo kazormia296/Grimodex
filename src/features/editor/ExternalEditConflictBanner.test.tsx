@@ -42,15 +42,39 @@ describe("ExternalEditConflictBanner の競合の説明", () => {
     });
   });
 
-  function show(conflict: typeof external) {
+  function show(conflict: typeof external, isScene?: boolean) {
     pushConflict(conflict);
     render(
       <ExternalEditConflictBanner
         nodeId={documentKey.id}
         documentKey={documentKey}
+        isScene={isScene}
       />,
     );
   }
+
+  it.each([
+    [
+      "ja",
+      "この場面の本文か未配置ビートが、ほかの場所（別の AI セッション、MCP、ほかの画面）で変更されました。再読み込みすると、本文と未配置ビートの保存していない編集は失われます。編集中の内容を保持すると、保存するときにこの変更を上書きすることがあります。",
+    ],
+    [
+      "en",
+      "The body or an unplaced beat of this scene was changed elsewhere (another AI session, MCP, or another view). Reloading discards your unsaved edits to the body and unplaced beats. Keeping your edits may overwrite this change when they are saved.",
+    ],
+  ])("場面では本文と未配置ビートの文を出す (%s)", async (language, body) => {
+    await i18n.changeLanguage(language);
+    show(external, true);
+    expect(screen.getByText(body)).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("externalWrite.conflictBody"))).toBeNull();
+  });
+
+  it("場面でも、前の画面の保存が通った時の文は変えない", () => {
+    show(retired, true);
+    expect(
+      screen.getByText(i18n.t("externalWrite.retiredSaveBody")),
+    ).toBeInTheDocument();
+  });
 
   it.each([
     [
@@ -215,6 +239,25 @@ describe("ExternalEditConflictBanner の保持の途中の知らせ", () => {
     await press();
     expect(toast.error).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("場面では、取りやめた時の知らせも場面の帯と同じ文にする", async () => {
+    act(() => push());
+    render(
+      <ExternalEditConflictBanner
+        nodeId={documentKey.id}
+        documentKey={documentKey}
+        isScene
+        onKeepMine={keep}
+      />,
+    );
+    setUnseenWriteDelivery(() => async () => push());
+    await press();
+    const text = i18n.t("externalWrite.sceneConflictBody");
+    expect(screen.getByRole("alert")).toHaveTextContent(text);
+    expect(toast.error).toHaveBeenCalledWith(text, {
+      id: "keep-interrupted:snippet:snippet-1",
+    });
   });
 
   it.each(["feed の停止", "作品の切替"])(

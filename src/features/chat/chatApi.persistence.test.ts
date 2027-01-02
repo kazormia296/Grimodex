@@ -64,6 +64,21 @@ vi.mock("@/db/client", async () => {
     );
     CREATE INDEX idx_chat_messages_session
       ON chat_messages(session_id, created_at);
+    CREATE TABLE chat_summaries (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+      summary TEXT NOT NULL,
+      token_count INTEGER,
+      generation INTEGER NOT NULL DEFAULT 1,
+      source_msg_count INTEGER NOT NULL DEFAULT 0,
+      last_msg_id TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE chat_summary_messages (
+      summary_id TEXT NOT NULL REFERENCES chat_summaries(id) ON DELETE CASCADE,
+      message_id TEXT NOT NULL,
+      PRIMARY KEY (summary_id, message_id)
+    );
   `);
 
   sqliteHarness.seedSession = (sessionId) => {
@@ -98,12 +113,35 @@ vi.mock("@/db/client", async () => {
   return { db };
 });
 
-import { addMessage, listMessages } from "./chatApi";
+import { addMessage, addSummary, listMessages, listSummaries } from "./chatApi";
 import { visibleChatRows } from "./chatMessageRows";
 
 describe("Chat message retry persistence with real SQLite", () => {
   beforeAll(() => {
     sqliteHarness.seedSession?.("session-order");
+  });
+
+  it("要約は、時計が戻っても世代の順に読む", async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    for (const [generation, now] of [
+      [1, "2026-07-30T00:00:02.000Z"],
+      [2, "2026-07-30T00:00:01.000Z"],
+      [3, "2026-07-30T00:00:00.000Z"],
+    ] as const) {
+      vi.setSystemTime(new Date(now));
+      await addSummary("session-order", `要約 ${generation}`, ["source"], {
+        generation,
+      });
+    }
+    const summaries = await listSummaries("session-order");
+    expect(summaries.map(({ summary }) => summary)).toEqual([
+      "要約 1",
+      "要約 2",
+      "要約 3",
+    ]);
   });
 
   it("reopens with the original turn order after a delayed older insert", async () => {

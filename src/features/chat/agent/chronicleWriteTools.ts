@@ -3,6 +3,10 @@ import {
   defaultEventCreatePrecision,
   validEventCreateDates,
 } from "@/../electron/shared/chronicleEventDate";
+import {
+  eventUpdateVersion,
+  readEventDetailFirstText,
+} from "@/../electron/shared/agentEventReads";
 import { deleteAuthorityRefusalText } from "@/../electron/shared/agentDeleteRefusalText";
 import { eventUpdateNullError } from "@/../electron/shared/agentWriteNormalization";
 import i18next from "@/lib/i18n";
@@ -94,21 +98,11 @@ function strArray(v: unknown): string[] {
 function optNum(v: unknown): number | null {
   return typeof v === "number" ? v : null;
 }
-/**
- * 出来事の詳細の読みを AI に案内する。全部の欄が渡らなかった詳細は、同じ読みを勧めない。
- * id は AI が渡した値のまま。
- */
 const readDetailFirst = (
   name: string,
   eventId: string,
   loop: AgentToolLoop,
-): ToolReturn =>
-  fail(
-    name,
-    loop.wasDetailCut(eventId)
-      ? `Event '${eventId}' is too long to read in full in this turn: its note and participants cannot be changed and it cannot be deleted here. The author can change participants or delete it in the app; a model with a larger context window can read it in full. Its title, kind and start date can still be changed (if that fails, read list_events again, filtered by this event's kind).`
-      : `Read event '${eventId}' with get_event_detail before changing its note or participants, or deleting it.`,
-  );
+): ToolReturn => fail(name, readEventDetailFirstText(eventId, loop));
 /** ループの中では、版が合わない失敗も詳細の読みへ案内する。 */
 const failEventWrite = (
   name: string,
@@ -119,19 +113,6 @@ const failEventWrite = (
   loop && isVersionConflictError(e)
     ? readDetailFirst(name, eventId, loop)
     : failFrom(name, e);
-
-/** 一覧だけを渡した出来事でも更新できる引数。ほかは詳細の読みが要る。 */
-const LIST_UPDATE_FIELDS = new Set([
-  "eventId",
-  "baseVersion",
-  "title",
-  "kind",
-  "primaryCodexId",
-  "startTime",
-  "startMinute",
-  "startGranularity",
-  "precision",
-]);
 
 /** 現在の project にある出来事なら対象。別 project・存在しない id は見つからない。 */
 async function visibleEventForWrite(eventId: string): Promise<EventRow | null> {
@@ -340,7 +321,7 @@ export async function updateEventTool(
   try {
     const input = {
       eventId,
-      baseVersion: loop?.versionFor(eventId) ?? visibleEvent.version,
+      baseVersion: visibleEvent.version,
       title: params["title"] ? str(params["title"]) : undefined,
       note: params["note"] !== undefined ? str(params["note"]) : undefined,
       kind:
@@ -381,15 +362,17 @@ export async function updateEventTool(
           ? str(params["revealSceneId"])
           : undefined,
     };
-    const needsDetail = Object.entries(input).some(
-      ([field, value]) => value !== undefined && !LIST_UPDATE_FIELDS.has(field),
-    );
-    if (needsDetail && loop) {
-      const fullVersion = loop.fullVersionFor(eventId);
-      if (fullVersion === undefined) {
+    if (loop) {
+      const version = eventUpdateVersion(
+        eventId,
+        input,
+        loop,
+        visibleEvent.version,
+      );
+      if (version === undefined) {
         return readDetailFirst("update_event", eventId, loop);
       }
-      input.baseVersion = fullVersion;
+      input.baseVersion = version;
     }
     const result = await agentUpdateEvent(
       input,

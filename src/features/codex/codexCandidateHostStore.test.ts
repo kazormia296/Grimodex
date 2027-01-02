@@ -37,6 +37,7 @@ function candidate(surface: string): CodexCandidate {
     count: 2,
     firstSceneId: "scene-1",
     context: "",
+    forAi: { surface, lemma: surface, count: 2, context: "" },
   };
 }
 

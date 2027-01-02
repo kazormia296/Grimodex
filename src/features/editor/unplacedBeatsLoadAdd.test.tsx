@@ -28,7 +28,10 @@ import {
 } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import * as mountApi from "@/features/external-mount/api";
 import {
   forgetDiskContents,
@@ -48,6 +51,7 @@ import {
   subscribeAutoSaveUnsavedState,
 } from "@/hooks/useAutoSave";
 import { debugLog } from "@/lib/debugLog";
+import { externalEditConflictArrival } from "@/lib/externalEditConflictRegistry";
 import i18next from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { setAiProviderReady } from "@/test-utils/aiProviderReady";
@@ -68,7 +72,10 @@ import {
   keepBeatsThroughLoad,
 } from "./beat/unplacedBeatLoad";
 import {
+  allowBeatDiscard,
+  isBeatDiscardAllowed,
   type UnplacedBeat,
+  unplacedBeatEditRevision,
   useUnplacedBeatsStore,
 } from "./beat/unplacedBeatsStore";
 import { BeatsHeader } from "./BeatsHeader";
@@ -2029,6 +2036,239 @@ describe.each(["central", "linear"] as const)(
   },
 );
 
+describe.each(modes)(
+  "%s: 読んでいる間に未配置の欄で打った字と、外の変更",
+  (mode) => {
+    const row = (text: string): UnplacedBeat => ({
+      ...saved,
+      content: [{ type: "text", text }],
+    });
+    const outside = [row("outside")];
+    const typeBeat = (text: string) =>
+      act(() =>
+        store().updateBeat(ID, saved.id, { content: row(text).content }),
+      );
+    const bands = () =>
+      screen.queryAllByTestId("external-edit-conflict").length;
+    const writeOutside = () =>
+      db.outsideWrite({ unplacedBeatsDoc: JSON.stringify(outside) });
+    const loaded = () =>
+      waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
+    // 競合が届くたびに替わる。帯が前からある時も、読み直しが帯を出した事を見分ける。
+    const arrival = () =>
+      externalEditConflictArrival(externalDocumentStateKey(key));
+
+    async function open(target: Mode = mode) {
+      const view = render(pane(target));
+      await ready(view.container);
+      return view;
+    }
+
+    function pushBand() {
+      act(() =>
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: key,
+          sceneId: ID,
+          domain: "tree",
+          opType: "node.update",
+          entityId: ID,
+        }),
+      );
+    }
+
+    /** 次の本文の読込みを 1 回だけ失敗させる。 */
+    function failRead() {
+      const inner = window.grimodex!;
+      let failed = false;
+      vi.stubGlobal("grimodex", {
+        ...inner,
+        invoke: async (command: string, args?: Record<string, unknown>) => {
+          const sql = String(args?.sql);
+          if (
+            !failed &&
+            command === "db_execute" &&
+            sql.includes('from "tree_nodes"') &&
+            sql.includes('"content"')
+          ) {
+            failed = true;
+            throw new Error("read failed");
+          }
+          return inner.invoke(command, args);
+        },
+      });
+      return () => waitFor(() => expect(failed).toBe(true));
+    }
+
+    /** 帯が 1 本あり、予約を流しても、打った字も DB の列も置き換わっていない。 */
+    async function expectBothKept(typed: string) {
+      expect(bands()).toBe(1);
+      expect(current()).toEqual([row(typed)]);
+      await flush().catch(() => undefined);
+      expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(outside);
+      expect(current()).toEqual([row(typed)]);
+    }
+
+    // 列の読み直しと、本文の側の読込みは並んで進む。どちらが先に終わっても同じになる事を見る。
+    it.each(["列の読み直し", "本文の側の読込み"])(
+      "%sが先に終わっても、帯を 1 本残し、外の変更も打った字も置き換えない",
+      async (first) => {
+        const view = await open();
+        writeOutside();
+        const read = holdSelect();
+        const spans =
+          first === "列の読み直し" ? holdSelect("authorship_spans") : null;
+        reload();
+        await read.held();
+        typeBeat("typed");
+        const again = spans ? null : holdSelect();
+        await read.release();
+        if (spans) {
+          await spans.held();
+          await waitFor(() => expect(arrival()).toBeDefined());
+          await spans.release();
+        } else {
+          await again!.held();
+          await waitFor(() =>
+            expect(editorIn(view.container).isEditable).toBe(true),
+          );
+          await again!.release();
+        }
+        await loaded();
+        await ready(view.container);
+        await expectBothKept("typed");
+
+        fireEvent.click(screen.getByTestId("external-edit-keep"));
+        await waitFor(() => expect(bands()).toBe(0));
+        await flush();
+        expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([row("typed")]);
+      },
+    );
+
+    it("帯の「再読み込み」を押した後に打った字は残し、あとから出た帯を読込みの終わりに外さない", async () => {
+      const view = await open();
+      writeOutside();
+      typeBeat("before");
+      pushBand();
+      const pressed = arrival();
+      const read = holdSelect();
+      // 中央は、押した後の打鍵を見つけると読込みをやめて今の画面を保つ。Linear は読込みを続けるので、
+      // 列の読み直しが先に終わる順に固定する。
+      const spans = mode === "linear" ? holdSelect("authorship_spans") : null;
+      fireEvent.click(screen.getByTestId("external-edit-reload"));
+      await read.held();
+      typeBeat("after");
+      await read.release();
+      await spans?.held();
+      await waitFor(() => expect(arrival()).not.toBe(pressed));
+      await spans?.release();
+      await loaded();
+      await ready(view.container);
+      await expectBothKept("after");
+    });
+
+    it("列の読み直しが失敗したら、打った字を書く前に帯で選ばせる", async () => {
+      const view = await open();
+      writeOutside();
+      const read = holdSelect();
+      reload();
+      await read.held();
+      typeBeat("typed");
+      const failed = failRead();
+      await read.release();
+      await failed();
+      await loaded();
+      await ready(view.container);
+      await expectBothKept("typed");
+    });
+
+    it("帯の「再読み込み」が失敗したら、打った字を置き換えてよい印を残さない", async () => {
+      await open();
+      typeBeat("typed");
+      pushBand();
+      const failed = failRead();
+      fireEvent.click(screen.getByTestId("external-edit-reload"));
+      await failed();
+      await loaded();
+      expect(current()).toEqual([row("typed")]);
+      expect(isBeatDiscardAllowed(ID)).toBe(false);
+    });
+
+    it("「保持」を選んだら、前に選んだ「再読み込み」の印を残さない", async () => {
+      await open();
+      typeBeat("typed");
+      pushBand();
+      allowBeatDiscard(ID);
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+      await waitFor(() => expect(bands()).toBe(0));
+      expect(isBeatDiscardAllowed(ID)).toBe(false);
+    });
+
+    it("同じ場面のもう 1 つの画面の読込みが先に失敗しても、「再読み込み」を選んだ列に欄が追いつける", async () => {
+      await open();
+      await open(mode === "central" ? "linear" : "central");
+      writeOutside();
+      typeBeat("typed");
+      pushBand();
+      const typed = unplacedBeatEditRevision(current()[0].content);
+      const read = holdSelect();
+      const failed = failRead();
+      fireEvent.click(screen.getAllByTestId("external-edit-reload")[0]);
+      await failed();
+      await read.held();
+      // 失敗した側の読込みが終わるまで待つ。
+      await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+      await read.release();
+      await loaded();
+      expect(current()).toEqual(outside);
+      // 欄は、自分が見た後の順番の内容にだけ追いつく。
+      expect(unplacedBeatEditRevision(current()[0].content)).toBeGreaterThan(
+        typed,
+      );
+    });
+  },
+);
+
+it("central: 前の読込みが失敗した後の読み直しでも、列の読み直しが出した帯を残す", async () => {
+  const view = render(pane("central"));
+  await ready(view.container);
+  const inner = window.grimodex!;
+  vi.stubGlobal("grimodex", {
+    ...inner,
+    invoke: async (command: string, args?: Record<string, unknown>) => {
+      if (
+        command === "db_execute" &&
+        String(args?.sql).includes('from "tree_nodes"')
+      )
+        throw new Error("read failed");
+      return inner.invoke(command, args);
+    },
+  });
+  reload();
+  await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
+  vi.stubGlobal("grimodex", inner);
+  const outside = { ...saved, content: [{ type: "text", text: "outside" }] };
+  db.outsideWrite({ unplacedBeatsDoc: JSON.stringify([outside]) });
+  const read = holdSelect();
+  const spans = holdSelect("authorship_spans");
+  reload();
+  await read.held();
+  const typed = { ...saved, content: [{ type: "text", text: "typed" }] };
+  act(() => store().updateBeat(ID, saved.id, { content: typed.content }));
+  await read.release();
+  // 列の読み直しが先に終わる順に固定する。
+  await spans.held();
+  await waitFor(() =>
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1),
+  );
+  await spans.release();
+  await ready(view.container);
+  await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
+  expect(screen.getAllByTestId("external-edit-conflict")).toHaveLength(1);
+  await flush().catch(() => undefined);
+  expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([outside]);
+  expect(current()).toEqual([typed]);
+});
+
 it("central: ノートの下書きはビートの組がなくても本文だけを戻せる", async () => {
   const note = { ...scene, nodeType: "note" as const };
   useTreeStore.setState({ nodes: [note, other] });
@@ -2267,6 +2507,61 @@ describe("central: 保持の下書きの「戻す」は、読んだ一覧と揃�
     // 読み直した列（[saved]）に組の列（[extra]）を当てる。読み直しの前の置き場（extra を含む）で判定すると、extra は消える。
     expect(current()).toEqual([extra]);
     view.unmount();
+  });
+
+  const textOf = (beat: UnplacedBeat, text: string): UnplacedBeat => ({
+    ...beat,
+    content: [{ type: "text", text }],
+  });
+
+  /** 前の読込みの列 [saved, extra] を置き場に持ったまま開き直し、読んでいる間に extra の欄で打つ。 */
+  async function reopenTyping(outside?: UnplacedBeat[]) {
+    const read = [saved, extra];
+    db.row.unplacedBeatsDoc = JSON.stringify(read);
+    recordUnplacedBeatBasis(ID, db.row.version, beatDocOf(read));
+    store().setBeats(ID, read, "load");
+    retainDraft({
+      readDoc: beatDocOfList(read),
+      list: [textOf(saved, "draft beat"), extra],
+    });
+    if (outside) db.outsideWrite({ unplacedBeatsDoc: JSON.stringify(outside) });
+    const first = holdSelect();
+    const view = render(pane("central"));
+    await first.held();
+    act(() => {
+      store().updateBeat(ID, extra.id, {
+        content: textOf(extra, "typed").content,
+      });
+    });
+    await first.release();
+    return view;
+  }
+
+  it("読んでいる間に未配置の欄で打った字は、下書きに戻しても残る", async () => {
+    const view = await reopenTyping();
+    fireEvent.click(
+      await screen.findByText(i18next.t("sceneLoad.restoreDraft")),
+    );
+    await ready(view.container, "draft");
+    const expected = [textOf(saved, "draft beat"), textOf(extra, "typed")];
+    expect(current()).toEqual(expected);
+    append(editorIn(view.container), "x");
+    await flush();
+    expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(expected);
+  });
+
+  it("読んでいる間に打ち、外の変更もあれば「戻す」を出さず、保存済みを開いても帯を 1 本残す", async () => {
+    const outside = [saved, textOf(extra, "outside")];
+    const view = await reopenTyping(outside);
+    const open = await screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+    expect(screen.queryByText(i18next.t("sceneLoad.restoreDraft"))).toBeNull();
+    fireEvent.click(open);
+    await ready(view.container, "old body");
+    expect(screen.getAllByTestId("external-edit-conflict")).toHaveLength(1);
+    await flush().catch(() => undefined);
+    expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual(outside);
+    expect(current()).toEqual([saved, textOf(extra, "typed")]);
+    expect(exportable()).toContain("draft");
   });
 
   it("読み直しが失敗したら、前の基点が読んだ列と同じでも「戻す」を出さず、保存済みを開く", async () => {

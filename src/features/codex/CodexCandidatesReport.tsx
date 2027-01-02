@@ -15,7 +15,10 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { isLicenseRestrictedError } from "@/features/license/gate";
-import { useCurrentProjectId } from "@/features/project/projectStore";
+import {
+  getCurrentProjectId,
+  useCurrentProjectId,
+} from "@/features/project/projectStore";
 import { useCodexStore } from "./codexStore";
 import { getCodexEntry } from "./api";
 import { announceOwnWrite } from "./announceOwnWrite";
@@ -92,22 +95,31 @@ export function CodexCandidatesReport() {
   const hiddenActiveCount = active.length - visible.length;
 
   // AI 判定 (B2): 表示中の候補を一括で種別分類/別名検出させる。
-  const handleJudge = useCallback(async () => {
-    if (judging || visible.length === 0) return;
-    setJudging(true);
-    try {
-      const result = await judgeCandidates(visible, entries);
-      setJudgments(result);
-    } catch (e) {
-      if (!isLicenseRestrictedError(e)) {
-        toast.error(t("codex.candidates.judgeFailed"), {
-          description: rootCause(e),
+  const handleJudge = useCallback(
+    async (button: HTMLButtonElement) => {
+      if (judging || visible.length === 0) return;
+      setJudging(true);
+      try {
+        const result = await judgeCandidates(visible, entries, {
+          onNoSendableCandidates: () => {
+            if (button.isConnected && getCurrentProjectId() === projectId) {
+              toast.info(t("codex.candidates.judgeNothingToEvaluate"));
+            }
+          },
         });
+        setJudgments(result);
+      } catch (e) {
+        if (!isLicenseRestrictedError(e)) {
+          toast.error(t("codex.candidates.judgeFailed"), {
+            description: rootCause(e),
+          });
+        }
+      } finally {
+        setJudging(false);
       }
-    } finally {
-      setJudging(false);
-    }
-  }, [judging, visible, entries, t]);
+    },
+    [judging, visible, entries, projectId, t],
+  );
 
   // 受理 (新規作成): AI 判定があれば種別/要約を使って作成 (無ければ character 既定)。
   // AI が「別名」と判定していても、このボタンはあえて**新規エントリ**を作る
@@ -351,7 +363,7 @@ export function CodexCandidatesReport() {
             <div className="flex items-center gap-2 border-t border-sky-500/20 px-2 py-1">
               <button
                 type="button"
-                onClick={() => void handleJudge()}
+                onClick={(event) => void handleJudge(event.currentTarget)}
                 disabled={judging || loading}
                 data-testid="codex-candidates-judge"
                 className={`flex items-center gap-1 rounded px-1 py-0.5 text-[10px] font-medium text-sky-700/90 hover:bg-sky-500/20 disabled:opacity-50 dark:text-sky-200 ${FOCUS_RING}`}

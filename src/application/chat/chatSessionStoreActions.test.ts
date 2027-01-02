@@ -83,6 +83,43 @@ it("会話の分岐は参照だけを置き、場面とノートの言及は元�
   });
 });
 
+it("元の行が削除された要約のある会話を開くと、残った行を要約前の表示にする", async () => {
+  const row = (id: string) => ({
+    id,
+    sessionId: "B",
+    role: "user" as const,
+    content: id,
+    isSummarized: 1,
+    createdAt: session("B").createdAt,
+  });
+  const summary = (id: string, generation: number, sourceMsgCount: number) => ({
+    id,
+    sessionId: "B",
+    summary: id,
+    sourceMessageIds: [`row-${id}`],
+    sourceMsgCount,
+    generation,
+    createdAt: session("B").createdAt,
+  });
+  vi.mocked(chatApi.listMessages).mockResolvedValue([
+    row("row-1"),
+    row("row-2"),
+  ]);
+  vi.mocked(chatApi.listSummaries).mockResolvedValue([
+    summary("1", 1, 1),
+    summary("2", 2, 2),
+  ]);
+  await getState().selectSession("B");
+  expect(getState().messages).toMatchObject([
+    { id: "row-1", isSummarized: 1 },
+    { id: "row-2", isSummarized: 0 },
+  ]);
+  expect(getState()).toMatchObject({
+    summaryCount: 1,
+    maxSummaryGeneration: 1,
+  });
+});
+
 it("返事中の会話を止めずに別の会話と場面へ移動できる", async () => {
   await getState().selectSession("B");
   expect(getState().activeSessionId).toBe("B");

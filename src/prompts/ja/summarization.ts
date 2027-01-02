@@ -15,7 +15,9 @@ export function buildSummarizationPromptJa(
   });
 
   const previousBlock = opts?.previousSummary
-    ? `\n\n=== 直前世代の要約 ===\n${opts.previousSummary}\n`
+    ? `\n下の「直前世代の要約」から、まだ有効な内容だけを新しい要約に引き継いでください。` +
+      `決まった設定・名前・題名と、書き終えた場面の出来事は残し、入力メッセージで変わった合意は新しい内容に置き換えてください。\n` +
+      `\n=== 直前世代の要約 ===\n${opts.previousSummary}\n`
     : "";
 
   return (

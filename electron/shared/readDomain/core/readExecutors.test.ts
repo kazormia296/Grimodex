@@ -249,6 +249,101 @@ describe("createReadExecutors", () => {
     ]);
   });
 
+  it.each(["visible", "failed", "absent", "none"])(
+    "場面の三つの道具は本文の項目だけを一括で読み、ノートのルビは落とす (%s)",
+    async (mode) => {
+      const body = (id: string) =>
+        JSON.stringify({
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                ...(mode === "none"
+                  ? []
+                  : [id, "hidden", "foreign", "deleted", id].map((key) => ({
+                      type: "mention",
+                      attrs: { id: key, label: "旧名", kind: "codex" },
+                    }))),
+                { type: "mention", attrs: { id: "other", kind: "scene" } },
+                { type: "text", text: "旅立ち" },
+                { type: "ruby", attrs: { base: "港", annotation: "みなと" } },
+              ],
+            },
+          ],
+        });
+      const visibleCodexNames = vi.fn(async () => {
+        if (mode === "failed") throw new Error("unavailable");
+        return new Map([
+          ["v", "紺"],
+          ["w", "茜"],
+        ]);
+      });
+      const { ctx } = makeCtx({
+        answers: {
+          tree_nodes: [
+            ["a", "場面", "scene", null],
+            ["b", "ノート", "note", "mentioned"],
+          ],
+          plot_threads: [["t", "航路", null]],
+          plot_thread_scene_links: [
+            ["a", "develop", null, "a0"],
+            ["b", "develop", null, "a1"],
+          ],
+        },
+        readSceneBody: async () => body("v"),
+        readSceneBodies: async () =>
+          new Map([
+            ["a", body("v")],
+            ["b", body("w")],
+          ]),
+      });
+      const port = mode === "absent" ? undefined : visibleCodexNames;
+      const tools = createReadExecutors({ ...ctx, visibleCodexNames: port });
+      const scene = `${mode === "visible" ? "@紺@紺" : ""}旅立ち港`;
+      const note = `${mode === "visible" ? "@茜@茜" : ""}旅立ち`;
+      const ids = ["v", "hidden", "foreign", "deleted"];
+      const checkReads = (expected: string[]) => {
+        if (mode === "none" || !port) {
+          expect(visibleCodexNames).not.toHaveBeenCalled();
+        } else {
+          expect.soft(port).toHaveBeenCalledExactlyOnceWith("p1", expected);
+        }
+        visibleCodexNames.mockClear();
+      };
+      expect.soft((await tools.get_scene({ id: "a" })).content).toEqual({
+        id: "a",
+        title: "場面",
+        content: `${scene}\n`,
+      });
+      checkReads(ids);
+      expect
+        .soft((await tools.get_thread_scenes({ threadId: "t" })).content)
+        .toMatchObject({
+          scenes: [{ excerpt: `${scene}\n` }, { excerpt: `${note}\n` }],
+        });
+      checkReads([...ids, "w"]);
+      const search = makeCtx({
+        fts: async () => ["b", "a"].map((id) => ({ id, sourceType: "scene" })),
+        answers: {
+          tree_nodes: [
+            ["a", "甲", body("v")],
+            ["b", "乙", body("w")],
+          ],
+        },
+      });
+      const result = await createReadExecutors({
+        ...search.ctx,
+        visibleCodexNames: port,
+      }).search_scenes({ query: "旅立ち" });
+      expect(result.content).toEqual([
+        { id: "b", title: "乙", excerpt: `${note}港` },
+        { id: "a", title: "甲", excerpt: scene },
+      ]);
+      checkReads(["w", "hidden", "foreign", "deleted", "v"]);
+    },
+  );
+
   it("get_thread_scenes は AI に見せる節点だけ本文と題を読む", async () => {
     const ruby = (base: string) =>
       JSON.stringify({

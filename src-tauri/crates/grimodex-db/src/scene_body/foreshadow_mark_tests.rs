@@ -10,15 +10,15 @@ use super::{
 };
 use crate::Database;
 
-fn run(db: &Database, sql: &str) {
+pub(super) fn run(db: &Database, sql: &str) {
     db.execute(sql, &[], "run").expect(sql);
 }
 
-fn rows(db: &Database, sql: &str) -> Vec<serde_json::Map<String, Value>> {
+pub(super) fn rows(db: &Database, sql: &str) -> Vec<serde_json::Map<String, Value>> {
     db.execute(sql, &[], "all").expect(sql)
 }
 
-fn setup(id: &str, foreshadow: &str, from: i64) -> SceneForeshadowSetupInput {
+pub(super) fn setup(id: &str, foreshadow: &str, from: i64) -> SceneForeshadowSetupInput {
     SceneForeshadowSetupInput {
         id: id.into(),
         foreshadow_id: foreshadow.into(),
@@ -28,7 +28,11 @@ fn setup(id: &str, foreshadow: &str, from: i64) -> SceneForeshadowSetupInput {
     }
 }
 
-fn payoff(foreshadow: &str, version: Option<i64>, from: i64) -> SceneForeshadowPayoffInput {
+pub(super) fn payoff(
+    foreshadow: &str,
+    version: Option<i64>,
+    from: i64,
+) -> SceneForeshadowPayoffInput {
     SceneForeshadowPayoffInput {
         foreshadow_id: foreshadow.into(),
         base_version: version,
@@ -38,7 +42,7 @@ fn payoff(foreshadow: &str, version: Option<i64>, from: i64) -> SceneForeshadowP
 }
 
 /// A payload that carries only foreshadow marks and no cached tokens.
-fn marks(
+pub(super) fn marks(
     setups: Vec<SceneForeshadowSetupInput>,
     payoffs: Vec<SceneForeshadowPayoffInput>,
 ) -> SaveSceneBodyBundlePayload {
@@ -49,7 +53,7 @@ fn marks(
     input
 }
 
-fn root(db: &Database, id: &str) -> serde_json::Map<String, Value> {
+pub(super) fn root(db: &Database, id: &str) -> serde_json::Map<String, Value> {
     rows(
         db,
         &format!(
@@ -60,7 +64,7 @@ fn root(db: &Database, id: &str) -> serde_json::Map<String, Value> {
     .remove(0)
 }
 
-fn setup_row(db: &Database, id: &str) -> serde_json::Map<String, Value> {
+pub(super) fn setup_row(db: &Database, id: &str) -> serde_json::Map<String, Value> {
     rows(
         db,
         &format!(
@@ -219,6 +223,19 @@ fn a_split_payoff_keeps_the_last_range_without_churn() {
 }
 
 #[test]
+fn a_split_setup_keeps_the_last_range_without_churn() {
+    let db = test_db();
+    let split = || marks(vec![setup("key", "f2", 6), setup("key", "f2", 11)], vec![]);
+
+    save_scene_body_bundle(&db, split()).expect("split setup");
+    save_scene_body_bundle(&db, split()).expect("save it again");
+
+    assert_eq!(setup_row(&db, "key")["from_pos"], 11);
+    assert_eq!(root(&db, "f2")["version"], 1);
+    assert_eq!(announced(&db, "f2").len(), 1);
+}
+
+#[test]
 fn a_position_held_by_another_row_does_not_refuse_the_save() {
     let db = test_db();
     // The seeded row of f1 sits at 0..1; a second one sits right after it.
@@ -328,7 +345,7 @@ fn setup_marks_on_open(db: &Database) -> Vec<(i64, i64)> {
 }
 
 /// The before and after digests of every announced change of one foreshadow.
-fn announced(db: &Database, foreshadow: &str) -> Vec<(Value, Value)> {
+pub(super) fn announced(db: &Database, foreshadow: &str) -> Vec<(Value, Value)> {
     rows(
         db,
         &format!(

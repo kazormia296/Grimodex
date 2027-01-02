@@ -22,6 +22,7 @@ import {
 
 export interface OmittedSources {
   codex: Set<string>;
+  manualOnly: Set<string>;
   notes: Set<string>;
 }
 
@@ -31,6 +32,7 @@ export interface SendSources<T> {
   sceneId?: string | null;
   checkChatCodex?: (
     snapshot: Awaited<ReturnType<typeof readChatCodexVisibility>>,
+    manualOnly: Set<string>,
   ) => ReadonlySet<string>;
   codexIds: readonly string[];
   explicitCodexIds?: ReadonlySet<string>;
@@ -42,14 +44,14 @@ export interface SendSources<T> {
 }
 
 export function announceSendExclusions(
-  { codex, notes }: OmittedSources,
+  { codex, manualOnly, notes }: OmittedSources,
   focusId?: string,
 ) {
   toast.warning(
-    focusId && codex.has(focusId)
+    focusId && (codex.has(focusId) || manualOnly.has(focusId))
       ? i18next.t("chat.context.layer.FOCUS")
       : i18next.t("chat.context.decisionSummary", {
-          count: codex.size + notes.size,
+          count: codex.size + manualOnly.size + notes.size,
         }),
     { description: i18next.t("chat.context.decisionExcluded") },
   );
@@ -73,9 +75,12 @@ export async function checkSendExclusions<T>(
       ));
   if (stamp === null || (current && !current()))
     throw new AiVisibilityUnconfirmedError();
+  const { checkChatCodex } = sources;
   const [codex, rows] = await Promise.all([
-    sources.checkChatCodex && ids.length
-      ? readChatCodexVisibility(projectId, ids).then(sources.checkChatCodex)
+    checkChatCodex && ids.length
+      ? readChatCodexVisibility(projectId, ids).then((snapshot) =>
+          checkChatCodex(snapshot, omitted.manualOnly),
+        )
       : visibleCodexForAi(ids, { projectId, sceneId, requireConfirmed: true }),
     notes.length ? listNodes(projectId).catch(() => []) : [],
   ]);
@@ -85,7 +90,10 @@ export async function checkSendExclusions<T>(
     for (const id of ids) if (!allowed.has(id)) omitted.codex.add(id);
     if (summaries) assertSummarySources(summaries, codex, omitted.codex);
   } else {
-    for (const id of codex) omitted.codex.add(id);
+    for (const id of codex) {
+      omitted.manualOnly.delete(id);
+      omitted.codex.add(id);
+    }
   }
   if (!sources.notes || !notes.length) return unchanged;
   const saved = new Map(rows.map((row) => [row.id, row]));

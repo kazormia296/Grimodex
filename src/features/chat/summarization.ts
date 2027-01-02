@@ -4,14 +4,20 @@ import type { ChatSummary } from "./chatTypes";
 import type { ThinkingParams } from "./agent/modelLimits";
 import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { countTokens } from "./contextBuilder";
-import { buildHandoffMetaComment } from "./conversationHistory";
+import {
+  buildHandoffMetaComment,
+  summariesToSend,
+  summaryBody,
+} from "./conversationHistory";
 import { stripToolProtocol } from "./toolProtocol";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import { classifyStreamEnd } from "@/../electron/shared/chatStreamEnd";
 
 export {
   shouldSummarize,
   selectSummarizationCandidates,
   computeL5UsedTokens,
+  summariesToSend,
   classifyMessagesForL5,
   isTier2Anchor,
   countTurns,
@@ -73,25 +79,42 @@ export async function runSummarization(
     tokensIn: result.inputTokens,
     tokensOut: result.outputTokens,
   });
-  const trimmed = result.text.trim();
+  // 注釈は下で付け直す。モデルが書いた注釈は、前の要約の写しの事がある。
+  const body = summaryBody(result.text);
+  if (!body) throw new Error("summarization returned no text");
   const meta = buildHandoffMetaComment({
     generation: opts.generation,
     sourceMsgCount: opts.sourceMsgCount,
     lastMsgId: opts.lastMsgId,
     generatedAt: new Date().toISOString(),
+    cut:
+      result.stopReason !== undefined &&
+      classifyStreamEnd(result.stopReason) === "abnormal",
   });
-  return trimmed.startsWith("<!-- gen=") ? trimmed : `${meta}\n\n${trimmed}`;
+  return `${meta}\n\n${body}`;
 }
 
 export function estimateSummaryTokenCount(summaryText: string): number {
   return countTokens(summaryText);
 }
 
+/**
+ * 次の要約の入力に入れる、今までの要約。送信に並べている要約を全部渡す。道具の記法は、
+ * 閉じていない物が後ろの要約まで消さないように、1 つずつ除き、除けない書きかけは全角にする。
+ */
 export function getPreviousSummaryText(
   summaries: ChatSummary[],
 ): string | undefined {
-  if (summaries.length === 0) return undefined;
-  return summaries[summaries.length - 1].summary;
+  return (
+    summariesToSend(summaries)
+      .map(({ summary }) =>
+        stripToolProtocol(summary).replace(
+          /<(?=\/?tool_(?:call|response))/gi,
+          "＜",
+        ),
+      )
+      .join("\n\n") || undefined
+  );
 }
 
 export function getMaxSummaryGeneration(summaries: ChatSummary[]): number {

@@ -730,7 +730,7 @@ export async function persistSceneBody(
           markEnd("editor.coreSave.upsertBeatPovOverrides");
         }
       }
-      publishAuthoritativeForeshadowRows(foreshadowRows);
+      publishAuthoritativeForeshadowRows(foreshadowRows, true);
       return { ...previews, foreshadowRows };
     });
   const documentIdentity: TimelapseDocumentIdentity =

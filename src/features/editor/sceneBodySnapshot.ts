@@ -230,13 +230,24 @@ export function deriveSceneBodySnapshot(
           }
           foreshadowBaseVersions[foreshadowId] = baseVersion;
         }
-        foreshadowSetups.push({
-          id,
-          foreshadowId,
-          ...(baseVersion !== undefined && { baseVersion }),
-          fromPos: pos,
-          toPos,
-        });
+        // 太字などで分かれた印は、続いていれば 1 つの範囲にする。
+        const previous = foreshadowSetups.at(-1);
+        if (
+          previous?.id === id &&
+          previous.foreshadowId === foreshadowId &&
+          previous.baseVersion === baseVersion &&
+          previous.toPos === pos
+        ) {
+          previous.toPos = toPos;
+        } else {
+          foreshadowSetups.push({
+            id,
+            foreshadowId,
+            ...(baseVersion !== undefined && { baseVersion }),
+            fromPos: pos,
+            toPos,
+          });
+        }
       }
     }
 

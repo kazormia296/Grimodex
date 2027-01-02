@@ -69,6 +69,8 @@ import {
   getLatestRevisionContent,
 } from "@/features/revision/api";
 import {
+  allowBeatDiscard,
+  revokeBeatDiscard,
   isUnplacedBeatListReplacedSince,
   unplacedBeatEditRevision,
   unplacedBeatListMark,
@@ -1423,6 +1425,8 @@ export function useEditorPaneSave({
       throw new Error("The editor document is not loaded");
     }
     cancelRequestedReload(documentKeyFromBinding(snapshot.binding));
+    if (snapshot.binding.kind === "tree")
+      revokeBeatDiscard(snapshot.binding.id);
     const held = holdConflict(documentKeyFromBinding(snapshot.binding));
 
     let persistedBinding = snapshot.binding;
@@ -1628,7 +1632,11 @@ export function useEditorPaneSave({
   ]);
 
   // 予約を取り消すのは、押した後の打鍵を照合して本文を入れ替える時だけ。
-  const handleReloadExternalEdit = pause;
+  const handleReloadExternalEdit = useCallback(() => {
+    const key = loadedDocumentKeyRef.current;
+    if (key?.kind === "tree") allowBeatDiscard(key.id);
+    return pause();
+  }, [loadedDocumentKeyRef, pause]);
 
   return {
     prepareSave,

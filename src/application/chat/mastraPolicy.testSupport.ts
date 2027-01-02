@@ -127,7 +127,7 @@ export function prepare(
     id: `summary-${id}`,
     sessionId: id,
     summary: "previous",
-    sourceMessageIds: [],
+    sourceMessageIds: ["source"],
     generation: 3,
     sourceMsgCount: 1,
     createdAt,
@@ -141,7 +141,9 @@ export function prepare(
   const toastError = vi.spyOn(toast, "error").mockReturnValue("test");
   vi.spyOn(chatApi, "getSessionForProject").mockResolvedValue(session);
   const list = vi.spyOn(chatApi, "listSummaries").mockResolvedValue([summary]);
-  vi.spyOn(chatApi, "getSummaryGeneration").mockResolvedValue(4);
+  vi.spyOn(chatApi, "listMessages").mockResolvedValue(
+    useChatStore.getState().messages,
+  );
   vi.spyOn(chatApi, "addSummary").mockResolvedValue({
     ...summary,
     id: `next-${id}`,

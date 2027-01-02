@@ -16,7 +16,9 @@ import {
   requestedSessionListScopeKey,
   type SessionListLoadAuthority,
 } from "./chatSessionAuthority";
-import { trackDeletionsDuringLoad } from "./chatPersistenceStoreActions";
+import { trackDeletionsDuringLoad } from "./chatPendingEditDeletion";
+import { restoreSummarizedRows } from "./chatSummaryRestore";
+import { splitStaleSummaries } from "@/features/chat/conversationHistory";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
@@ -467,11 +469,15 @@ export function createChatSessionStoreActions(
           ) {
             throw new Error("chat session scope mismatch");
           }
-          const [messages, summaries] = await Promise.all([
+          const [saved, savedSummaries] = await Promise.all([
             repository.listMessages(sessionId),
             repository.listSummaries(sessionId),
           ]);
           if (!isCurrent()) return;
+          // 元の行が削除された要約は使わず、残った行を要約前の表示にする。
+          const usable = splitStaleSummaries(savedSummaries);
+          const { kept: summaries } = usable;
+          const messages = restoreSummarizedRows(saved, usable, saved);
           const rows =
             turn?.request.projectId === projectId &&
             turn.sessionId === sessionId &&

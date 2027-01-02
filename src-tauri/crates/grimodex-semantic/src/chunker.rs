@@ -95,11 +95,17 @@ const SPEECH_VERBS: &[&str] = &[
 /// `generatedProseBlock` 等は中に paragraph を持つので、その paragraph は取り込む。
 pub fn extract_paragraph_texts(doc: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    collect_paragraphs(doc, &mut out);
+    collect_paragraphs(doc, &mut out, false);
     out
 }
 
-fn collect_paragraphs(node: &Value, out: &mut Vec<String>) {
+pub(crate) fn extract_candidate_ai_text(doc: &Value) -> String {
+    let mut out = Vec::new();
+    collect_paragraphs(doc, &mut out, true);
+    out.join("\n")
+}
+
+fn collect_paragraphs(node: &Value, out: &mut Vec<String>, for_ai: bool) {
     let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if node_type == "sceneBeat" {
         // Beat はプロンプト。本文としてはカウントしない。
@@ -109,7 +115,7 @@ fn collect_paragraphs(node: &Value, out: &mut Vec<String>) {
         let mut buf = String::new();
         if let Some(content) = node.get("content").and_then(|v| v.as_array()) {
             for child in content {
-                extract_inline_text(child, &mut buf);
+                extract_inline_text(child, &mut buf, for_ai);
             }
         }
         out.push(buf);
@@ -118,7 +124,7 @@ fn collect_paragraphs(node: &Value, out: &mut Vec<String>) {
     // それ以外 (doc / generatedProseBlock / 未知 block) は中の paragraph を探しに降りる
     if let Some(content) = node.get("content").and_then(|v| v.as_array()) {
         for child in content {
-            collect_paragraphs(child, out);
+            collect_paragraphs(child, out, for_ai);
         }
     }
 }
@@ -130,7 +136,7 @@ fn collect_paragraphs(node: &Value, out: &mut Vec<String>) {
 /// (読み `annotation` は本文に入れない)、`mention` は `@` + `label` (無ければ `id`)、
 /// `image` は U+FFFC。block の扱い (paragraph だけを本文とし、sceneBeat・codeBlock・
 /// heading 等を拾わない) は canonical と違い、意味検索の本文の定義として維持する。
-fn extract_inline_text(node: &Value, buf: &mut String) {
+fn extract_inline_text(node: &Value, buf: &mut String, for_ai: bool) {
     let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let attr = |name: &str| {
         node.get("attrs")
@@ -149,6 +155,8 @@ fn extract_inline_text(node: &Value, buf: &mut String) {
                 push_normalized(buf, base);
             }
         }
+        // 文は続けたまま、前後の語を区切る。
+        "mention" if for_ai && attr("kind") != Some("scene") => buf.push('\u{3000}'),
         "mention" => {
             buf.push('@');
             push_normalized(
@@ -161,7 +169,7 @@ fn extract_inline_text(node: &Value, buf: &mut String) {
             // mark wrapper や未知 inline は中身を再帰
             if let Some(content) = node.get("content").and_then(|v| v.as_array()) {
                 for child in content {
-                    extract_inline_text(child, buf);
+                    extract_inline_text(child, buf, for_ai);
                 }
             }
         }

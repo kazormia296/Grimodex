@@ -274,8 +274,23 @@ fn search_finds_hits_beyond_the_first_candidate_page() {
     assert_eq!(found, hit_ids, "{hits}");
 }
 
+/// サーバーの CPU 時間（utime + stime）を ms で返す。clock tick は 100 Hz（Linux の既定）。
+fn server_cpu_ms(pid: u32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    // 名前の括弧の後から数える。state が先頭で、utime と stime は 14・15 番目。
+    let fields: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    let utime: u64 = fields[11].parse().unwrap();
+    let stime: u64 = fields[12].parse().unwrap();
+    (utime + stime) * 10
+}
+
 #[test]
-#[ignore = "manual timing: 2,000 entries of about 10,000 characters each"]
+#[ignore = "manual timing: 2,000 entries of about 10,000 characters each; measures the server's CPU time"]
 fn search_over_2000_long_entries_stays_under_one_second() {
     let w = Work::new();
     let mut c = w.start();
@@ -288,12 +303,54 @@ fn search_over_2000_long_entries_stays_under_one_second() {
     }
     // paragraph は索引の経路、AI は LIKE の経路。どちらも全件が候補になり、本文で外れる。
     for term in ["paragraph", "AI"] {
+        let cpu_before = server_cpu_ms(c.child.id());
         let started = std::time::Instant::now();
         let hits = c.ok("search_project", json!({"scope":"codex","query":term}));
-        let elapsed = started.elapsed();
-        eprintln!("{term} over 2000 entries: {elapsed:?}, hits {hits}");
+        let wall = started.elapsed();
+        let cpu = server_cpu_ms(c.child.id()) - cpu_before;
+        eprintln!("{term} over 2000 entries: server cpu {cpu} ms, wall {wall:?}, hits {hits}");
         assert!(hits.as_array().unwrap().is_empty(), "{term}: {hits}");
-        assert!(elapsed.as_secs_f64() < 1.0, "{term}: {elapsed:?}");
+        // 上限は release の組み立てで測る時だけ。debug は数倍遅く、上限の対象ではない。
+        if !cfg!(debug_assertions) {
+            assert!(cpu < 1_000, "{term}: server cpu {cpu} ms");
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual timing: works of 50 and 20,000 entries side by side; measures the server's CPU time"]
+fn search_in_works_of_very_different_sizes_stays_under_one_second() {
+    let w = Work::new();
+    let text = "普通の文、".repeat(200);
+    let body = json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":text}]}]});
+    w.db()
+        .execute_batch(
+            "INSERT INTO projects(id,title,ai_policy)
+             SELECT 'p2','p2',ai_policy FROM projects WHERE id = 'p1'",
+        )
+        .unwrap();
+    // 探す作品の項目を、ほかの作品の項目の間に散らす。
+    w.db()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20050)
+             INSERT INTO codex_entries(id, project_id, type, name, content)
+             SELECT 'e' || i, CASE WHEN i % 401 = 0 THEN 'p1' ELSE 'p2' END, 'character', 'Entry' || i, ?1 FROM n",
+            [body.to_string()],
+        )
+        .unwrap();
+    // 1 回は測れる最小の 10 ms より短い事があるので、くり返した合計を見る。
+    for (project, query, searches) in [("p1", "AI", 100), ("p2", "AI", 5), ("p2", "普通", 5)] {
+        let mut c = w.start_project(project);
+        let cpu_before = server_cpu_ms(c.child.id());
+        for _ in 0..searches {
+            let hits = c.ok("search_project", json!({"scope":"codex","query":query}));
+            assert_eq!(hits.as_array().unwrap().is_empty(), query == "AI", "{hits}");
+        }
+        let cpu = server_cpu_ms(c.child.id()) - cpu_before;
+        eprintln!("{project} {query}: server cpu {cpu} ms for {searches} searches");
+        if !cfg!(debug_assertions) {
+            assert!(cpu < 1_000, "{project} {query}: server cpu {cpu} ms");
+        }
     }
 }
 
