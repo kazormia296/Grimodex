@@ -1240,25 +1240,45 @@ fn results_are_counts_only() {
 
 /// D-11 (a): on an unrestricted profile the typed writers leave the same rows
 /// as the renderer's current generic SQL (the timestamp of the rename aside).
+/// Deleting the source of a summary also discards that summary.
 #[test]
 fn typed_writers_match_the_current_generic_sql_results() {
     type Generic = fn(&Database);
     type Typed = fn(&Database);
-    let cases: [(&str, Generic, Typed); 6] = [
+    fn generic_delete(db: &Database, ids: &[&str]) {
+        for id in ids {
+            db.execute_renderer(
+                "DELETE FROM chat_messages WHERE id = ?",
+                &[Value::from(*id)],
+                "run",
+            )
+            .expect("generic delete");
+        }
+    }
+    let cases: [(&str, Generic, Typed); 7] = [
         (
+            // m2 is the source of summary-1, so the typed deletion discards it too.
             "deleteMessage",
             |db| {
-                for id in ["m1", "m2"] {
-                    db.execute_renderer(
-                        "DELETE FROM chat_messages WHERE id = ?",
-                        &[Value::from(id)],
-                        "run",
-                    )
-                    .expect("generic delete");
-                }
+                generic_delete(db, &["m1", "m2"]);
+                db.execute_renderer(
+                    "DELETE FROM chat_summaries WHERE id = ?",
+                    &[Value::from("summary-1")],
+                    "run",
+                )
+                .expect("generic summary delete");
             },
             |db| {
                 delete_messages(db, delete_request("s1", &["m1", "m2"])).expect("typed delete");
+            },
+        ),
+        (
+            // Neither row is a source of summary-1, which stays.
+            "deleteMessage (outside the summary)",
+            |db| generic_delete(db, &["m1", "m3"]),
+            |db| {
+                delete_messages(db, delete_request("s1", &["m1", "m3"])).expect("typed delete");
+                assert_eq!(count(db, "SELECT count(*) FROM chat_summaries"), 1);
             },
         ),
         (

@@ -310,7 +310,8 @@ export class NativeMemoryStorage extends MemoryStorage {
     private readonly assertMessagesCanBeSaved?: () => void,
     private readonly turnHistory?: {
       readonly threadId: string;
-      readonly onUnavailable: () => void;
+      /** `null` の回は、昔の行を読まない（履歴は画面が渡す）。 */
+      readonly onUnavailable: (() => void) | null;
     },
     private readonly providerIdsBySdkId?: Map<string, string>,
     private readonly getSaveRun?: () =>
@@ -425,6 +426,15 @@ export class NativeMemoryStorage extends MemoryStorage {
       orderBy?.direction === "DESC" &&
       typeof perPage === "number"
     ) {
+      const { onUnavailable } = this.turnHistory;
+      if (!onUnavailable)
+        return {
+          messages: [],
+          total: 0,
+          page: page ?? 0,
+          perPage,
+          hasMore: false,
+        };
       const { historyUnavailable, ...result } = this.decodeMessages<
         Page & { historyUnavailable?: true }
       >(
@@ -437,7 +447,7 @@ export class NativeMemoryStorage extends MemoryStorage {
           perPage,
         }),
       );
-      if (historyUnavailable === true) this.turnHistory.onUnavailable();
+      if (historyUnavailable === true) onUnavailable();
       return result;
     }
     return this.decodeMessages<

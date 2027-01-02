@@ -557,6 +557,16 @@ impl Database {
                 "discarded run cleanup deferred"
             );
         }
+        if let Err(error) = self.try_discard_stale_summaries() {
+            tracing::warn!(
+                reason = crate::agent_runs::cleanup_failure_kind(&error),
+                "stale chat summary cleanup deferred"
+            );
+        }
+    }
+
+    fn try_discard_stale_summaries(&self) -> anyhow::Result<()> {
+        crate::chat_observations::discard_stale_summaries(&mut *self.lock_conn()?)
     }
 
     fn try_retry_discarded_messages(&self) -> anyhow::Result<()> {

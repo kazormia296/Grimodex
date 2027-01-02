@@ -1920,19 +1920,42 @@ describe("Mastra memory adapters against the real Native addon", () => {
     const inputs = ["A", "B"].map((id) => ({ id, chapter: "fixture" }));
     const requests: AgentWireArgs[] = [];
     let execution = 0;
-    const run = (content: string, ...calls: typeof inputs) =>
+    const summaryRole = {
+      admittedAtTurnStart: true,
+      route,
+      audit: fixtureAudit(projectId, "summary"),
+      send: async () => {
+        throw new Error("unexpected summary call");
+      },
+      assertSendAllowed: () => undefined,
+    };
+    const runWith = (
+      {
+        history = [],
+        memory = {},
+      }: {
+        history?: MastraAgentTurnInput["messages"];
+        /** 記憶の無い回は null。 */
+        memory?: Partial<NonNullable<MastraAgentTurnInput["memory"]>> | null;
+      },
+      content: string,
+      ...calls: typeof inputs
+    ) =>
       owner.withTurn(
         () => {},
         (scoped) =>
           createMastraAgentRuntime().runTurn({
-            memory: {
-              backend: scoped,
-              projectId,
-              chatSessionId: threadId,
-              getSaveRun: () => key,
-            },
+            ...(memory && {
+              memory: {
+                backend: scoped,
+                projectId,
+                chatSessionId: threadId,
+                getSaveRun: () => key,
+                ...memory,
+              },
+            }),
             instructions: "system",
-            messages: [{ role: "user", content }],
+            messages: [...history, { role: "user", content }],
             route,
             systemCacheSegments: null,
             systemVolatileTail: null,
@@ -1968,6 +1991,21 @@ describe("Mastra memory adapters against the real Native addon", () => {
             },
           }),
       );
+    /** 要約が働く回。昔の発言は DB の行から送る。 */
+    const run = (content: string, ...calls: typeof inputs) =>
+      runWith(
+        {
+          memory: {
+            summary: {
+              language: "ja",
+              observer: summaryRole,
+              reflector: summaryRole,
+            },
+          },
+        },
+        content,
+        ...calls,
+      );
     const read = () =>
       storage.listMessages({ threadId, resourceId, perPage: false });
     const expected = inputs.map((args, index) => ({
@@ -1978,8 +2016,138 @@ describe("Mastra memory adapters against the real Native addon", () => {
         .update(JSON.stringify(`R${index + 1}`))
         .digest("hex")}`,
     }));
-    return { run, inputs, requests, read, expected, tool };
+    return {
+      run,
+      runWith,
+      inputs,
+      requests,
+      read,
+      expected,
+      tool,
+      storage,
+      resourceId,
+    };
   }
+
+  /** 記憶の無い回は、続いた AI の発言を SDK が 1 件につなぐ。画面の履歴は、そのままの区切りで送る。 */
+  const joinAssistant = (messages: AgentWireArgs["messages"]) =>
+    messages.reduce<AgentWireArgs["messages"]>((joined, message) => {
+      const last = joined.at(-1);
+      if (last?.role !== "assistant" || message.role !== "assistant")
+        return [...joined, message];
+      return [
+        ...joined.slice(0, -1),
+        { ...message, content: `${last.content}\n${message.content}` },
+      ];
+    }, []);
+  const talk = (count: number): MastraAgentTurnInput["messages"] =>
+    Array.from({ length: count }, (_, i) => ({
+      role: i % 2 ? ("assistant" as const) : ("user" as const),
+      content: `${i % 2 ? "返答" : "発言"}${i}`,
+    }));
+  it.each([
+    ["無し", []],
+    ["短い", talk(4)],
+    ["10 件を超える", talk(40)],
+    [
+      "同じ文と、返答の無い発言",
+      [
+        { role: "user", content: "続けて" },
+        { role: "user", content: "続けて" },
+        { role: "assistant", content: "はい" },
+        { role: "user", content: "次の依頼" },
+      ],
+    ],
+    [
+      "空の発言を含む",
+      [
+        { role: "user", content: "" },
+        { role: "assistant", content: "前の返答" },
+        { role: "user", content: " \n" },
+        { role: "user", content: "発言" },
+        { role: "assistant", content: "返答" },
+      ],
+    ],
+    [
+      "AI の発言から始まり、AI の発言が続く",
+      [
+        { role: "assistant", content: "ここまでの要約" },
+        { role: "assistant", content: "前の返答" },
+        { role: "user", content: "発言" },
+        { role: "assistant", content: "返答" },
+      ],
+    ],
+  ] as [string, MastraAgentTurnInput["messages"]][])(
+    "要約が働かない回は、画面の履歴を記憶の無い回と同じ順で送り、今回だけを保存する（履歴：%s）",
+    async (_, history) => {
+      const sent: AgentWireArgs["messages"][][] = [];
+      for (const memory of [null, { authorWorkingMemoryEnabled: false }]) {
+        const f = await reuseTurnFixture();
+        // 前の回の行は DB にもある。画面の履歴に無い行は送らない。
+        await f.runWith({}, "DB だけの発言", f.inputs[0]!);
+        const before = (await f.read()).messages;
+        expect(before).toHaveLength(2);
+        f.requests.length = 0;
+        await f.runWith({ history, memory }, "続けて", ...f.inputs);
+        sent.push(f.requests.map(({ messages }) => messages));
+        const { messages } = await f.read();
+        expect(messages.slice(0, 2)).toEqual(before);
+        expect(
+          messages.slice(2).map(({ role, content }) => [role, content.content]),
+        ).toEqual(
+          memory
+            ? [
+                ["user", "続けて"],
+                ["assistant", "done"],
+              ]
+            : [],
+        );
+      }
+      const [without, withMemory] = sent;
+      const shown = history.filter(
+        ({ role, content }) => role !== "user" || content.trim(),
+      );
+      expect(withMemory).toHaveLength(3);
+      expect(withMemory!.map(joinAssistant)).toEqual(without);
+      for (const [i, messages] of withMemory!.entries()) {
+        expect(messages.slice(0, shown.length + 2)).toEqual([
+          { role: "system", content: "system" },
+          ...shown,
+          { role: "user", content: "続けて" },
+        ]);
+        // この回の道具の往復は、今回の発言の後に並ぶ。
+        expect(
+          messages.slice(shown.length + 2).map(({ role }) => role),
+        ).toEqual(
+          Array.from({ length: i }, () => ["assistant", "tool_result"]).flat(),
+        );
+      }
+    },
+  );
+
+  it("要約が働かない回も、作者の好みを system に 1 度だけ入れる", async () => {
+    const f = await reuseTurnFixture();
+    const preference = "短い段落で書く。";
+    await f.storage.updateResource({
+      resourceId: f.resourceId,
+      workingMemory: preference,
+    });
+    const history = talk(12);
+    await f.runWith(
+      { history, memory: { authorWorkingMemoryEnabled: true } },
+      "今回",
+      f.inputs[0]!,
+    );
+    expect(f.requests).toHaveLength(2);
+    for (const { messages } of f.requests) {
+      expect(messages.filter(({ role }) => role === "system")).toHaveLength(1);
+      expect(messages[0]!.content.split(preference)).toHaveLength(2);
+      expect(messages.slice(1, 14)).toEqual([
+        ...history,
+        { role: "user", content: "今回" },
+      ]);
+    }
+  });
 
   it("keeps X from separate turns paired on the second send and in SQLite", async () => {
     const { run, inputs, requests, read, expected, tool } =
@@ -2058,7 +2226,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
     expect(JSON.stringify([messages, requests])).not.toContain("u2c_");
   });
 
-  it("reloads only the bound session across two runTurn calls through the closed-M journey seam", async () => {
+  it("sends the supplied conversation and saves each turn in its bound session", async () => {
     const ws = await openSampleWorkspace();
     const memoryOwner = new MemoryRuntimeOwner(ws.backend);
     const { createMastraAgentRuntime } =
@@ -2103,9 +2271,10 @@ describe("Mastra memory adapters against the real Native addon", () => {
       reply: string,
       signal = new AbortController().signal,
       onHistoryUnavailable?: () => void,
+      agentOff?: true,
     ) {
-      // A fresh runtime for each call makes SQLite the only source of earlier turns.
       const input: MastraAgentTurnInput = {
+        ...(agentOff && { agentOff }),
         instructions: system.content,
         messages,
         route: {
@@ -2154,7 +2323,6 @@ describe("Mastra memory adapters against the real Native addon", () => {
       );
     }
     await run(ws.projectId, "journey", [user("first")], "one");
-    // The memory seam must not replay history supplied by a renderer.
     await run(
       ws.projectId,
       "peer",
@@ -2167,10 +2335,15 @@ describe("Mastra memory adapters against the real Native addon", () => {
       [user("other only")],
       "other reply",
     );
-    await run(ws.projectId, "journey", [user("second")], "two");
+    await run(
+      ws.projectId,
+      "journey",
+      [user("first"), assistant("one"), user("second")],
+      "two",
+    );
     expect(requests).toEqual([
       [system, user("first")],
-      [system, user("peer only")],
+      [system, user("first"), assistant("one"), user("peer only")],
       [system, user("other only")],
       [system, user("first"), assistant("one"), user("second")],
     ]);
@@ -2260,7 +2433,27 @@ describe("Mastra memory adapters against the real Native addon", () => {
         undefined,
         onHistoryUnavailable,
       );
-      expect(requests.at(-1)).toEqual([system, user("current")]);
+      // The Agent turn does not read the stored rows for its history.
+      expect(requests.at(-1)).toEqual([
+        system,
+        user("renderer history"),
+        user("current"),
+      ]);
+      expect(onHistoryUnavailable).not.toHaveBeenCalled();
+      await run(
+        ws.projectId,
+        "journey",
+        [user("renderer history"), user("agent off")],
+        "saved off",
+        undefined,
+        onHistoryUnavailable,
+        true,
+      );
+      expect(requests.at(-1)).toEqual([
+        system,
+        user("renderer history"),
+        user("agent off"),
+      ]);
       expect(onHistoryUnavailable).toHaveBeenCalledExactlyOnceWith();
       await expect(
         run(
@@ -2272,7 +2465,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
           onHistoryUnavailable,
         ),
       ).rejects.toThrow("MASTRA_AGENT_MEMORY_THREAD_UNAVAILABLE");
-      expect(requests).toHaveLength(5);
+      expect(requests).toHaveLength(6);
       expect(onHistoryUnavailable).toHaveBeenCalledTimes(1);
       await fixtureDb
         .prepare(
@@ -2291,6 +2484,8 @@ describe("Mastra memory adapters against the real Native addon", () => {
         "two",
         "current",
         "saved",
+        "agent off",
+        "saved off",
       ]);
 
       // The SDK's recent-message window holds ten messages. An older broken
@@ -2327,15 +2522,22 @@ describe("Mastra memory adapters against the real Native addon", () => {
         "done",
         undefined,
         onHistoryUnavailable,
+        true,
       );
-      expect(requests.at(-1)).toEqual([
-        system,
-        ...recent.map((row) => ({
+      const recalled = JSON.stringify(
+        recent.map((row) => ({
           role: row.role,
           content: row.content.parts[0]!.text,
         })),
+      );
+      expect(requests.at(-1)).toEqual([
+        {
+          role: "system",
+          content: expect.stringMatching(/^system\n\nConversation history /),
+        },
         user("next"),
       ]);
+      expect(requests.at(-1)![0]!.content.endsWith(recalled)).toBe(true);
       expect(onHistoryUnavailable).toHaveBeenCalledTimes(1);
     } finally {
       await fixtureDb.close();

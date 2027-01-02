@@ -56,6 +56,8 @@ pub struct RestoreSceneRevisionResult {
     pub change_event_uid: String,
     pub canonical_sequence: i64,
     pub maintenance_transaction_id: String,
+    /// Foreshadows whose marks moved with the body.
+    pub foreshadow_rows: Vec<Value>,
     pub replayed: bool,
 }
 
@@ -192,6 +194,11 @@ pub fn restore_scene_revision(
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<RestoreSceneRevisionResult> {
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
+                let response = crate::scene_body::replay_foreshadow_receipt(
+                    conn,
+                    &payload.project_id,
+                    response,
+                )?;
                 let mut replay: RestoreSceneRevisionResult = serde_json::from_value(response)?;
                 replay.replayed = true;
                 return Ok(replay);
@@ -295,6 +302,17 @@ pub fn restore_scene_revision(
                 &occurred_at,
                 crate::scene_body::SceneWrite::Restore,
             )?;
+            let mut foreshadows = crate::scene_body::ForeshadowRealign::default();
+            foreshadows.scene(
+                conn,
+                &payload.project_id,
+                &payload.entity_id,
+                &before.content,
+                &revision_content,
+                timestamp,
+            )?;
+            let (foreshadow_events, foreshadow_rows) =
+                foreshadows.finish(conn, &payload.project_id, timestamp)?;
             // The restored body is a different body even when the bytes are
             // identical, so the Scene's declaration is cleared in this
             // transaction (CB-1) and announced with its own feed event.
@@ -411,6 +429,7 @@ pub fn restore_scene_revision(
                     events: [content_event]
                     .into_iter()
                     .chain(declaration_clear_events)
+                    .chain(foreshadow_events)
                     .collect(),
                 },
             )?;
@@ -435,13 +454,14 @@ pub fn restore_scene_revision(
                 change_event_uid,
                 canonical_sequence: append.narrative.canonical_sequence,
                 maintenance_transaction_id: append.narrative.transaction_id,
+                foreshadow_rows,
                 replayed: false,
             };
             insert_idempotent_response(
                 conn,
                 &idempotency_request,
                 &payload.project_id,
-                &serde_json::to_value(&response)?,
+                &crate::scene_body::foreshadow_receipt(serde_json::to_value(&response)?),
             )?;
             Ok(response)
         })();

@@ -60,7 +60,10 @@ import {
 } from "./sceneBodySaveRetry";
 import { bumpMatrixDataVersion } from "@/features/matrix/matrixDataVersion";
 import { listCodexMatchTargets } from "@/features/codex/api";
-import { recordBodyMentionScans } from "@/features/codex/bodyMentionIndexState";
+import {
+  readBodyMentionFingerprint,
+  recordBodyMentionScans,
+} from "@/features/codex/bodyMentionIndexState";
 import { upsertSceneBodyMentions } from "@/features/editor/beat/bodyMentionApi";
 import {
   getCurrentWorkspaceIdentity,
@@ -331,7 +334,13 @@ async function runBodyMentionScan(sceneId: string): Promise<void> {
     markStart("editor.postSave.bodyMention");
     try {
       if (!isBodyMentionScanAuthoritative(current)) return;
-      const allEntries = await listCodexMatchTargets(current.projectId);
+      // 作業場の切り替え中は読み取り IPC を追加できない。その前に始めた走査が言及の行を
+      // 更新できるよう、項目と世代の読み取りを同時に送る。
+      const entriesRead = listCodexMatchTargets(current.projectId);
+      const [allEntries, fingerprint] = await Promise.all([
+        entriesRead,
+        readBodyMentionFingerprint(current.projectId, entriesRead),
+      ]);
       if (allEntries.length === 0 || !isBodyMentionScanAuthoritative(current)) {
         return;
       }
@@ -341,7 +350,7 @@ async function runBodyMentionScan(sceneId: string): Promise<void> {
         allEntries,
       );
       if (!isBodyMentionScanAuthoritative(current)) return;
-      await recordBodyMentionScans(current.projectId, allEntries, [
+      await recordBodyMentionScans(current.projectId, fingerprint, [
         {
           sceneId: current.sceneId,
           version: current.sceneVersion,
@@ -730,7 +739,7 @@ export async function persistSceneBody(
           markEnd("editor.coreSave.upsertBeatPovOverrides");
         }
       }
-      publishAuthoritativeForeshadowRows(foreshadowRows);
+      publishAuthoritativeForeshadowRows(foreshadowRows, true);
       return { ...previews, foreshadowRows };
     });
   const documentIdentity: TimelapseDocumentIdentity =

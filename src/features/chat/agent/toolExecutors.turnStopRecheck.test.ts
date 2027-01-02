@@ -114,9 +114,9 @@ vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleCodexIndex: m.index,
   scheduleEventIndex: m.index,
 }));
-// 項目の作成から 2.5 秒後に DB を読む予約。動かすと、遅い時に後の試験の呼び出しへ混ざる。
+// 項目の作成・更新から 2.5 秒後に DB を読む予約。動かすと、遅い時に後の試験の呼び出しへ混ざる。
 vi.mock("@/features/codex/mentionBackfill", () => ({
-  scheduleMentionBackfillAfterCreate: m.index,
+  scheduleMentionBackfill: m.index,
 }));
 vi.mock("@/features/ime/scheduler", () => ({
   scheduleImeExportRefresh: m.index,

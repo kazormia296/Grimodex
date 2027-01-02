@@ -15,6 +15,7 @@ vi.mock("@/features/timelapse/recorder", () => recorderMocks);
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { _resetTimelapseGenesisBarriersForTests } from "@/features/timelapse/genesisBarrier";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { setAuthoritativeForeshadowRowsSink } from "@/features/foreshadow/authoritativeRows";
 import { restoreSceneRevisionNative } from "./revisionRestoreNative";
 
 describe("restoreSceneRevisionNative", () => {
@@ -33,6 +34,35 @@ describe("restoreSceneRevisionNative", () => {
       sceneId: "scene-1",
       version: 5,
     });
+  });
+
+  it("publishes the foreshadows whose marks moved with the restored body", async () => {
+    const published = vi.fn();
+    setAuthoritativeForeshadowRowsSink(published);
+    mocks.invoke.mockResolvedValue({
+      sceneId: "scene-1",
+      version: 5,
+      foreshadowRows: [{ id: "f-1", project_id: "project-1", version: 7 }],
+    });
+
+    await restoreSceneRevisionNative({
+      requestId: "request-1",
+      sessionId: "session-1",
+      projectId: "project-1",
+      entityType: "scene",
+      entityId: "scene-1",
+      revisionId: "revision-1",
+      content: '{"type":"doc"}',
+      currentContent: '{"type":"doc","content":[]}',
+      expectedVersion: 4,
+      charCount: 0,
+      placedBeatPreview: null,
+    });
+
+    expect(published).toHaveBeenCalledExactlyOnceWith(
+      [expect.objectContaining({ id: "f-1", version: 7 })],
+      true,
+    );
   });
 
   it("passes the immutable restore authority tuple through one typed command", async () => {

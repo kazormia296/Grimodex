@@ -350,6 +350,7 @@ async function createAgent(
   tools?: ReturnType<typeof createMastraAgentTools>,
   memoryInput?: MastraAgentTurnInput["memory"],
   assertMessagesCanBeSaved?: () => void,
+  historyFromScreen = false,
 ) {
   const config: ConstructorParameters<typeof Agent>[0] = {
     id: "grimodex-main-agent",
@@ -370,10 +371,12 @@ async function createAgent(
       backend,
       projectId,
       assertMessagesCanBeSaved,
-      memoryInput.onHistoryUnavailable
+      historyFromScreen || memoryInput.onHistoryUnavailable
         ? {
             threadId: chatSessionId,
-            onUnavailable: memoryInput.onHistoryUnavailable,
+            onUnavailable: historyFromScreen
+              ? null
+              : memoryInput.onHistoryUnavailable!,
           }
         : undefined,
       providerIdsBySdkId,
@@ -512,6 +515,29 @@ export async function runRoundTrip(
   signal.throwIfAborted();
   if (!response) throw new Error("MASTRA_ROUND_TRIP_NOT_SENT");
   return response;
+}
+
+/**
+ * 画面の履歴を、system と今回の発言（と、この回の道具の往復）の間に入れる。
+ * 空の発言は、記憶の無い回で SDK が外すのと同じく入れない。
+ */
+function withScreenHistory(
+  request: AgentAuditRequest,
+  history: MastraAgentTurnInput["messages"],
+): AgentAuditRequest {
+  const turnStart = request.messages.findIndex(({ role }) => role !== "system");
+  if (request.messages[turnStart]?.role !== "user")
+    throw new Error("MASTRA_AGENT_MEMORY_USER_MESSAGE_REQUIRED");
+  return {
+    ...request,
+    messages: [
+      ...request.messages.slice(0, turnStart),
+      ...history
+        .filter(({ role, content }) => role !== "user" || content.trim())
+        .map(({ role, content }) => ({ role, content })),
+      ...request.messages.slice(turnStart),
+    ],
+  };
 }
 
 function prepareMemorySystem(
@@ -692,16 +718,22 @@ function createRuntime(
                   },
                 },
             );
+      // 要約が働かない Agent の回は、昔の発言を画面の履歴から送る。SDK には今回の発言だけを渡して
+      // 保存させる。SDK の直近の件数は 0 にしない（返答の保存も止まる）。
+      const screenHistory =
+        memory && !input.agentOff && !memory.summary
+          ? input.messages.slice(0, -1)
+          : undefined;
       const prepareSend: AgentPrepareSend | undefined =
-        bindings.length === 0 &&
-        !input.agentOff &&
-        !memory?.authorWorkingMemoryEnabled &&
-        !memory?.summary
+        bindings.length === 0 && !input.agentOff && !memory
           ? input.prepareSend
           : (request, context) => {
-              const selectedRequest = bindings.length
+              const toolRequest = bindings.length
                 ? { ...request, tools: selectedToolDefinitions }
                 : request;
+              const selectedRequest = screenHistory
+                ? withScreenHistory(toolRequest, screenHistory)
+                : toolRequest;
               const prepared =
                 input.agentOff || authorMemoryContext || memory?.summary
                   ? prepareMemorySystem(
@@ -764,7 +796,7 @@ function createRuntime(
         const current = messages.at(-1);
         if (current?.role !== "user")
           throw new Error("MASTRA_AGENT_MEMORY_USER_MESSAGE_REQUIRED");
-        // Mastra reads the previous turns from the bound thread.
+        // The bound thread already has the earlier messages.
         messages = [current];
       }
       const { agent, threadOptions, authorMemoryContext, storage } =
@@ -776,6 +808,7 @@ function createRuntime(
           tools,
           input.memory,
           steps?.assertReady,
+          screenHistory !== undefined,
         );
       const instructionsWithMemory = authorMemoryContext
         ? [input.instructions, authorMemoryContext].join("\n\n")

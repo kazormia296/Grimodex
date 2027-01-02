@@ -294,7 +294,7 @@ describe("collectSceneContext", () => {
       id: String(generation),
       sessionId: "session-1",
       summary: `${generation} 世代目の要約`,
-      sourceMessageIds: [],
+      sourceMessageIds: [`source-${generation}`],
       sourceMsgCount: 1,
       generation,
       createdAt: `2026-01-0${generation}T00:00:00.000Z`,
@@ -321,6 +321,11 @@ describe("collectSceneContext", () => {
     summaries[1]!.summary =
       "<!-- gen=2 source_msg_count=1 last_msg_id=a generated_at=b cut=1 -->\n\n切れた要約";
     expect(await collect(["summary-2"])).toBe("1 世代目の要約");
+    // 元の行が削除された要約は渡さない。
+    summaries[1]!.sourceMessageIds = [];
+    expect(await collect([])).toBe("1 世代目の要約");
+    summaries[0]!.sourceMessageIds = [];
+    expect(await collect([])).toBeUndefined();
   });
 
   it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(

@@ -21,7 +21,11 @@ import { getProject } from "@/features/project/api";
 import { normalizeReading, isHiraganaReading } from "./reading";
 import { isJapaneseProjectLanguage } from "@/features/ime/language";
 import i18next from "@/lib/i18n";
-import { requireAuditProjectId } from "@/features/ai-audit/projectScope";
+import {
+  aiAuditContextForOperation,
+  captureAiOperationAuthority,
+  type AiOperationAuthority,
+} from "@/features/ai-audit/projectScope";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { listCodexIdsHiddenFromAi } from "./context/codexHiddenFromAi";
 
@@ -123,9 +127,19 @@ export async function inferReadings(
     .slice(0, YOMI_MAX_ENTRIES);
   if (targets.length === 0) return result;
 
+  const projectId = useTreeStore.getState().projectId;
+  let operation: AiOperationAuthority | undefined;
+  let auditError: unknown;
+  try {
+    operation = captureAiOperationAuthority(projectId, "codex_yomi");
+  } catch (error) {
+    // 言語・購入・非表示などで送信しない場合は、従来どおり空の結果を返す。
+    auditError = error;
+  }
+
   let lang = "ja";
   try {
-    const project = await getProject(useTreeStore.getState().projectId);
+    const project = await getProject(operation?.projectId ?? projectId);
     lang = project?.language ?? "ja";
   } catch {
     // ignore — ja 既定
@@ -145,6 +159,7 @@ export async function inferReadings(
   const hidden = await listYomiHiddenIds(targets.map((e) => e.id));
   const sendable = targets.filter((e) => !hidden.has(e.id));
   if (sendable.length === 0) return result;
+  if (!operation) throw auditError;
 
   // hallucination 照合先: id → その id で許可された surface 集合。
   const validSurfacesById = new Map<string, Set<string>>(
@@ -163,7 +178,7 @@ export async function inferReadings(
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
     {
-      projectId: requireAuditProjectId(useTreeStore.getState().projectId),
+      ...aiAuditContextForOperation(operation, "codex_yomi"),
       pathId: "codex_yomi",
     },
     undefined, // thinkingParams
@@ -175,6 +190,7 @@ export async function inferReadings(
     ov.endpointId,
   );
   void recordAiUsage({
+    projectId: operation.projectId,
     surface: "codex_yomi",
     tokensIn: response.inputTokens,
     tokensOut: response.outputTokens,

@@ -631,6 +631,85 @@ it("Agent オフも作品の記憶を初回に作り、想起と既存文脈を�
   );
 });
 
+it("Agent の回は、要約が働かない時に画面の履歴を送り、今回だけを保存する", async () => {
+  const f = await fixture();
+  const row = (text: string, at: number) =>
+    f.native.dbExecute(
+      "INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES (?,?,'user',?,?)",
+      [
+        randomUUID(),
+        f.request.chatSessionId,
+        text,
+        new Date(1000 * at).toISOString(),
+      ],
+      "run",
+    );
+  await row("画面の履歴にある行", 1);
+  await row("画面の履歴に無い行", 2);
+  const request = {
+    ...f.request,
+    messages: [
+      f.request.messages[0]!,
+      { role: "user" as const, content: "画面の履歴にある行" },
+      { role: "assistant" as const, content: "返事" },
+      { role: "user" as const, content: "今回" },
+    ],
+  };
+  const result = await f.generate(request);
+  expect(result).toMatchObject({ status: "completed", memorySaved: true });
+  expect(f.send).toHaveBeenCalledOnce();
+  expect(f.send.mock.calls[0]![0].messages).toEqual(request.messages);
+  expect(f.read).not.toHaveBeenCalledWith(
+    expect.objectContaining({ operation: "turnHistory" }),
+  );
+  const { events } = JSON.parse(
+    await f.native.aiAuditReadSnapshot(
+      f.workspace,
+      f.projectId,
+      undefined,
+      undefined,
+      undefined,
+    ),
+  ) as {
+    events: {
+      eventType: string;
+      payload: { request?: { messages?: unknown } };
+    }[];
+  };
+  expect(
+    events
+      .filter(({ eventType }) => eventType === "request.prepared")
+      .map(({ payload }) => payload.request?.messages),
+  ).toEqual([request.messages]);
+  const saved = f.writes.flatMap(({ messages }) => messages ?? []);
+  expect(saved.map(({ role }) => role)).toEqual(["user", "assistant"]);
+  expect(
+    await f.db
+      .prepare("SELECT content FROM chat_messages WHERE session_id=?")
+      .all(request.chatSessionId),
+  ).toHaveLength(4);
+});
+
+it("要約が働かない回は、画面の履歴を含めて枠を数え、超える時は送らない", async () => {
+  const f = await fixture();
+  const request = {
+    ...f.request,
+    messages: [
+      f.request.messages[0]!,
+      {
+        role: "user" as const,
+        content: "長".repeat(f.request.loop.contextWindow),
+      },
+      { role: "assistant" as const, content: "返事" },
+      { role: "user" as const, content: "今回" },
+    ],
+  };
+  expect(await f.generate(request)).toMatchObject({
+    status: "context-window-exceeded",
+  });
+  expect(f.send).not.toHaveBeenCalled();
+});
+
 it.each([
   "complete",
   "tool",
@@ -814,6 +893,8 @@ it("要約を作った会話の次の回は、要約と、要約の後の発言�
       chatMessageId: `reply-${round}`,
       messages: [
         f.request.messages[0]!,
+        { role: "user" as const, content: "画面の履歴の発言" },
+        { role: "assistant" as const, content: "画面の履歴の返答" },
         { role: "user" as const, content: `question-${round}` },
       ],
       loop: { ...f.request.loop, contextWindow: 500_000 },
@@ -1148,7 +1229,7 @@ it.each([
     const resultDigest = (text: string) =>
       `sha256:${createHash("sha256").update(JSON.stringify(text)).digest("hex")}`;
     const rejected = AGENT_RUN_FIXED_TEXT_LOCALES[language].rejected;
-    const checkSend = ({ messages }: AgentWireArgs, recalled = false) => {
+    const checkSend = ({ messages }: AgentWireArgs) => {
       expect(JSON.stringify(messages).includes(synopsis)).toBe(!memory);
       expect(
         messages.flatMap((m) =>
@@ -1159,14 +1240,7 @@ it.each([
         messages.filter(({ role }) => role === "tool_result"),
       ).toMatchObject([
         ...(memory ? [refusal(large.id, tooLarge)] : []),
-        ...(waits
-          ? [
-              refusal(
-                mixed ? exact.id : large.id,
-                recalled ? resultDigest(rejected) : rejected,
-              ),
-            ]
-          : []),
+        ...(waits ? [refusal(mixed ? exact.id : large.id, rejected)] : []),
         ...(mixed ? [{ toolUseId: read.id, isError: false }] : []),
       ]);
     };
@@ -1241,6 +1315,8 @@ it.each([
         );
         expect(invocations[0].args).toEqual(marker);
         expect(invocations[0].errorText).toBe(resultDigest(tooLarge));
+        if (mixed)
+          expect(invocations[1].errorText).toBe(resultDigest(rejected));
       }
     }
     checkSend(f.send.mock.calls[1]![0]);
@@ -1252,6 +1328,8 @@ it.each([
       })),
     ).toEqual(uses.map(({ name, input }) => ({ name, params: input })));
     if (memory && !fallback) {
+      // 保存した行を次の回に送るのは、要約が働く回。
+      await allowSummary(f);
       const next = {
         ...request,
         turnId: randomUUID(),
@@ -1263,7 +1341,19 @@ it.each([
         status: "completed",
         memorySaved: true,
       });
-      checkSend(f.send.mock.calls[2]![0], true);
+      const sent = f.send.mock.calls[2]![0];
+      expect(f.observe).toHaveBeenCalledTimes(Number(mixed));
+      if (mixed) {
+        // 上限ちょうどの引数は要約の基準を超えるので、行の代わりに要約を送る。
+        const text = JSON.stringify(sent.messages);
+        expect(text).toContain("A note.");
+        expect(text).not.toContain(edge);
+        expect(
+          sent.messages.flatMap((m) =>
+            m.role === "assistant" ? (m.toolUses ?? []) : [],
+          ),
+        ).toEqual([]);
+      } else checkSend(sent);
       await f.finish(next, f.context, "completed", recalled);
     }
   },
@@ -1368,6 +1458,8 @@ it("大きさで断った ID を次の応答が承認の引数に使い、作者
   ).toEqual(inputs);
   await f.finish(request, f.context, "completed", result);
 
+  // 保存した行を次の回に送るのは、要約が働く回。
+  await allowSummary(f);
   const next = {
     ...request,
     turnId: randomUUID(),
@@ -1852,18 +1944,42 @@ it.each([
   }
   if (state === "discarded") {
     const other = f.contextFor(8);
-    for (let i = 0; i < 2; i++) {
+    const system = f.request.messages[0]!;
+    const turns = [
+      // 要約が働かない回は、画面の履歴だけを送る。
+      { summary: false, text: "次の回", reply: "次の返事", stored: [] },
+      // 要約が働く回は、保存した行を読んで送る。捨てた行は入らない。
+      {
+        summary: true,
+        text: "その次の回",
+        reply: "その次の返事",
+        stored: ["次の回", "次の返事"],
+      },
+    ];
+    for (const { summary, text, reply, stored } of turns) {
+      if (summary) await allowSummary(f);
       const next = {
         ...f.request,
         turnId: randomUUID(),
         chatMessageId: randomUUID(),
         userMessageId: randomUUID(),
+        messages: [system, { role: "user" as const, content: text }],
       };
+      f.send.mockResolvedValueOnce(
+        JSON.stringify({
+          blocks: [{ type: "text", content: reply }],
+          stopReason: "end_turn",
+        }),
+      );
       const reads = f.read.mock.calls.length;
-      expect(await f.generate(next, other)).toMatchObject({
-        status: "completed",
-      });
-      expect(f.read.mock.calls.length).toBeGreaterThan(reads);
+      const result = await f.generate(next, other);
+      expect(result).toMatchObject({ status: "completed", memorySaved: true });
+      expect(f.read.mock.calls.length > reads).toBe(summary);
+      expect(
+        f.send.mock.lastCall![0].messages.flatMap((message) =>
+          message.role === "system" ? [] : [message.content],
+        ),
+      ).toEqual([...stored, text]);
       expect(f.writes.at(-1)).toMatchObject({
         runId: (await f.run(next.turnId))?.run_id,
         turnId: next.turnId,
@@ -1871,7 +1987,7 @@ it.each([
       expect(JSON.parse(f.results.at(-1)!)).not.toHaveProperty(
         "refusedNewMessages",
       );
-      await f.finish(next, other);
+      await f.finish(next, other, "completed", result);
     }
     await absent();
   }

@@ -106,7 +106,7 @@ import type { InlineAiCommand } from "@/features/editor/inlineAi/inlineAiTypes";
 import { resolvePhoneEditorGroup } from "@/features/editor/phoneEditorGroup";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useRequestedEditorFocus } from "@/features/editor/useRequestedEditorFocus";
-import { revealJumpTarget } from "./revealJumpTarget";
+import { revealJumpTarget, selectAndReveal } from "./revealJumpTarget";
 import { createSplitLineage } from "./document/splitLineage";
 import { shouldPromptSynopsis } from "@/features/editor/synopsisSuggestion";
 import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestionStore";
@@ -947,16 +947,7 @@ export function EditorPane({
         .consumeJump(navigationSceneId);
       if (!consumed) return;
       pendingCursorRestoreRef.current = null;
-      const docSize = editor.state.doc.content.size;
-      if (consumed.toPos > docSize) {
-        revealJumpTarget(editor);
-        return;
-      }
-      editor
-        .chain()
-        .setTextSelection({ from: consumed.fromPos, to: consumed.toPos })
-        .run();
-      revealJumpTarget(editor);
+      selectAndReveal(editor, consumed);
     };
     consumePendingJump();
     const unsubscribe = useForeshadowNavStore.subscribe((state, prev) => {

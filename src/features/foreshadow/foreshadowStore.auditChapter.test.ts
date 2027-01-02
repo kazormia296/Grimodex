@@ -4,12 +4,14 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { useCodexStore } from "@/features/codex/codexStore";
 import { beginNoteExclusion } from "@/features/tree/noteAiVisibility";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { publishTreeNodeMutation } from "@/lib/treeNodeMutationRegistry";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useForeshadowStore } from "./foreshadowStore";
 import { normalizeForeshadowRow } from "./normalizeForeshadowRow";
 
 const h = vi.hoisted(() => ({
   placements: vi.fn(),
+  save: vi.fn(),
   project: vi.fn(),
   send: vi.fn(),
   codex: vi.fn(),
@@ -22,6 +24,7 @@ vi.mock("@/db/client", async () => {
 vi.mock("@/features/tree/api", () => ({
   loadSceneContents: async () => new Map([["scene", "監査対象の本文"]]),
 }));
+vi.mock("@/features/editor/editorSaveRegistry", () => ({ saveScene: h.save }));
 vi.mock("@/features/project/api", () => ({ getProject: h.project }));
 vi.mock("@/features/codex/rustMatcher", () => ({
   findMentionedEntriesAsync: async () => [],
@@ -63,6 +66,7 @@ beforeEach(() => {
   setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 1 });
   useTreeStore.setState({
     projectId: "p",
+    activeSceneId: undefined,
     nodes: [
       { id: "scene", nodeType: "scene", parentId: "chapter", title: "場面" },
       { id: "note", nodeType: "note", contextMode: "mentioned" },
@@ -116,6 +120,34 @@ it("全件が除外でも既存伏線を (なし) として監査する", async 
   h.placements.mockResolvedValue({ rows: [hidden] });
   await audit();
   expect(prompt()).toContain("[既存登録済み伏線（除外リスト）]\n(なし)");
+});
+
+it("編集中の除外ノートの保存で更新時刻が進んでも監査できる", async () => {
+  const saved = "2027-01-02T00:00:00.000Z";
+  useTreeStore.setState(({ nodes }) => ({
+    activeSceneId: "other",
+    nodes: nodes.map((n) => ({
+      ...n,
+      projectId: "p",
+      updatedAt: "2027-01-01T00:00:00.000Z",
+    })),
+  }));
+  h.save.mockImplementationOnce(async () =>
+    publishTreeNodeMutation({
+      workspacePath: "workspace",
+      workspaceOpenRevision: 1,
+      projectId: "p",
+      nodeId: "other",
+      updatedAt: saved,
+    }),
+  );
+  await audit();
+  expect(h.save).toHaveBeenCalledExactlyOnceWith("other");
+  expect(
+    useTreeStore.getState().nodes.find((n) => n.id === "other")?.updatedAt,
+  ).toBe(saved);
+  expect(prompt()).toContain("id=visible");
+  expect(toast.error).not.toHaveBeenCalled();
 });
 
 it("判定を読めなければ送らず、監査の失敗を通知して実行中の印を外す", async () => {

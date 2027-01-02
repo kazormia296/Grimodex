@@ -491,6 +491,8 @@
     "doneSuccess": "All entries imported successfully.",
     "errorTitle": "Some entries had errors",
     "failed": "The import could not be completed. Some content may already have been imported; review it before retrying.",
+    "stoppedBySwitch": "The import stopped because you switched projects partway through. What was imported so far is in \"{{title}}\".",
+    "createdNotOpened": "The new project \"{{title}}\" was created, but nothing was imported because Grimodex couldn't switch to it. The empty project is still in your project list.",
     "cancel": "Cancel",
     "close": "Close",
     "noFile": "No file selected",
@@ -3709,6 +3711,7 @@
     },
     "store": {
       "evaluateFailed": "Failed to get AI evaluation",
+      "setupsHidden": "This foreshadow's setups are only in notes excluded from AI, so it isn't sent to AI. To use AI on it, change those notes' AI Context Settings.",
       "createSuccess": "Registered as foreshadow",
       "updateFailed": "Failed to update foreshadow",
       "adoptDone": "Adopted",

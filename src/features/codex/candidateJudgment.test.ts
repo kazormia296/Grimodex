@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+
 const mockSend = vi.hoisted(() => vi.fn());
 const mockBlock = vi.hoisted(() => vi.fn(() => false));
 const mockUnlicensed = vi.hoisted(() => vi.fn(() => false));
@@ -21,8 +23,9 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
 vi.mock("@/features/project/api", () => ({
   getProject: vi.fn().mockResolvedValue({ language: "ja" }),
 }));
+const tree = vi.hoisted(() => ({ projectId: "p1" }));
 vi.mock("@/features/tree/treeStore", () => ({
-  useTreeStore: { getState: () => ({ projectId: "p1" }) },
+  useTreeStore: { getState: () => tree },
 }));
 // hidden の判定（実物の DB を通す試験は candidateJudgment.realHidden.test.ts）。
 vi.mock("./context/codexHiddenAnyPhase", () => ({
@@ -95,6 +98,7 @@ describe("judgeCandidates", () => {
 
   beforeEach(() => {
     onNoSendableCandidates.mockClear();
+    tree.projectId = "p1";
     mockSend.mockReset();
     mockBlock.mockReturnValue(false);
     mockHidden.mockReset();
@@ -227,6 +231,19 @@ describe("judgeCandidates", () => {
     expect(prompt).not.toMatch(/東京|町49/);
     expect([...result.keys()]).toEqual(["東京", "町48"]);
     expect(result.get("東京")?.summary).toBe("東の都");
+  });
+
+  it("応答待ちに作品が切り替わっても使用量は開始時の作品に付く", async () => {
+    mockSend.mockImplementationOnce(async () => {
+      tree.projectId = "p2";
+      return {
+        text: '{"judgments":[{"surface":"円明","suggestedType":"character"}]}',
+      };
+    });
+    await judgeCandidates([cand("円明")], []);
+    expect(recordAiUsage).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "p1" }),
+    );
   });
 
   it("種別を正規化採用し、不正種別は捨て、未知 aliasOfId は null に倒す", async () => {

@@ -1,6 +1,10 @@
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
-import type { ChatMessage, MessageRole } from "@/features/chat/chatTypes";
+import type {
+  ChatMessage,
+  ChatSummary,
+  MessageRole,
+} from "@/features/chat/chatTypes";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
@@ -29,6 +33,7 @@ import {
   isCapturedWorkspaceCurrent,
   isSessionSelectionGenerationCurrent,
 } from "./chatSessionAuthority";
+import { hasSummarizedRows, readUsableSummaries } from "./chatSummaryRestore";
 
 interface ChatPersistenceRepository {
   addMessage: (
@@ -54,6 +59,8 @@ interface ChatPersistenceRepository {
     messageIds: string[],
     confirmedScope?: ChatWriteScope,
   ) => Promise<void>;
+  listSummaries: (sessionId: string) => Promise<ChatSummary[]>;
+  listMessages: (sessionId: string) => Promise<ChatMessage[]>;
 }
 
 interface ChatPersistenceRuntime {
@@ -98,19 +105,42 @@ export function createChatPersistenceStoreActions(
   const captureDeletion = () => {
     const authority = captureAgentRunEntryAuthority(get);
     const { activeProjectId } = get();
-    const remove = (ids: ReadonlySet<string>) => {
-      // 削除済みの行は、同じ会話を開き直した一覧にも残さない。
+    const isShown = () => {
       const current = get();
-      if (
-        !isCapturedWorkspaceCurrent(authority.workspace) ||
-        getLoadedProjectId() !== authority.projectId ||
-        current.activeProjectId !== activeProjectId ||
-        current.activeSessionId !== authority.sessionId
-      )
-        return;
+      return (
+        isCapturedWorkspaceCurrent(authority.workspace) &&
+        getLoadedProjectId() === authority.projectId &&
+        current.activeProjectId === activeProjectId &&
+        current.activeSessionId === authority.sessionId
+      );
+    };
+    const remove = async (ids: ReadonlySet<string>) => {
+      // 削除済みの行は、同じ会話を開き直した一覧にも残さない。
+      if (!isShown()) return;
       noteDeletedDuringLoad(get, ids);
-      const messages = withRowsRemoved(current.messages, ids);
-      if (messages !== current.messages) set({ messages });
+      const before = get().messages;
+      const messages = withRowsRemoved(before, ids);
+      if (messages !== before) set({ messages });
+      if (!authority.sessionId || !hasSummarizedRows(before)) return;
+      // 削除で捨てられた要約の分は、残った行を要約前に戻す。読めない時は次の送信で戻す。
+      try {
+        const { kept, restore } = await readUsableSummaries(
+          repository,
+          authority.sessionId,
+          get().messages,
+        );
+        if (!isShown()) return;
+        set((state) => ({
+          messages: restore(state.messages),
+          summaryCount: kept.length,
+          maxSummaryGeneration: Math.max(
+            0,
+            ...kept.map(({ generation }) => generation),
+          ),
+        }));
+      } catch (error) {
+        runtime.reportWarning("restoreSummarizedRows", error);
+      }
     };
     return { authority, remove };
   };
@@ -251,7 +281,7 @@ export function createChatPersistenceStoreActions(
       ): Promise<void> => {
         const deletion = (async () => {
           await deleting;
-          remove(cutIds);
+          await remove(cutIds);
         })();
         if (activeSessionId)
           trackEditDeletion(
@@ -385,7 +415,7 @@ export function createChatPersistenceStoreActions(
             repository.deleteMessages(toDelete.map(({ id }) => id)),
             cutIds,
           );
-        } else remove(cutIds);
+        } else await remove(cutIds);
       } catch (error) {
         runtime.notifyDeleteFailure();
         runtime.reportError("deleteMessage", error);
@@ -421,8 +451,8 @@ export function createChatPersistenceStoreActions(
         const removed = messages.slice(index);
         const deletedIds = new Set(toDelete.map((candidate) => candidate.id));
         const deletion = repository.deleteMessages([...deletedIds]).then(
-          () => {
-            remove(deletedIds);
+          async () => {
+            await remove(deletedIds);
             return true;
           },
           (error: unknown) => {

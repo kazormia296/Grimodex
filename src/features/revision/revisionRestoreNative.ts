@@ -1,6 +1,7 @@
 import { invoke } from "@/lib/tauri";
 import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
+import { publishForeshadowsMovedWithBody } from "@/features/foreshadow/authoritativeRows";
 
 export interface RestoreSceneRevisionPayload {
   requestId: string;
@@ -49,7 +50,10 @@ export async function restoreSceneRevisionNative(
         invoke<RestoreSceneRevisionResult>("revision_scene_restore", {
           payload,
         }),
-      project: async (result) => result,
+      project: async (result) => {
+        publishForeshadowsMovedWithBody(result);
+        return result;
+      },
     },
   );
 }

@@ -1,3 +1,4 @@
+import { Schema } from "@tiptap/pm/model";
 import { toast } from "sonner";
 import { sceneHtml } from "@/lib/__fixtures__/sceneBodies";
 import { describe, it, expect, beforeEach, vi } from "vitest";
@@ -103,7 +104,7 @@ vi.mock("./api", () => ({
   reinsertOrphanSetup: vi.fn(),
   proposePastSetups: vi.fn(),
   auditChapter: vi.fn(),
-  readAiVisibleForeshadowIds: vi.fn().mockResolvedValue(new Set()),
+  readAiVisibleForeshadowIds: vi.fn().mockResolvedValue(new Set(["f-1"])),
   detectRelatedCodex: vi.fn(),
 }));
 
@@ -163,6 +164,10 @@ import {
 } from "./api";
 import { loadSceneContents } from "@/features/tree/api";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
+import {
+  publishAuthoritativeForeshadowRows,
+  publishForeshadowsMovedWithBody,
+} from "./authoritativeRows";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { useSceneStore } from "@/features/tree/store";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
@@ -185,15 +190,31 @@ const mockApplyUndoJournal = vi.mocked(applyUndoJournal);
 const mockUseEditorStore = vi.mocked(useEditorStore);
 const mockUseSceneStore = vi.mocked(useSceneStore);
 
+const bodySchema = new Schema({
+  nodes: {
+    doc: { content: "paragraph+" },
+    paragraph: { content: "text*" },
+    text: {},
+  },
+});
+const bodyDoc = (text: string) =>
+  bodySchema.node("doc", null, [
+    bodySchema.node("paragraph", null, [bodySchema.text(text)]),
+  ]);
+
 function makeEditorChainMock() {
   const run = vi.fn();
   const setMark = vi.fn(() => ({ run }));
   const setTextSelection = vi.fn(() => ({ setMark }));
   return {
     chain: vi.fn(() => ({ setTextSelection })),
-    state: { selection: { from: 10, to: 20 } },
+    state: {
+      selection: { from: 10, to: 20 },
+      doc: bodyDoc("あ".repeat(30)),
+    },
     _run: run,
     _setMark: setMark,
+    _setTextSelection: setTextSelection,
   };
 }
 
@@ -896,6 +917,67 @@ describe("foreshadowStore", () => {
     });
   });
 
+  // ── a body write moved the setups ─────────────────────────────────
+
+  describe("foreshadows moved with a body", () => {
+    const live = makeSetup({ id: "s-1", foreshadowId: "f-1" });
+    const shownWith = (setups: ForeshadowSetupRow[]) =>
+      useForeshadowStore.setState({
+        items: [
+          { ...makeRow({ id: "f-1", version: 3 }), label: "x", setupCount: 9 },
+        ] as never,
+        setupsByForeshadowId: { "f-1": setups },
+      });
+    const shown = () => useForeshadowStore.getState();
+
+    it("reads the shown setups again and counts them", async () => {
+      const orphaned = { ...live, isOrphan: true };
+      shownWith([live]);
+      mockListSetups.mockResolvedValue([orphaned]);
+
+      publishAuthoritativeForeshadowRows(
+        [makeRow({ id: "f-1", version: 4 })],
+        true,
+      );
+      await vi.waitFor(() => expect(shown().items[0]!.setupCount).toBe(0));
+
+      expect(shown().setupsByForeshadowId["f-1"]).toEqual([orphaned]);
+      expect(shown().items[0]).toMatchObject({ version: 4 });
+      expect(shown().items[0]!.label).not.toBe("x");
+    });
+
+    it("reads nothing for an unchanged foreshadow or a list that is not shown", async () => {
+      shownWith([live]);
+      publishAuthoritativeForeshadowRows(
+        [makeRow({ id: "f-1", version: 3 })],
+        true,
+      );
+      useForeshadowStore.setState({ setupsByForeshadowId: {} });
+      publishAuthoritativeForeshadowRows(
+        [makeRow({ id: "f-1", version: 4 })],
+        true,
+      );
+      await Promise.resolve();
+      expect(mockListSetups).not.toHaveBeenCalled();
+    });
+
+    it("takes the rows a native body write returns, when it returns any", async () => {
+      shownWith([live]);
+      mockListSetups.mockResolvedValue([live]);
+      publishForeshadowsMovedWithBody(null);
+      publishForeshadowsMovedWithBody({ version: 5 });
+      expect(shown().items[0]!.version).toBe(3);
+
+      publishForeshadowsMovedWithBody({
+        foreshadowRows: [makeRow({ id: "f-1", version: 4 })],
+      });
+      expect(shown().items[0]!.version).toBe(4);
+      await vi.waitFor(() =>
+        expect(mockListSetups).toHaveBeenCalledWith("f-1"),
+      );
+    });
+  });
+
   // ── removeSetup ───────────────────────────────────────────────────
 
   describe("removeSetup", () => {
@@ -1009,11 +1091,7 @@ describe("foreshadowStore", () => {
     it("shows toast and returns if selection is empty (from === to)", async () => {
       const { toast } = await import("sonner");
       const editor = makeEditorChainMock();
-      (
-        editor as never as {
-          state: { selection: { from: number; to: number } };
-        }
-      ).state = { selection: { from: 5, to: 5 } };
+      editor.state.selection = { from: 5, to: 5 };
       mockUseEditorStore.getState.mockReturnValue({ editor } as never);
       mockUseSceneStore.getState.mockReturnValue({
         activeSceneId: "scene-1",
@@ -1119,6 +1197,53 @@ describe("foreshadowStore", () => {
     });
   });
 
+  it.each(["reanchorSetup", "reinsertSetup"] as const)(
+    "%s takes the whole character when the selection ends inside it",
+    async (action) => {
+      const editor = makeEditorChainMock();
+      // 「𠮷」は 2〜4。
+      editor.state = {
+        selection: { from: 3, to: 5 },
+        doc: bodyDoc("あ𠮷いう"),
+      };
+      mockUseEditorStore.getState.mockReturnValue({ editor } as never);
+      mockUseSceneStore.getState.mockReturnValue({
+        activeSceneId: "sc-1",
+      } as never);
+      const orphan = makeSetup({
+        id: "s-1",
+        foreshadowId: "f-1",
+        isOrphan: true,
+      });
+      const row = makeRow({ id: "f-1", version: 1 });
+      mockReanchorOrphanSetup.mockResolvedValue(row);
+      mockReinsertOrphanSetup.mockResolvedValue({
+        setup: { ...orphan, id: "s-2" },
+        foreshadow: row,
+      });
+      useForeshadowStore.setState({
+        items: [{ ...makeRow({ id: "f-1" }), label: "planned", setupCount: 0 }],
+        setupsByForeshadowId: { "f-1": [orphan] },
+      });
+
+      await useForeshadowStore.getState()[action]("s-1", "f-1");
+
+      const write =
+        action === "reanchorSetup"
+          ? mockReanchorOrphanSetup
+          : mockReinsertOrphanSetup;
+      expect(write).toHaveBeenCalledWith(
+        "s-1",
+        { sceneId: "sc-1", fromPos: 2, toPos: 5 },
+        0,
+      );
+      expect(editor._setTextSelection).toHaveBeenCalledWith({ from: 2, to: 5 });
+      expect(
+        useForeshadowStore.getState().setupsByForeshadowId["f-1"]?.[0],
+      ).toMatchObject({ fromPos: 2, toPos: 5 });
+    },
+  );
+
   // ── reinsertSetup ─────────────────────────────────────────────────
 
   describe("reinsertSetup", () => {
@@ -1138,11 +1263,7 @@ describe("foreshadowStore", () => {
     it("shows toast and returns if selection is empty", async () => {
       const { toast } = await import("sonner");
       const editor = makeEditorChainMock();
-      (
-        editor as never as {
-          state: { selection: { from: number; to: number } };
-        }
-      ).state = { selection: { from: 3, to: 3 } };
+      editor.state.selection = { from: 3, to: 3 };
       mockUseEditorStore.getState.mockReturnValue({ editor } as never);
       mockUseSceneStore.getState.mockReturnValue({
         activeSceneId: "sc-1",

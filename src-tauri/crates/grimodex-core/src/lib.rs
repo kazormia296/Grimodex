@@ -34,6 +34,7 @@ pub fn now_rfc3339_millis() -> String {
 pub mod atomic_file;
 pub mod authorship_count;
 pub mod authorship_count_html;
+pub mod body_mention_index;
 pub mod canonical_json;
 pub mod change_events;
 pub mod chronicle_calendar;

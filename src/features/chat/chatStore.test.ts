@@ -8805,6 +8805,20 @@ describe("useChatStore", () => {
         ),
         metadata: JSON.stringify({ summary_id: String(generation) }),
       });
+      vi.mocked(chatApi.listSummaries).mockResolvedValue(
+        [1, 2].map((generation) => ({
+          id: String(generation),
+          sessionId: session1.id,
+          summary: "要約",
+          sourceMessageIds: [`source-${generation}`],
+          sourceMsgCount: 1,
+          generation,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        })),
+      );
+      onTestFinished(() => {
+        vi.mocked(chatApi.listSummaries).mockResolvedValue([]);
+      });
       useChatStore.setState({
         sessions: [session1],
         activeSessionId: session1.id,

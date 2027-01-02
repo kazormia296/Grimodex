@@ -1,4 +1,9 @@
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  captureImportDestination,
+  ImportProjectNotOpenedError,
+  type ImportDestination,
+} from "./importDestination";
 import type { ImportSource, MarkdownImportMode } from "./importTypes";
 import { confirmBeforeProjectCreate } from "@/features/project/projectCreateConfirm";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -36,8 +41,8 @@ export interface PrepareImportTargetMeta {
 export async function prepareImportTarget(
   target: ImportTarget,
   meta: PrepareImportTargetMeta,
-): Promise<void> {
-  if (target === "currentProject") return;
+): Promise<ImportDestination> {
+  if (target === "currentProject") return captureImportDestination();
 
   await confirmBeforeProjectCreate();
   const title = meta.title.trim();
@@ -49,6 +54,7 @@ export async function prepareImportTarget(
   // 作品はできても、切替だけ断られることがある。取り込みは今の作品へ書くので、
   // 切り替わっていなければ、ほかの作品に混ぜずに止める。
   if (getCurrentProjectId() !== created.id) {
-    throw new Error("The created project did not become the current project");
+    throw new ImportProjectNotOpenedError(created.title);
   }
+  return captureImportDestination(created.title);
 }

@@ -22,7 +22,7 @@
     "scc-internal-edges": 0,
     "app-root-lines": 32,
     "largest-host-lines": 211,
-    "chat-store-lines": 404,
+    "chat-store-lines": 402,
     "chat-store-runtime-imports": 21,
     "renderer-drizzle-mutation": 77,
     "renderer-raw-sql-read": 0,

@@ -106,7 +106,10 @@ fn 返答を空にしたら番号だけを控えて移行時に再試行する()
         }
         execute(
             &db,
-            "CREATE TRIGGER refusal BEFORE DELETE ON chat_messages BEGIN
+            "INSERT INTO chat_summaries(id,session_id,summary,source_msg_count) VALUES('legacy','s','answernew',1);
+             INSERT INTO chat_summary_messages(summary_id,message_id) VALUES('legacy','new');
+             UPDATE chat_messages SET is_summarized=1 WHERE id IN ('old','new');
+             CREATE TRIGGER refusal BEFORE DELETE ON chat_messages BEGIN
              SELECT RAISE(ABORT,'NARRATIVE_CHANGE_FEED_DISCONTINUITY:fixture'); END;",
         );
         let state = runs::discard_run_reply_only(&db, run().run_id, "owner", 1).unwrap();
@@ -114,6 +117,11 @@ fn 返答を空にしたら番号だけを控えて移行時に再試行する()
         assert!(scalar::<bool>(
             &db,
             "SELECT content='' AND metadata IS NULL FROM chat_messages WHERE id='new'"
+        ));
+        assert!(scalar::<bool>(
+            &db,
+            "SELECT NOT EXISTS(SELECT 1 FROM chat_summaries)
+               AND NOT EXISTS(SELECT 1 FROM chat_messages WHERE is_summarized<>0)"
         ));
         assert_eq!(
             checkpoint(&db),

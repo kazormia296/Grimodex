@@ -1243,11 +1243,12 @@ async function setupApprovalRecovery(recovery: AgentRunInterruptedStatus) {
 }
 
 it.each([
-  ["成功", true, ["送信"]],
-  ["失敗", false, ["知らせ", "送信"]],
+  ["成功", true, false, ["送信"]],
+  ["失敗", false, false, ["知らせ", "送信"]],
+  ["編集して送り直す時の失敗", false, true, ["知らせ"]],
 ] as const)(
-  "依頼の削除（%s）を待っていた送信は、履歴の確認が閉じてから始める",
-  async (_, succeeds, expected) => {
+  "依頼の削除（%s）を待っていた送信は、履歴の確認が閉じてから決める",
+  async (_, succeeds, edits, expected) => {
     respond({ status: "none" });
     const { chat, checkAgentRunEntry, loadAgentRunInterruptionGate } =
       await setup();
@@ -1272,6 +1273,8 @@ it.each([
         addMessage: mocks.addMessage,
         saveMessagePrompt: vi.fn(),
         deleteMessages,
+        listSummaries: vi.fn(async () => []),
+        listMessages: vi.fn(async () => []),
       },
       runtime: {
         hasPendingCompletedTurnPersistence: () => false,
@@ -1290,7 +1293,16 @@ it.each([
       sessionId: request.chatSessionId,
     };
     chat.setState({ messages: [{ ...row, id: "earlier" }, row] });
-    const deletion = deleteMessage(row.id);
+    const deletion = deleteMessage(
+      row.id,
+      edits
+        ? {
+            isCurrent: () => true,
+            canEdit: async () => true,
+            stageDraft: () => ({ apply: vi.fn(), rollback: vi.fn() }),
+          }
+        : undefined,
+    );
     await waitFor(() => expect(deleteMessages).toHaveBeenCalled());
     const sending = afterEditDeletion(chat.getState, async () => {
       if (await checkAgentRunEntry("send", chat.getState)) order.push("送信");
@@ -1315,6 +1327,8 @@ it("依頼の削除に失敗し、入力欄も元の内容にできない時で�
       addMessage: mocks.addMessage,
       saveMessagePrompt: vi.fn(),
       deleteMessages: vi.fn().mockRejectedValue(new Error("delete failed")),
+      listSummaries: vi.fn(async () => []),
+      listMessages: vi.fn(async () => []),
     },
     runtime: {
       hasPendingCompletedTurnPersistence: () => false,
@@ -1500,6 +1514,8 @@ it.each([false, true])(
         addMessage: mocks.addMessage,
         saveMessagePrompt: vi.fn(),
         deleteMessages,
+        listSummaries: vi.fn(async () => []),
+        listMessages: vi.fn(async () => []),
       },
       runtime: {
         hasPendingCompletedTurnPersistence: () => false,
