@@ -119,6 +119,7 @@ const SINGLE_SHOT_PATHS = [
   "AI audit path: foreshadow_propose_past_setups",
   "AI audit path: foreshadow_evaluate_setup_strength",
   "AI audit path: plot_thread_propose",
+  "AI audit path: narrative_plot_review_extract",
   "AI audit path: chronicle_extract",
   "AI audit path: narrative_observation_extract",
   "AI audit path: narrative_event_synthesize",
@@ -166,6 +167,23 @@ describe("single-shot AI audit contracts", () => {
         model: "gpt-5.6",
       },
     });
+  });
+
+  it.each([
+    "plot_thread_propose",
+    "foreshadow_audit_chapter",
+    "synopsis",
+    "ab_chat",
+  ])("既存の単発依頼には再送停止の欄を足さない（%s）", async (pathId) => {
+    const { sendChatMessageWithThinking } = await import("./chatApi");
+    await sendChatMessageWithThinking([{ role: "user", content: "依頼" }], {
+      projectId: "project",
+      pathId,
+    });
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith(
+      "send_chat_message",
+      expect.not.objectContaining({ disableRetry429: expect.anything() }),
+    );
   });
 
   it.each(SINGLE_SHOT_PATHS)("%s", async (label) => {

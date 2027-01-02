@@ -271,6 +271,52 @@ function fixture() {
 }
 
 describe("保存済みの作品から筋の確認材料を集める", () => {
+  it.each([chapters("first"), chapters("first", "last"), all])(
+    "送信の準備は範囲と注意を返し、同じ範囲だけを読み直す（%j）",
+    async (scope) => {
+      const { prepareD4PlotReview } = await import("./aiTasks/d4ReviewSend");
+      const f = fixture();
+      const send = vi.spyOn(chat, "sendChatMessageWithThinking");
+      const prepared = await prepareD4PlotReview(projectId, scope, f.services);
+      if (!prepared.ok) throw new Error(prepared.reason);
+      expect(prepared.notices).toContain("includes-codex");
+      expect(prepared.estimate).toEqual((await f.material(scope)).estimate);
+      if (scope.kind === "chapters") scope.folderIds[0] = "last";
+      expect(await prepared.request.refresh()).toEqual(
+        prepared.request.approved,
+      );
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
+  it("本文が空白の場面は確認時の上限と送信の両方から外す", async () => {
+    const { prepareD4PlotReview } = await import("./aiTasks/d4ReviewSend");
+    const f = fixture();
+    f.nodes.length = 0;
+    f.links.length = 0;
+    for (let i = 0; i < 61; i++)
+      f.nodes.push(node(String(i), null, `a${String(i).padStart(2, "0")}`));
+    f.nodes[0].content = doc("　");
+    const result = await prepareD4PlotReview(projectId, all, f.services);
+    if (!result.ok) throw new Error(result.reason);
+    expect(result.estimate.scenes).toBe(60);
+    expect(result.request.approved.scenes).toHaveLength(60);
+    expect(await result.request.refresh()).toEqual(result.request.approved);
+  });
+
+  it("範囲が大きすぎるときは注意と見積もりだけを返す", async () => {
+    const { prepareD4PlotReview } = await import("./aiTasks/d4ReviewSend");
+    const f = fixture();
+    f.scene("a").content = doc("字".repeat(100_001));
+    const result = await prepareD4PlotReview(projectId, all, f.services);
+    expect(result).toMatchObject({
+      ok: false,
+      reason: "over-estimate",
+      notices: ["narrow-scope"],
+      estimate: { scenes: 4 },
+    });
+    expect(result).not.toHaveProperty("request");
+  });
   it.each([
     [chapters("first"), ["a", "b"]],
     [chapters("last", "inner", "first", "first"), ["a", "b", "c"]],

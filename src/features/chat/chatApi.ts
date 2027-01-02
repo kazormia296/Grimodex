@@ -267,21 +267,17 @@ export async function sendChatMessageWithThinking(
   apiVariant?: string | null,
   systemVolatileTail?: string,
   model?: string | null,
-  /**
-   * 機能別モデルのプロバイダ横断: provider override（null/未指定 = 設定の既定プロバイダ）。
-   * 値は `AiProvider` 文字列。model と同じプロバイダの名前空間に属すること。
-   */
+  /** model と同じ提供元の AiProvider。null・省略時は既定の提供元。 */
   provider?: string | null,
-  /**
-   * OpenAI 互換: この送信だけ別エンドポイントへ向ける override。
-   * null/未指定なら設定の active エンドポイント。provider!=互換 では無視される。
-   */
+  /** OpenAI 互換の送信先の指定。null・省略時は設定で選択中の接続先。 */
   endpointId?: string | null,
   requestMaxOutputTokens?: number | null,
   resolvedProvider?: string | null,
   resolvedEndpointId?: string | null,
   /** Ollama endpoint authority snapshot; backend compares but never trusts it as a URL. */
   expectedOllamaEndpoint?: string | null,
+  disableRetry429?: boolean,
+  expectedOpenaiCompatibleBaseUrl?: string,
 ): Promise<ChatMessageResult> {
   const { invokeSingleShotChat } = await loadSingleShotTransport();
   const response = await invokeSingleShotChat(
@@ -299,6 +295,10 @@ export async function sendChatMessageWithThinking(
       endpointId: resolvedEndpointId ?? endpointId ?? null,
       expectedOllamaEndpoint: expectedOllamaEndpoint ?? null,
       ...(requestMaxOutputTokens != null ? { requestMaxOutputTokens } : {}),
+      ...(disableRetry429 === true && { disableRetry429 }),
+      ...(expectedOpenaiCompatibleBaseUrl && {
+        expectedOpenaiCompatibleBaseUrl,
+      }),
     },
     auditContext,
   );
