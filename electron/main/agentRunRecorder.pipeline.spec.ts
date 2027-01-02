@@ -3083,13 +3083,19 @@ describe("AgentRun recorder against the real Native addon", () => {
             executionId,
             chatMessageId: turn.assistantMessageId,
             model: turn.modelId,
-            toolUses: ["", " \t", " padded", "padded ", "tool-call"].map(
-              (id) => ({
-                id,
-                name: "update_fixture",
-                input: { title: "Revised" },
-              }),
-            ),
+            toolUses: [
+              "",
+              " \t",
+              " padded",
+              "padded ",
+              "unreadable",
+              "tool-call",
+            ].map((id) => ({
+              id,
+              name: "update_fixture",
+              input: { title: "Revised" },
+              inputUnreadable: id === "unreadable",
+            })),
           }),
         ).toBe(result);
         expect(mark).toHaveBeenCalledOnce();
@@ -3115,6 +3121,44 @@ describe("AgentRun recorder against the real Native addon", () => {
       }
     },
   );
+
+  it("marks the Run before recording the readable calls of a response with an unreadable one", async () => {
+    const { native, recorder, turn, runId, status } = await openFixture();
+    const executionId = "execution";
+    const mark = vi.spyOn(native, "agentRunMarkNotResumable");
+    const append = vi.spyOn(native, "agentRunAppendToolCalls");
+    try {
+      expect(await status()).toMatchObject({ resumable: true });
+      expect(
+        await recorder.recordResponse({
+          ...turn,
+          executionId,
+          chatMessageId: turn.assistantMessageId,
+          model: turn.modelId,
+          toolUses: ["unreadable", "tool-call"].map((id) => ({
+            id,
+            name: "update_fixture",
+            input: { title: "Revised" },
+            inputUnreadable: id === "unreadable",
+          })),
+        }),
+      ).toBe("recorded");
+      expect(mark).toHaveBeenCalledOnce();
+      expect(mark.mock.invocationCallOrder[0]).toBeLessThan(
+        append.mock.invocationCallOrder[0]!,
+      );
+    } finally {
+      mark.mockRestore();
+      append.mockRestore();
+    }
+    expect(await readLedger(native, runId)).toEqual([
+      expect.objectContaining({ toolCallId: "tool-call", executionId }),
+    ]);
+    expect(await status()).toMatchObject({
+      resumable: false,
+      notResumableReason: "ledger_write_failed",
+    });
+  });
 
   it("interrupts active and incomplete finalizing Runs before a workspace switch", async () => {
     const { native, recorder, turn, status, startAnotherRun } =

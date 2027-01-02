@@ -331,4 +331,101 @@ describe("RubyNode", () => {
       editor.destroy();
     });
   });
+
+  describe("文字ごとの印の控え（baseAuthorship）", () => {
+    const AI = { source: "ai", model: "m1", traceId: "t1" };
+    const mixed = () =>
+      new Editor({
+        extensions: [StarterKit, RubyNode, AuthorshipMark],
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                {
+                  type: "text",
+                  text: "霧",
+                  marks: [{ type: "bold" }, { type: "authorship", attrs: AI }],
+                },
+                { type: "text", text: "島", marks: [{ type: "bold" }] },
+                { type: "text", text: "は" },
+              ],
+            },
+          ],
+        },
+      });
+    const runs = (editor: Editor) => {
+      const out: [string, unknown, unknown][] = [];
+      editor.state.doc.descendants((node) => {
+        if (!node.isText) return;
+        const mark = node.marks.find((m) => m.type.name === "authorship");
+        out.push([
+          node.text ?? "",
+          mark?.attrs.source ?? null,
+          mark?.attrs.traceId ?? null,
+        ]);
+      });
+      return out;
+    };
+
+    it("混ざる名前は、付けて外すと文字ごとの印に戻る", () => {
+      const editor = mixed();
+      const before = runs(editor);
+      editor.commands.setTextSelection({ from: 1, to: 3 });
+      editor.commands.setRuby("霧島", "きりしま");
+      expect(editor.state.doc.firstChild?.firstChild?.type.name).toBe("ruby");
+
+      editor.commands.unsetRuby({ from: 1, to: 2 });
+
+      expect(editor.state.doc.textContent).toBe("霧島は");
+      expect(runs(editor)).toEqual(before);
+      editor.destroy();
+    });
+
+    it("保存した JSON と HTML を通っても、控えが残る", () => {
+      const editor = mixed();
+      const before = runs(editor);
+      editor.commands.setTextSelection({ from: 1, to: 3 });
+      editor.commands.setRuby("霧島", "きりしま");
+      const json = editor.getJSON();
+      const html = editor.getHTML();
+      for (const content of [json, html]) {
+        editor.commands.setContent(content);
+        editor.commands.unsetRuby({ from: 1, to: 2 });
+        expect(runs(editor)).toEqual(before);
+      }
+      editor.destroy();
+    });
+
+    it("付けた後に帰属を変えたら、控えではなく変えた帰属に従う", () => {
+      const editor = mixed();
+      editor.commands.setTextSelection({ from: 1, to: 3 });
+      editor.commands.setRuby("霧島", "きりしま");
+      const type = editor.schema.marks.authorship!;
+      editor.view.dispatch(
+        editor.state.tr.addMark(
+          1,
+          2,
+          type.create({ source: "human", manualOverride: true }),
+        ),
+      );
+      editor.commands.unsetRuby({ from: 1, to: 2 });
+      expect(runs(editor)[0]).toEqual(["霧島", "human", null]);
+      editor.destroy();
+    });
+
+    it("印が混ざらない名前には、控えを持たせない", () => {
+      const editor = new Editor({
+        extensions: [StarterKit, RubyNode, AuthorshipMark],
+        content: "<p>霧島は</p>",
+      });
+      editor.commands.setTextSelection({ from: 1, to: 3 });
+      editor.commands.setRuby("霧島", "きりしま");
+      expect(
+        editor.state.doc.firstChild?.firstChild?.attrs.baseAuthorship,
+      ).toBeNull();
+      editor.destroy();
+    });
+  });
 });

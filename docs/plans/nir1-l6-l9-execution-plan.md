@@ -7,6 +7,8 @@ Tree: b7f97fc7dbbb5243da090b41dbc884ecfdc0ec2b
 
 状態: 2026-09-17現在、#596/#597 foundations、#598 A3 review remediation、#599 typed Packing review remediationがmasterにある。Graph、Packing、AI dispatchは未activateで、Bはcapacity-remediation-in-progressである。proposal/5の契約は確認済みだが、supported capacityの数値、whole-project build、B activationは未完了である。downstream threat modelはdraft、NIR-1全体のruntime integration・activation・受入れは未完了である。#591のA2限定完了とR0台帳は履歴として保持する。
 
+2027-01-02追記: ユーザーの決定により、Packing（NIR の記録を AI の文脈に載せる機能）と、端末内の本文生成（それに付く会話の履歴の継続を含む）は、NIR-1 の完了の範囲から除く。Packing は次の版の前提からも外し、端末内の生成は版の後に撤去する（扱いは narrative-ir-nir1-implementation-plan.md の同日の追記のとおり）。
+
 2026-09-22 B-close追記: #604を親とするstacked実装で、lifecycle SQL上界・WAL/journal/backup/Restore copyを含む総一時logical disk上界、必須lifecycle境界、数値容量契約とN/N+1検証を完了した。19-path / 114-childの測定と、確定値に対する8成功・4安全拒否のrelease childを分けて記録する。数値と適用範囲はユーザーが明示確認した。詳細は [B-close completion evidence](nir1-b-close-completion-2026-09-22.md)。Graph、Packing、AI dispatchは未activateで、NIR-1全体受入れは未完了。ユーザー指定により本候補のFull CI・独立受入れレビューは省略し、mergeは依頼範囲外として行っていない。
 
 2026-09-24 post-#608現在地: #608の内部生成attempt／receipt／bounded recovery、canonical Graph reader、Source-backed Raw＋typed Revisionの共通snapshot Packing、標準ビルド証跡producerはmaster `fb967eb9` にマージ済み。上記の2026-09-17/22記録は当時の候補についての履歴であり、#608後のGraph・local送信が公開された証拠ではない。#608候補 `27ae54e` と旧候補 `cdc2580` のQuickを混同しない。次の最初の実装PRはR-hookであり、D-final内部接続とC-resource診断は並行可。[post-B実行計画](nir1-post-b-execution-plan.md)の依存と公開条件を維持する。

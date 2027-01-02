@@ -455,7 +455,11 @@ describe("伏線の編集: 切替の窓で始まった保存", () => {
     render(<EditForeshadowDialog open item={item} onClose={() => {}} />);
     await user.click(screen.getByTestId("edit-foreshadow-add-codex"));
     await user.click(
-      await screen.findByTestId(`edit-foreshadow-codex-option-${a}-codex`),
+      await screen.findByTestId(
+        `edit-foreshadow-codex-option-${a}-codex`,
+        {},
+        { timeout: 10_000 },
+      ),
     );
     const title = screen.getByTestId("edit-foreshadow-title-input");
     await user.clear(title);
@@ -475,13 +479,22 @@ describe("伏線の編集: 切替の窓で始まった保存", () => {
     await act(async () => {
       save();
     });
+    // 保存は更新と紐づけの書込みが続くので、混むと固定の待ちでは足りない。最後の
+    // 一覧への反映まで待つ。続く settle は、余分な反映や通知が無いかを見る分。
+    await act(() =>
+      vi.waitFor(
+        () => expect(publishAuthoritativeForeshadowRows).toHaveBeenCalled(),
+        { timeout: 10_000 },
+      ),
+    );
     await settle();
 
     expect(await foreshadowTitles(a)).toEqual([{ title: "改題" }]);
     expect(await linkedCodex(a)).toEqual([{ codex_entry_id: `${a}-codex` }]);
     expect(publishAuthoritativeForeshadowRows).toHaveBeenCalledTimes(1);
     expect(toastError).not.toHaveBeenCalled();
-  });
+    // 待ちの上限（10 秒）が試験の上限で先に切れないようにする。
+  }, 60_000);
 
   it("切替後も題名と紐づけを元の作品に保存し、切替先の一覧には入れない", async () => {
     const { a, b } = await openA();

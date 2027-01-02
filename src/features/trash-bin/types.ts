@@ -35,6 +35,11 @@ export interface TrashSpan {
    * 古い版の記録には無い。読みの無い span には欄を書かない。
    */
   ruby?: string;
+  /**
+   * 親文字の中で作者の印が混ざるルビの、文字ごとの元の印（ルビの baseAuthorship）。
+   * 混ざらないルビと、古い版の記録には無い。
+   */
+  rubyAuthorship?: unknown[];
 }
 
 export interface TextFragmentPayload {

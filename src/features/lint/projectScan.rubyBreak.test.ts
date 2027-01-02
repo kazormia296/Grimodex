@@ -45,7 +45,7 @@ function scene(
           { type: "text", text: "前" },
           {
             type: "ruby",
-            attrs: { base, annotation: "やまかわよし" },
+            attrs: { base, annotation: "やまかわよし", baseAuthorship: null },
           },
           { type: "text", text: afterRuby },
           { type: "hardBreak" },

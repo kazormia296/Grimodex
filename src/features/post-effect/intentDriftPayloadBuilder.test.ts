@@ -25,6 +25,7 @@ async function seedScene(content: string) {
 }
 
 describe("buildIntentDriftPayload", () => {
+  // 1 回目は DB の初期化も含み、混んだ機械では hook の既定の 10 秒を超える。
   beforeEach(async () => {
     await seedScene(
       JSON.stringify({
@@ -37,7 +38,7 @@ describe("buildIntentDriftPayload", () => {
         ],
       }),
     );
-  });
+  }, 60_000);
 
   it("空 intent では scope に intent サフィックスを含まない", async () => {
     const a = await buildIntentDriftPayload(SCENE_ID, "gpt-4o-mini", "");

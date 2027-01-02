@@ -146,9 +146,12 @@ describe("MapGalaxyView", () => {
     render(<MapGalaxyView />);
     expect(screen.getByText("グラフを構築中…")).toBeTruthy();
     resolve(fixtureInput());
-    const canvas = await screen.findByTestId("galaxy-canvas");
+    // 描画層の遅延読込の 1 回目が入るので、混んだ機械では既定の待ちを超える。
+    const canvas = await screen.findByTestId("galaxy-canvas", undefined, {
+      timeout: 10_000,
+    });
     expect(canvas.getAttribute("data-node-count")).toBe("4");
-  });
+  }, 60_000);
 
   it("ノード 0 件なら空状態メッセージを出す", async () => {
     loadGalaxyGraphInput.mockResolvedValue(emptyInput());

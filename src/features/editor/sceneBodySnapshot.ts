@@ -1,3 +1,4 @@
+import { countDocRuby, parseDoc } from "@/../electron/shared/authorshipCount";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import type { MentionRole } from "@/features/codex/CodexMentionExtension";
@@ -87,6 +88,10 @@ export function deriveSceneAiRatio(
     if (span.source === "ai") ai += length;
     else if (span.source === "unknown") unknown += length;
   }
+  // ルビは行に入らない（1 位置で何文字も表す）ので、親文字の分は本文から数えて足す。
+  const ruby = countDocRuby(parseDoc(snapshot.contentJson));
+  ai += ruby.ai;
+  unknown += ruby.unknown;
   const total = Math.max(snapshot.charCount, ai + unknown);
   return total > 0 ? Math.round((ai / total) * 100) : undefined;
 }
@@ -172,6 +177,8 @@ export function deriveSceneBodySnapshot(
 
     if (node.isText && parent?.type.name !== "sceneBeat") {
       charCount += node.text?.length ?? 0;
+    } else if (nodeType === "ruby" && parent?.type.name !== "sceneBeat") {
+      charCount += String(node.attrs.base ?? "").length;
     }
 
     if (!includeSidecars) return true;

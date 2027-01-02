@@ -239,8 +239,8 @@ export async function savePendingText(
 }
 
 /**
- * まとめての削除の前に、取り消しで項目を入れ直せるかを全部の対象で確かめる。
- * 行が読めない項目が 1 つでもあれば、その失敗を返す。
+ * まとめての削除の前に、取り消しで本文まで入れ直せるかを全部の対象で確かめる。
+ * 行も本文も読めない項目が 1 つでもあれば、その失敗を返す。
  */
 export async function findDeleteReadFailure(
   nodes: readonly TreeNodeData[],
@@ -248,6 +248,7 @@ export async function findDeleteReadFailure(
   reads: {
     checkRows(ids: readonly string[]): Promise<unknown>;
     loadRestoreSnapshot(id: string): Promise<unknown>;
+    loadSceneContent(id: string): Promise<unknown>;
   },
 ): Promise<{ error: unknown } | null> {
   const ids = new Set(rootIds.flatMap((id) => [...descendants(nodes, id)]));
@@ -259,7 +260,7 @@ export async function findDeleteReadFailure(
     await reads.checkRows(targets.map((node) => node.id));
     return null;
   } catch (error) {
-    // どの項目の行が読めないかを、下で 1 件ずつ調べる。
+    // どの項目かと、場面の本文だけは読めるかを、下で 1 件ずつ調べる。
     debugLog.warn("tree", "undo snapshots unreadable", rootCause(error));
   }
   for (const node of targets) {
@@ -271,8 +272,12 @@ export async function findDeleteReadFailure(
         "undo snapshot unreadable",
         `${node.id}: ${rootCause(error)}`,
       );
-      // 行が無いと、取り消しで狙いなどの欄を戻せない。場面もメモと同じく止める。
-      return { error };
+      if (node.nodeType !== "scene") return { error };
+      try {
+        await reads.loadSceneContent(node.id);
+      } catch (contentError) {
+        return { error: contentError };
+      }
     }
   }
   return null;
@@ -404,9 +409,9 @@ async function deleteTreeSubtreeWithAuthority(
   const unreadableSnapshots = new Set<string>();
 
   // Read what an Undo must put back. A failed read keeps the older snapshot
-  // (the redo path). On the first delete a scene or a note whose row cannot be
-  // read stops the delete: there is no fallback to the body read, because an Undo
-  // would put back values that are not the row's. The failure is returned.
+  // (the redo path). On the first delete a scene falls back to its body and the
+  // create fields; the failure is returned when the body of a scene or a note
+  // cannot be read at all, because an Undo would put it back empty.
   async function captureSnapshots(
     targets: readonly TreeNodeData[],
     keepOnFailure: boolean,
@@ -419,11 +424,10 @@ async function deleteTreeSubtreeWithAuthority(
           snapshot = await ports.loadRestoreSnapshot(node.id);
         } catch (error) {
           snapshot = null;
-          // A note or a scene whose row cannot be read is not deleted: an Undo
-          // could not put back its fields.
-          if (node.nodeType !== "folder") bodyFailure ??= { error };
-          // A folder stays deletable, but say so: this Undo restores the create
-          // fields only, so after a reload the node's other columns are the defaults.
+          if (node.nodeType === "note") bodyFailure ??= { error };
+          // A scene or a folder stays deletable, but say so: this Undo restores
+          // the create fields only, so after a reload the node's other columns
+          // are the defaults.
           debugLog.warn(
             "tree",
             "undo snapshot unreadable",

@@ -1,9 +1,14 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
-import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
+import {
+  AGENT_APPROVAL_FIXED_TEXT_LOCALES,
+  AGENT_RUN_FIXED_TEXT_LOCALES,
+} from "../shared/agentRunFixedTextLocales.js";
+import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
 import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
 import { DEFAULT_AUTHOR_MEMORY_SETTINGS } from "../shared/authorMemorySettings.js";
 import {
   HOLD_EVENT_STICKIES,
+  MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
   MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
   type MastraAgentTurnQuestionPayload,
 } from "../shared/mastraAgentTurnWire.js";
@@ -16,6 +21,7 @@ import {
 } from "../test-fixtures/fieldAuthorityRefusal.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
 import { consumeAndBindAgentAuthorityCapability } from "./ipc.js";
+import type { AgentWireArgs } from "./mastra/agentWire.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import type { NativeMemoryBackend } from "./mastra/napiMemoryBackend.js";
 import { forgetMastraRun } from "./mastraRunRegistry.js";
@@ -547,18 +553,47 @@ it.each(["停止の印", "最後まで届いた応答"])(
     const next = deferred<string>();
     h.model.mockReturnValueOnce(next.promise);
     const abort = vi.spyOn(h.backend, "abortChatStream");
+    const audit = vi.spyOn(h.backend, "aiAuditAppendBatch");
+    const terminals = () =>
+      audit.mock.calls
+        .flatMap(([, , batch]) => batch as AiAuditEventInput[])
+        .filter(({ eventType }) =>
+          /^execution\.(succeeded|failed|cancelled)$/.test(eventType),
+        )
+        .map(({ executionId }) => executionId);
+    const recorded = deferred<string>();
+    h.links
+      .mockResolvedValueOnce('"recorded"')
+      .mockReturnValueOnce(recorded.promise);
     const updateWriter = vi.fn(async () => JSON.stringify(written.content));
     h.backend.agentEventUpdate = updateWriter;
     const turn = h.start();
+    const settled = vi.fn();
+    void turn.then(settled, settled);
     await h.opened();
     await vi.waitFor(() => expect(h.model).toHaveBeenCalledTimes(2));
     expect(abort).not.toHaveBeenCalled();
     expect(h.stop()).toBe(true);
-    expect(abort).toHaveBeenCalledOnce();
-    expect(h.answer()).not.toBe("accepted");
-    if (arrived === "停止の印")
-      next.reject(new Error(AI_REQUEST_STOPPED_BY_USER));
-    else next.resolve(useTool(update));
+    const ids = h.model.mock.calls.map(
+      ([args]) => (args as AgentWireArgs).auditContext.executionId,
+    );
+    try {
+      expect(abort).toHaveBeenCalledExactlyOnceWith(ids[1]);
+      expect(h.close).toHaveBeenCalledWith(expect.anything(), "stopped");
+      expect(h.answer()).not.toBe("accepted");
+      if (arrived === "停止の印")
+        next.reject(new Error(AI_REQUEST_STOPPED_BY_USER));
+      else next.resolve(useTool(update));
+      await vi.waitFor(() => {
+        expect(h.outcomes()).toEqual(["pending_approval", "failed"]);
+        expect(terminals()).toEqual(ids);
+      });
+      await tick();
+      expect(settled).not.toHaveBeenCalled();
+    } finally {
+      next.resolve(useTool(update));
+      recorded.resolve('"recorded"');
+    }
     await expect(turn).resolves.toMatchObject({
       loopResult: {
         stoppedReason: "aborted",
@@ -569,6 +604,7 @@ it.each(["停止の印", "最後まで届いた応答"])(
     });
     expect(h.outcomes()).toEqual(["pending_approval", "failed"]);
     expect(h.model).toHaveBeenCalledTimes(2);
+    expect(terminals()).toEqual(ids);
     expect(updateWriter).not.toHaveBeenCalled();
     h.notIssued();
   },
@@ -593,6 +629,60 @@ function setupHold(deliver: () => boolean = () => true) {
   };
   return { h, asked: asked.promise, sendQuestion, reply, notStarted };
 }
+
+it.each(["画面の断り", "Main の再検証失敗"])(
+  "付箋の控えを待つ間の%sで進行中の次の送信を切る",
+  async (why) => {
+    const { h, asked, reply, notStarted } = setupHold();
+    const next = deferred<string>();
+    h.model.mockReturnValueOnce(next.promise);
+    const abort = vi.spyOn(h.backend, "abortChatStream");
+    const turn = h.start();
+    await h.opened();
+    await vi.waitFor(() => expect(h.model).toHaveBeenCalledTimes(2));
+    expect(h.answer()).toBe("accepted");
+    const { requestId } = await asked;
+    if (why === "画面の断り") {
+      await h.owner.answer(h.context, {
+        requestId,
+        refusal: "authority-revoked",
+      });
+    } else {
+      vi.spyOn(h.backend, "dbExecute").mockRejectedValueOnce(new Error());
+      await reply();
+    }
+    next.reject(new Error(AI_REQUEST_STOPPED_BY_USER));
+    await expect(turn).resolves.toMatchObject({
+      loopResult: { stoppedReason: "aborted" },
+    });
+    expect(abort).toHaveBeenCalledExactlyOnceWith(
+      (h.model.mock.calls[1]![0] as AgentWireArgs).auditContext.executionId,
+    );
+    notStarted();
+  },
+);
+
+it.each([ask, remove])(
+  "送信のない $name の期限切れでは送信を切らない",
+  async (call) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const h = setup([call], { omit: "flag" });
+    const abort = vi.spyOn(h.backend, "abortChatStream");
+    const turn = h.start();
+    if (call === ask) await h.question;
+    else await h.opened(false);
+    await vi.advanceTimersByTimeAsync(
+      call === ask
+        ? MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS
+        : AGENT_APPROVAL_WAIT_TIMEOUT_MS,
+    );
+    await expect(turn).resolves.toMatchObject({
+      loopResult: { stoppedReason: "aborted" },
+    });
+    expect(h.model).toHaveBeenCalledOnce();
+    expect(abort).not.toHaveBeenCalled();
+  },
+);
 
 it("切り出した削除も、承認の後に画面が付箋を控えてから始める", async () => {
   const { h, asked, sendQuestion, reply, notStarted } = setupHold();
@@ -1108,18 +1198,87 @@ it("許可の消費後でも Native に渡す前に受付から60秒を過ぎた
   expect(h.outcomes()).toEqual(["pending_approval", "failed"]);
 });
 
-it("承認の記録に失敗したら未決着を記録して次回の回収に残す", async () => {
-  const h = setup();
-  vi.mocked(h.recorder.decideApproval).mockRejectedValueOnce(new Error());
-  const turn = h.start();
-  await h.opened();
-  await h.loopEnd;
-  h.answer();
-  await turn;
-  expect(h.failed).toHaveBeenCalledOnce();
-  expect(h.outcomes()).toEqual(["pending_approval"]);
-  h.notIssued();
-});
+for (const language of ["ja", "en"] as const) {
+  it.each([
+    "approved",
+    "rejected",
+    "expired",
+    "superseded",
+    "stop",
+    "switch",
+    "quit",
+    "failed",
+    "unknown",
+    "record-approved",
+    "record-rejected",
+    "record-expired",
+  ])(
+    `決着の行に承認待ちを残さず、承認の記録に失敗したら未決着を記録して次回の回収に残す: ${language} %s`,
+    async (why) => {
+      const expired = why.endsWith("expired");
+      if (expired) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const h = setup();
+      const start = h.owner.start;
+      vi.spyOn(h.owner, "start").mockImplementation((context, request) =>
+        start(context, { ...request, loop: { ...request.loop, language } }),
+      );
+      const recordFailed = why.startsWith("record-");
+      if (recordFailed) {
+        const record = expired
+          ? h.recorder.invalidateApproval
+          : h.recorder.decideApproval;
+        vi.mocked(record).mockRejectedValueOnce(new Error());
+      }
+      if (why === "failed" || why === "unknown")
+        h.writer.mockRejectedValueOnce(
+          new Error(
+            why === "failed"
+              ? "event 'e1' version conflict: expected 1, found 2"
+              : "unknown",
+          ),
+        );
+      const turn = h.start();
+      await h.opened();
+      await h.loopEnd;
+      if (why === "switch" || why === "quit") {
+        if (why === "switch") await h.owner.quiesceForWorkspaceSwitch();
+        else await h.owner.shutdown();
+        await expect(turn).rejects.toThrow(/ABORTED/);
+        return;
+      }
+      if (expired)
+        await vi.advanceTimersByTimeAsync(AGENT_APPROVAL_WAIT_TIMEOUT_MS);
+      else if (why === "stop") expect(h.stop()).toBe(true);
+      else {
+        if (why === "superseded") h.version.mockReturnValue(2);
+        expect(
+          h.answer(why.endsWith("rejected") ? "rejected" : "approved"),
+        ).toBe("accepted");
+      }
+      const result = await turn;
+      if (result.status !== "completed" || !result.loopResult)
+        throw new Error("missing loop result");
+      const { toolCallRecords, usage } = result.loopResult;
+      expect(toolCallRecords).toHaveLength(1);
+      if (recordFailed) {
+        expect(h.failed).toHaveBeenCalledOnce();
+        expect(h.outcomes()).toEqual(["pending_approval"]);
+        h.notIssued();
+        const tokens =
+          AGENT_APPROVAL_FIXED_TEXT_LOCALES[language].pending.length;
+        expect(usage.totalTokens).toBe(tokens);
+        expect(toolCallRecords[0]).toMatchObject({
+          resultSummary: AGENT_RUN_FIXED_TEXT_LOCALES[language].notExecuted,
+          tokensUsed: tokens,
+        });
+      }
+      if (why === "failed" || why === "unknown")
+        expect(h.outcomes()).toEqual(["pending_approval", why]);
+      for (const text of Object.values(AGENT_APPROVAL_FIXED_TEXT_LOCALES))
+        expect(JSON.stringify(toolCallRecords)).not.toContain(text.pending);
+    },
+  );
+}
 
 it("承認の記録中に停止したら許可を発行しない", async () => {
   const h = setup();

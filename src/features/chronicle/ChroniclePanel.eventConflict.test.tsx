@@ -62,6 +62,10 @@ vi.mock("@/features/codex/components/CodexContentEditor", () => ({
   ),
 }));
 
+// 最初の一覧と詳細欄の表示は、混んだ機械だと Testing Library の既定では足りない。
+const UI_WAIT = { timeout: 10_000 };
+vi.setConfig({ testTimeout: 60_000 });
+
 const EVENT_ID = "event-1";
 const WORKSPACE = "/chronicle-conflict.gdx";
 const DRAFT = "打ちかけの題";
@@ -154,9 +158,13 @@ async function open() {
   });
   useProjectStore.setState({ currentProjectId: row.projectId });
   const view = render(<ChroniclePanel />);
-  await screen.findByText(row.title);
+  await screen.findByText(row.title, undefined, UI_WAIT);
   act(() => useChronicleStore.getState().setSelectedEventId(row.id));
-  const title = await screen.findByDisplayValue<HTMLInputElement>(row.title);
+  const title = await screen.findByDisplayValue<HTMLInputElement>(
+    row.title,
+    undefined,
+    UI_WAIT,
+  );
   vi.useFakeTimers();
   return { row, update, title, unmount: view.unmount };
 }

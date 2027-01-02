@@ -191,7 +191,7 @@ describe("version restore", () => {
     expect(mocks.scheduleSceneIndex).not.toHaveBeenCalled();
   });
 
-  it("restores the selected body with only text nodes in the saved count", async () => {
+  it("restores the selected body and counts the ruby base, not its reading", async () => {
     const content = rubyDoc("橋", "そら");
     open(null, content);
     await restore();
@@ -199,7 +199,7 @@ describe("version restore", () => {
       expect.objectContaining({
         revisionId: "revision-1",
         content,
-        charCount: 1,
+        charCount: 3,
       }),
     );
   });

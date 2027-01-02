@@ -916,27 +916,21 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     });
   });
 
-  it("refuses the delete when a scene's row cannot be read, so an Undo cannot put its fields back", async () => {
-    useTreeStore.setState({ nodes: [sceneNode] });
+  it("falls back to the create fields when a scene's snapshot cannot be read", async () => {
     vi.mocked(api.loadTreeNodeRestoreSnapshot).mockRejectedValue(
       new Error("db unavailable"),
     );
     vi.mocked(api.loadSceneContent).mockResolvedValue("scene-body");
-    try {
-      await expect(
-        useTreeStore.getState().deleteNode(sceneNode.id, {
-          confirmed: CONFIRMED_IN_EXISTING_DIALOG,
-        }),
-      ).resolves.toBe(false);
-    } finally {
-      vi.mocked(api.loadTreeNodeRestoreSnapshot)
-        .mockReset()
-        .mockResolvedValue(null);
+    await deleteAndUndo([sceneNode]);
+    const calls = vi.mocked(api.createNode).mock.calls;
+    expect(calls).toHaveLength(1);
+    for (const call of calls) {
+      expect(call[1]).not.toHaveProperty("restoreState");
     }
-    expect(api.deleteNode).not.toHaveBeenCalled();
-    expect(useTreeStore.getState().nodes.map((n) => n.id)).toContain(
-      sceneNode.id,
-    );
+    const sceneCall = calls.find(
+      (c) => (c[0] as { id: string }).id === "scene-a",
+    )!;
+    expect(sceneCall[0]).toMatchObject({ content: "scene-body" });
   });
 
   it("削除前の名前の変更を再作成後にも取り消し、やり直せる", async () => {
@@ -1758,7 +1752,7 @@ describe("treeStore deleteNodes over a selection", () => {
     },
   );
 
-  it("まとめての削除では、行を読めない場面が 1 つでもあれば、どれも消さない", async () => {
+  it("まとめての削除では、行を読めない場面も本文を読めれば削除する", async () => {
     useTreeStore.setState({
       nodes: ["A", "B"].map((id) => ({
         ...baseNode,
@@ -1774,13 +1768,12 @@ describe("treeStore deleteNodes over a selection", () => {
     try {
       await expect(
         useTreeStore.getState().deleteNodes(["A", "B"]),
-      ).resolves.toBe(false);
+      ).resolves.toBe(true);
     } finally {
       row.mockReset().mockResolvedValue(null);
     }
-    expect(toast.error).toHaveBeenCalled();
-    expect(api.deleteNode).not.toHaveBeenCalled();
-    expect(useTreeStore.getState().nodes.map((n) => n.id)).toEqual(["A", "B"]);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(useTreeStore.getState().nodes).toEqual([]);
   });
 
   it("keeps going after a real failure, and returns false only then", async () => {

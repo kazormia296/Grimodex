@@ -257,7 +257,7 @@ describe("BrowserMock AI audit ledger", () => {
     });
     owned.push(reopened);
     expect(reopenDirty).not.toHaveBeenCalled();
-  }, 15_000);
+  }, 60_000); // DB の作成と移行を繰り返すので、混んだ機械では数十秒かかる
 
   it("does not resolve an audit append before its persistent durability ACK", async () => {
     let releaseDurability!: () => void;

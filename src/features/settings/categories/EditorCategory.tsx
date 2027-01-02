@@ -412,6 +412,14 @@ export function EditorCategory() {
           />
         </SettingRow>
       </SettingSection>
+      <SettingSection title={t("settings.editor.rubySection")}>
+        <SettingRow
+          label={t("settings.editor.autoRuby")}
+          description={t("settings.editor.autoRubyDesc")}
+        >
+          <SettingToggle settingKey="editor.autoRuby" defaultValue={false} />
+        </SettingRow>
+      </SettingSection>
       <SettingSection title={t("settings.editor.paragraphStyle")}>
         <SettingRow
           label={t("settings.editor.paragraphIndent")}

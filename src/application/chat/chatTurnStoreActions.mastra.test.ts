@@ -325,6 +325,9 @@ function executionContext(): MastraTurnExecutionContext {
     tokenBudgetMessage: "budget",
     userQuestionLimitMessage: "questions",
     fallbackSystem: "system",
+    researchInstructions: "research instructions",
+    researchLimit: "research limit",
+    recordResearchUsage: vi.fn(),
     tools: [],
     set: vi.fn() as never,
     userQuestionRuntime: {} as never,
@@ -416,6 +419,17 @@ describe("Mastra renderer turn admission", () => {
     ).toBe(true);
   });
 
+  it("admits run_research as a main tool", () => {
+    expect(chatTurnMastraEngine.mainToolNames).toContain("run_research");
+    expect(
+      chatTurnMastraEngine.shouldUse({
+        ...eligibility,
+        mainToolNames: chatTurnMastraEngine.mainToolNames,
+        tools: ["run_research"],
+      }),
+    ).toBe(true);
+  });
+
   it("admits an eligible tool subset", () => {
     expect(chatTurnMastraEngine.shouldUse(eligibility)).toBe(true);
   });
@@ -424,6 +438,7 @@ describe("Mastra renderer turn admission", () => {
     expect(chatTurnMastraEngine.mainToolNames).toEqual([
       ...M4_READ_TOOL_NAMES,
       ...MASTRA_UI_TOOL_NAMES,
+      "run_research",
     ]);
   });
 
@@ -658,7 +673,117 @@ describe("Mastra turn wiring", () => {
   );
 
   it.each([
-    ["length", true, false],
+    [
+      "開始と終了が 1 組で、終了が重ねて届く",
+      ["started", "finished", "finished"],
+      [1],
+    ],
+    [
+      "開始と終了が 2 組、先に 2 件の開始",
+      ["started", "started", "finished", "finished"],
+      [1, 2],
+    ],
+    [
+      "開始と終了が 2 組、交互",
+      ["started", "finished", "started", "finished"],
+      [1, 2],
+    ],
+  ] as const)(
+    "調べ役の使用量は、開始と終了の組ごとに 1 回ずつ、表示中でなくても記録する（%s）",
+    async (_, phases, recordedTokensIn) => {
+      const usage = {
+        totalTokens: 8,
+        tokensIn: 5,
+        tokensOut: 3,
+        cost: 0.01,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        estimatedInputTokens: 5,
+        normalizedActualInputTokens: 5,
+        deltaInputTokens: 0,
+        requestCount: 1,
+      };
+      mastraMocks.start.mockReset().mockImplementation(async () => {
+        const listener = mastraMocks.listenProgress.mock.lastCall?.[1];
+        expect(listener).toBeDefined();
+        // 終了の件ごとに違う使用量を届け、どの件が記録されたかを値で確かめる。
+        let finishes = 0;
+        for (const phase of phases) {
+          if (phase === "finished") finishes += 1;
+          listener!({
+            turnId: admission.turnId,
+            event: {
+              kind: "research",
+              phase,
+              totalCalls: 0,
+              maxCalls: 3,
+              ...(phase === "finished" && {
+                usage: { ...usage, tokensIn: finishes },
+              }),
+            },
+          } as never);
+        }
+        return { kind: "completed", response: { blocks: [] } };
+      });
+      mastraMocks.registerQuestion.mockResolvedValue(vi.fn());
+      mastraMocks.listenProgress.mockResolvedValue(vi.fn());
+      mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
+      const attempt = createMastraTurnAttempt(admission, {
+        claimMastraTurn: () => true,
+        hasActiveMastraTurn: () => false,
+        releaseMastraTurn: vi.fn(),
+      })!;
+      await attempt.preflight;
+      const context = executionContext();
+      context.isCurrentTurn = () => false;
+      context.isAborted = () => true;
+      await attempt.run(context);
+      expect(
+        vi
+          .mocked(context.recordResearchUsage!)
+          .mock.calls.map(([recorded]) => recorded.tokensIn),
+      ).toEqual(recordedTokensIn);
+      expect(context.set).not.toHaveBeenCalled();
+    },
+  );
+
+  it("adds research instructions only when the request includes run_research", async () => {
+    mastraMocks.start.mockReset().mockResolvedValue({
+      kind: "completed",
+      response: { blocks: [] },
+    });
+    mastraMocks.registerQuestion.mockResolvedValue(vi.fn());
+    mastraMocks.listenProgress.mockResolvedValue(vi.fn());
+    mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
+    const attempt = createMastraTurnAttempt(admission, {
+      claimMastraTurn: () => true,
+      hasActiveMastraTurn: () => false,
+      releaseMastraTurn: vi.fn(),
+    })!;
+    await attempt.preflight;
+    const context = executionContext();
+    await attempt.run({ ...context, tools: [{ name: "run_research" }] });
+    expect(mastraMocks.start.mock.calls[0]![0].loop.research).toEqual({
+      instructions: "research instructions",
+      limitMessage: "research limit",
+    });
+
+    mastraMocks.start.mockClear();
+    const withoutResearch = createMastraTurnAttempt(admission, {
+      claimMastraTurn: () => true,
+      hasActiveMastraTurn: () => false,
+      releaseMastraTurn: vi.fn(),
+    })!;
+    await withoutResearch.preflight;
+    await withoutResearch.run(executionContext());
+    expect(mastraMocks.start.mock.calls[0]![0].loop).not.toHaveProperty(
+      "research",
+    );
+  });
+
+  it.each([
+    ["length", true, true],
+    ["content_filter", false, false],
     ["max_tokens", true, true],
     ["end_turn", false, false],
     [undefined, false, false],
@@ -1733,6 +1858,41 @@ describe("Mastra の道具だけの返答の保存", () => {
         [other.id, []],
         [session.id, ["always-1"]],
       ]);
+    });
+
+    it("通常の会話を Main へ渡す開始要求は、system を一つだけ持つ", async () => {
+      mastraMocks.agentOffOpen = true;
+      onTestFinished(() => {
+        mastraMocks.agentOffOpen = false;
+      });
+      // 参照の行（system）が履歴に残っている会話。
+      const reference = {
+        ...admission.userMessage,
+        id: "reference-1",
+        sessionId: session.id,
+        role: "system" as const,
+        content: "参照の行",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+      useChatStore.setState({
+        agentMode: false,
+        activeSessionId: session.id,
+        messages: [reference],
+      });
+      respond({ finalText: "回答", toolCallRecords: [] });
+      await chat().sendMessage("質問");
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      const [request] = mastraMocks.start.mock.calls[0]!;
+      expect(
+        request.messages.filter(
+          ({ role }: { role: string }) => role === "system",
+        ),
+      ).toHaveLength(1);
+      expect(request.messages[0]).toMatchObject({
+        role: "system",
+        content: "参照の行",
+      });
+      expect(request.loop.fallbackSystem).toBe("参照の行");
     });
 
     it("busy から従来経路に移った回の実行中は別の会話を開始せず、終了後は送信できる", async () => {

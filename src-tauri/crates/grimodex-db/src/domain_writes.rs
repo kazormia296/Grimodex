@@ -12450,7 +12450,14 @@ mod tests {
         retry.session_id = "tree-delete-session-after-restart".to_string();
         retry.event_uid = "tree-delete-event-after-restart".to_string();
         let replayed = tree_node_delete(&db, retry).expect("replay subtree delete");
-        assert_eq!(replayed, first);
+        // 再送は保存された応答を返す。取り消しの行（restoreRows）は保存しないので、再送には無い。
+        assert!(replayed.get("restoreRows").is_none());
+        let mut expected = first.clone();
+        expected
+            .as_object_mut()
+            .expect("delete response is an object")
+            .remove("restoreRows");
+        assert_eq!(replayed, expected);
 
         db.with_conn(|conn| {
             let keys = conn

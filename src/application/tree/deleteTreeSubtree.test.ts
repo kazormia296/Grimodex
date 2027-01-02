@@ -475,14 +475,21 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
       node("b", "folder"),
       node("c", "folder"),
     ]);
-    testPorts.loadRestoreSnapshot = async (id) => ({
-      ...snapshot(`body-${id}`),
-      restoreState: { unplacedBeatsDoc: id === "b" ? "bad" : "[null]" },
-    });
+    testPorts.loadRestoreSnapshot = async (id) => {
+      if (id === "a") throw new Error("read");
+      return {
+        ...snapshot(id),
+        restoreState: { unplacedBeatsDoc: id === "b" ? "bad" : "[null]" },
+      };
+    };
     await deleteTreeSubtree("folder", testPorts);
     const captures = vi.mocked(testPorts.captureTrash).mock.calls;
     expect(captures.map(([capture]) => capture)).toMatchObject([
-      { node: { id: "a" }, content: "body-a" },
+      {
+        node: { id: "a" },
+        content: "content",
+        sceneFields: { chronicleUnreadable: true, aliasesUnreadable: true },
+      },
       { node: { id: "b" }, beats: "bad" },
       { node: { id: "c" }, beats: "[null]" },
     ]);
@@ -527,17 +534,18 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
     expect(testPorts.loadSceneContent).not.toHaveBeenCalled();
   });
 
-  it("場面の行を読めない時は、本文が読めても削除を始めずに知らせる", async () => {
+  it("falls back to the scene content read when the row cannot be read, and logs it", async () => {
     const testPorts = ports([node("scene", null)]);
-    const error = new Error("x");
-    testPorts.loadRestoreSnapshot = vi.fn().mockRejectedValue(error);
+    testPorts.loadRestoreSnapshot = vi.fn().mockRejectedValue(new Error("x"));
     const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
 
-    await expect(deleteTreeSubtree("scene", testPorts)).resolves.toBe(false);
+    await deleteTreeSubtree("scene", testPorts);
+    await testPorts.history[0]!.undo();
 
-    expect(testPorts.deletePersisted).not.toHaveBeenCalled();
-    expect(testPorts.history).toEqual([]);
-    expect(testPorts.notifyDeleteFailure).toHaveBeenCalledWith(error);
+    expect(testPorts.restorePersisted).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "scene" }),
+      "content",
+    );
     expect(warn).toHaveBeenCalledWith(
       "tree",
       "undo snapshot unreadable",
@@ -1116,7 +1124,7 @@ describe("deleteTreeSubtree: a folder with a subtree (DR-UND-2)", () => {
 });
 
 describe("findDeleteReadFailure (まとめての削除の前)", () => {
-  it("場面の行が読めなければ、本文が読めていても失敗を返す", async () => {
+  it("メモの行が読めなければ、本文が読めていても失敗を返す", async () => {
     const error = new Error("row");
     const readable: TreeNodeRestoreSnapshot = {
       content: "本文",
@@ -1125,7 +1133,7 @@ describe("findDeleteReadFailure (まとめての削除の前)", () => {
       restoreState: {},
     };
     const result = await findDeleteReadFailure(
-      [node("a", null), node("b", null)],
+      [node("a", null, "note"), node("b", null, "note")],
       ["a", "b"],
       {
         checkRows: async () => {
@@ -1135,6 +1143,7 @@ describe("findDeleteReadFailure (まとめての削除の前)", () => {
           if (id === "b") throw error;
           return readable;
         },
+        loadSceneContent: async () => "本文",
       },
     );
     expect(result).toEqual({ error });

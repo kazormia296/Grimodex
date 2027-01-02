@@ -34,6 +34,7 @@ import {
   type DetectRenameResult,
   type RenameOccurrence,
   type RenameSourceText,
+  type RubySpan,
 } from "./detectOccurrences";
 import {
   applyReplacementsToDoc,
@@ -130,6 +131,7 @@ function toJsonString(raw: unknown): string | null {
 interface Flat {
   text: string;
   isRubyByOffset: boolean[];
+  rubies: RubySpan[];
 }
 
 function flattenJson(
@@ -139,8 +141,19 @@ function flattenJson(
 ): Flat | null {
   try {
     const doc = ProseMirrorNode.fromJSON(schema, JSON.parse(jsonStr));
-    const { text, flatIsRuby } = flattenDocForCodex(doc);
-    return { text, isRubyByOffset: flatIsRuby };
+    const { text, flatIsRuby, flatPmPos } = flattenDocForCodex(doc);
+    const rubies: RubySpan[] = [];
+    for (let from = 0; from < text.length; ) {
+      let to = from + 1;
+      if (flatIsRuby[from]) {
+        while (to < text.length && flatPmPos[to] === flatPmPos[from]) to++;
+        const annotation: unknown = doc.nodeAt(flatPmPos[from])?.attrs
+          .annotation;
+        rubies.push({ from, to, annotation: String(annotation ?? "") });
+      }
+      from = to;
+    }
+    return { text, isRubyByOffset: flatIsRuby, rubies };
   } catch (e) {
     // Never swallow silently: a skipped source would make the preview undercount
     // ("N件" reported with a scene missing) with no signal. The schema is the
@@ -196,6 +209,7 @@ export async function gatherRenameSources(
           refLabel: label,
           text: flat.text,
           isRubyByOffset: flat.isRubyByOffset,
+          rubies: flat.rubies,
           rawContent: json,
         });
       }
@@ -229,6 +243,7 @@ export async function gatherRenameSources(
           refLabel: e.name,
           text: flat.text,
           isRubyByOffset: flat.isRubyByOffset,
+          rubies: flat.rubies,
           rawContent: json,
         });
       }
@@ -275,6 +290,7 @@ export async function gatherRenameSources(
       ...source,
       text: flat.text,
       isRubyByOffset: flat.isRubyByOffset,
+      rubies: flat.rubies,
       rawContent: r.value,
     });
   }
@@ -375,8 +391,10 @@ export interface ApplyRenameParams {
   entryId: string;
   oldName: string;
   newName: string;
-  /** User-confirmed occurrences (caller filters out ruby + unchecked rows). */
+  /** User-confirmed occurrences (caller filters out partial-ruby + unchecked rows). */
   selected: RenameOccurrence[];
+  /** ルビの付いた旧名に付け直すふりがな。空文字ならルビを外して新しい名前だけにする。 */
+  rubyReading?: string;
 }
 
 /**
@@ -385,7 +403,8 @@ export interface ApplyRenameParams {
 export async function applyRenamePropagation(
   params: ApplyRenameParams,
 ): Promise<{ applied: number }> {
-  const { projectId, entryId, oldName, newName, selected } = params;
+  const { projectId, entryId, oldName, newName, selected, rubyReading } =
+    params;
   if (!newName || selected.length === 0) return { applied: 0 };
 
   const schema = getDocSchema();
@@ -396,7 +415,7 @@ export async function applyRenamePropagation(
     { source: RenameSourceText; spans: FlatSpan[] }
   >();
   for (const occ of selected) {
-    if (occ.ruby) continue; // ruby spans aren't rewritable
+    if (occ.ruby) continue; // partial ruby spans aren't rewritable
     const s = occ.source;
     const key = `${s.kind}:${s.refId}:${s.detailDefinitionId ?? ""}`;
     let g = groups.get(key);
@@ -448,7 +467,7 @@ export async function applyRenamePropagation(
         source.kind === "codex-detail" ? detailSchemaFor(oldValue) : schema,
         JSON.parse(oldValue),
       );
-      const res = applyReplacementsToDoc(doc, spans, newName);
+      const res = applyReplacementsToDoc(doc, spans, newName, rubyReading);
       if (res.applied === 0) continue;
       const nextJson = res.doc.toJSON();
       newValue = JSON.stringify(nextJson);

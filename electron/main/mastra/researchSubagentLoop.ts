@@ -4,6 +4,10 @@ import {
 } from "../../shared/agentPayloadRenderer.js";
 import { RESEARCH_SUBAGENT_TOOL_NAMES } from "../../shared/researchToolDefinitions.js";
 import { AgentToolGuidanceError } from "../../shared/agentToolFailure.js";
+import {
+  cacheTokenCounts,
+  shortenLargestReadResult,
+} from "../../shared/agentWindowOverflow.js";
 import { AI_REQUEST_STOPPED_BY_USER } from "../../shared/aiRequestStop.js";
 import type { MastraResearchUsage } from "../../shared/mastraAgentTurnWire.js";
 import type {
@@ -12,6 +16,7 @@ import type {
 } from "./agentAuditSink.js";
 import type { AgentSendGuard } from "./agentLanguageModel.js";
 import {
+  type AgentLimitReason,
   createAgentLoopRuleState,
   DEFAULT_MAX_USER_QUESTIONS,
   deriveResearchSubagentMaxToolCalls,
@@ -50,6 +55,8 @@ interface ResearchSubagentInput {
   readonly tokenBudget: number;
   readonly maxToolCalls: number;
   readonly maxUserQuestions?: number;
+  /** 窓のうち、出力の予約と余白を除いた入力の分。 */
+  readonly inputWindowTokens: number;
   readonly toolDefinitions: readonly AgentWireToolDefinition[];
   readonly bindings: readonly MastraAgentToolBinding[];
   readonly instructions: string;
@@ -267,28 +274,54 @@ export async function runResearchSubagent(input: ResearchSubagentInput) {
       },
       prepareSend(request) {
         let messages = request.messages;
-        const reason = getAgentLimitReason(state);
-        if (reason && !state.limitMessageInserted) {
-          state = insertLimitMessage(state);
+        const payloadRoute = {
+          provider: assertSupportedAgentProvider(request.provider, request),
+          apiVariant: request.apiVariant,
+          toolProtocol: request.resolvedToolProtocol ?? "native",
+        };
+        const countOnce = cacheTokenCounts(countTokens);
+        const tools = () => (state.limitMessageInserted ? [] : request.tools);
+        /** 窓を超えた量。 */
+        const count = () => {
+          estimate = [
+            input.instructions,
+            ...renderAgentConversationPayloads(payloadRoute, messages),
+            ...renderAgentToolPayloads(payloadRoute, tools()),
+          ].reduce((sum, payload) => sum + countOnce(payload), 0);
+          return estimate - input.inputWindowTokens;
+        };
+        const closeTools = (reason: AgentLimitReason) => {
+          state = insertLimitMessage(state, reason);
           const content = selectAgentControlMessage(reason, {
             uiLanguage: "",
             callLimitMessage: limitMessage,
             tokenBudgetMessage: limitMessage,
           });
           messages = [...messages, { role: "user", content }];
-        }
-        const tools = state.limitMessageInserted ? [] : request.tools;
-        const payloadRoute = {
-          provider: assertSupportedAgentProvider(request.provider, request),
-          apiVariant: request.apiVariant,
-          toolProtocol: request.resolvedToolProtocol ?? "native",
         };
-        estimate = [
-          input.instructions,
-          ...renderAgentConversationPayloads(payloadRoute, messages),
-          ...renderAgentToolPayloads(payloadRoute, tools),
-        ].reduce((sum, payload) => sum + countTokens(payload), 0);
-        return { ...request, tools, messages };
+        const reason = getAgentLimitReason(state);
+        if (reason && !state.limitMessageInserted) closeTools(reason);
+        let overflow = count();
+        if (
+          overflow > 0 &&
+          !state.limitMessageInserted &&
+          messages.some(({ role }) => role === "tool_result")
+        ) {
+          closeTools("limit_tokens");
+          overflow = count();
+        }
+        // 道具の定義を外しても窓を超える時は、集めた結果を入る分まで短くする。
+        while (overflow > 0) {
+          const shortened = shortenLargestReadResult(
+            messages,
+            overflow,
+            countOnce,
+          );
+          if (!shortened) break;
+          messages = shortened;
+          overflow = count();
+        }
+        return { ...request, tools: tools(), messages };
       },
       observeResponse(response) {
         lastText = response.blocks

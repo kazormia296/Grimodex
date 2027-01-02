@@ -1752,6 +1752,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       const failure = await findDeleteReadFailure(get().nodes, ids, {
         checkRows: api.checkTreeNodeRestoreRows,
         loadRestoreSnapshot: api.loadTreeNodeRestoreSnapshot,
+        loadSceneContent: api.loadSceneContent,
       });
       // 読む間に作品か作業場が変わっていたら、別の作品を消さず、知らせも出さない。
       if (

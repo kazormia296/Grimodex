@@ -2421,6 +2421,29 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     expect(beatsInDb()).toEqual([row("typed"), { ...listed, id: separate.id }]);
   });
 
+  it("DB の本文と列に同じ番号・同じ文のビートがあれば、列の行は持たず、本文にだけ残す", async () => {
+    db.row.content = withBeat(inBody);
+    db.row.unplacedBeatsDoc = JSON.stringify([saved, { ...inBody }]);
+    await leaveUnsaved((editor) => append(editor, " mine"));
+    typeBeat("typed");
+    await reopen();
+    await flush().catch(() => undefined);
+    expect(placedInDb()).toEqual([[inBody.id, "in body"]]);
+    expect(beatsInDb()).toEqual([row("typed")]);
+  });
+
+  it("保存が失敗して残った画面を閉じた直後は、打った字を列から外さない（保存の結果を待つ）", async () => {
+    const view = render(pane(mode));
+    await editable(view.container);
+    typeBeat("typed");
+    act(() => void append(editorIn(view.container), " mine"));
+    db.beforeBodySave.mockReturnValueOnce("save failed");
+    view.unmount();
+    expect(current().map((beat: UnplacedBeat) => textOf(beat))).toContain(
+      "typed",
+    );
+  });
+
   it("捨てた後も開いたままの画面は、本文から外したビートを列に持ち、次の編集と組で保存する", async () => {
     db.row.content = withBeat(inBody);
     const view = render(pane(mode));

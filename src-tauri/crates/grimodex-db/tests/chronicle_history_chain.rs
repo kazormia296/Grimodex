@@ -403,6 +403,26 @@ fn stacked_bulk_dates_over_two_events_round_trip() -> Result<()> {
     Ok(())
 }
 
+/// JSON の中で書き方が変わる id（引用符と逆斜線）の出来事でも、まとめ操作の履歴を付け替えること。
+#[test]
+fn escaped_event_id_rebinds_the_bulk_history() -> Result<()> {
+    let db = seeded()?;
+    let id = r#"q"\1"#;
+    db.with_conn(|c| {
+        Ok(c.execute(
+            "INSERT INTO events(id,project_id,title,ordinal,version)
+             VALUES(?1,'default-project','Q','a2',1)",
+            [id],
+        )?)
+    })?;
+    let date = bulk(&db, "date-escaped", json!([date_op(id, 1, 30)]))?;
+    let edit = title(&db, id, 2, "T")?;
+    undo_n(&db, &edit, 1, "undo title")?;
+    undo_n(&db, &date, 1, "undo date")?;
+    assert_eq!(state(&db, id), row("Q", None, 0, 5));
+    Ok(())
+}
+
 /// 旧い形式（出来事の写し全体を持つまとめ操作の履歴）の再生も、付け替えること。
 #[test]
 fn full_snapshot_bulk_journal_rebinds_the_edit_before_it() -> Result<()> {

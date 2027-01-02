@@ -116,6 +116,11 @@ import {
   RESEARCH_SUBAGENT_TOOL,
   RESEARCH_TOOL_DEFINITION,
 } from "../shared/researchToolDefinitions.js";
+import {
+  cacheTokenCounts,
+  getWindowOverflowTokens,
+  shortenLargestReadResult,
+} from "../shared/agentWindowOverflow.js";
 import { createResearchTool } from "./mastraResearchTool.js";
 import type { CoreTokenizer } from "../shared/mastraRead/tokenizer.js";
 import {
@@ -123,6 +128,7 @@ import {
   isAgentModelError,
 } from "./mastra/agentModelPolicy.js";
 import {
+  type AgentLimitReason,
   createAgentLoopRuleState,
   getAgentLimitReason,
   insertLimitMessage,
@@ -684,19 +690,23 @@ function hasReadableBlocks(response: AgentWireResponse | null): boolean {
 }
 
 /**
- * 解釈の前の応答の道具の呼出し。引数が object でない物は、adapter と同じく `{}` で記録し、実行しない。
+ * 解釈の前の応答の道具の呼出し。引数が object でない・読めなかった物は、adapter と同じく `{}` で記録し、実行しない。
  */
 function responseToolUses(response: AgentWireResponse) {
   return response.blocks.flatMap((block) => {
     if (block.type !== "tool_use") return [];
     const input: unknown = block.input;
     const valid =
-      typeof input === "object" && input !== null && !Array.isArray(input);
+      !block.inputUnreadable &&
+      typeof input === "object" &&
+      input !== null &&
+      !Array.isArray(input);
     return [
       {
         id: block.id,
         name: block.name,
         input: valid ? block.input : {},
+        inputUnreadable: block.inputUnreadable,
         valid,
       },
     ];
@@ -1127,7 +1137,7 @@ export function createMastraTurnOwner(
   const stopTurn = (turn: Turn, observed = true) => {
     turn.userStop = true;
     if (observed) turn.cancelObserved = true;
-    else turn.stopStream?.();
+    turn.stopStream?.();
     if (!observed || turn.detached) void closeAndDrain(turn, "stopped");
   };
 
@@ -1805,10 +1815,11 @@ export function createMastraTurnOwner(
             executionId: args.auditContext.executionId,
             chatMessageId: turn.chatMessageId,
             model: args.model ?? turn.recordingStarted.modelId,
-            toolUses: toolUses.map(({ id, name, input }) => ({
+            toolUses: toolUses.map(({ id, name, input, inputUnreadable }) => ({
               id,
               name,
               input,
+              inputUnreadable,
             })),
           });
           if (result !== "recorded") turn.recordingRefused = true;
@@ -3730,17 +3741,23 @@ export function createMastraTurnOwner(
               } finally {
                 // 成否によらず、この後の読みは今の保存値から作る。
                 turnReadBindings?.clear();
-                // 強制中断・決定の記録失敗では pending のまま回収に任せる。
-                if (
-                  settlement &&
-                  turn.forcedCause === null &&
-                  !exchange?.recordFailed
-                )
-                  await settlement(
-                    exchange?.result.kind === "rejected"
-                      ? "rejected"
-                      : "failed",
-                  );
+                if (settlement && turn.forcedCause === null) {
+                  // 決定を記録できなければ行だけを閉じ、結び付きは次の回収に残す。
+                  if (exchange?.recordFailed)
+                    recordDetachedResult(
+                      key,
+                      pending.tokensUsed,
+                      "failed",
+                      { kind: "aborted" },
+                      null,
+                    );
+                  else
+                    await settlement(
+                      exchange?.result.kind === "rejected"
+                        ? "rejected"
+                        : "failed",
+                    );
+                }
               }
             };
             const result = settle();
@@ -4046,9 +4063,8 @@ export function createMastraTurnOwner(
           turn.assertCurrentMemoryRun?.();
 
           let messages = auditRequest.messages;
-          const limitReason = getAgentLimitReason(loopState);
-          if (limitReason !== null && !loopState.limitMessageInserted) {
-            loopState = insertLimitMessage(loopState);
+          const closeTools = (limitReason: AgentLimitReason) => {
+            loopState = insertLimitMessage(loopState, limitReason);
             // 定義は送信に残すが、送信準備が失敗しても実行は許可しない。
             declaredToolNames.clear();
             messages = [
@@ -4061,7 +4077,10 @@ export function createMastraTurnOwner(
                 ),
               },
             ];
-          }
+          };
+          const limitReason = getAgentLimitReason(loopState);
+          if (limitReason !== null && !loopState.limitMessageInserted)
+            closeTools(limitReason);
           const restrictedTools = turn.readOnlyContinuation
             ? readToolDefinitions
             : undefined;
@@ -4077,6 +4096,9 @@ export function createMastraTurnOwner(
               request.route.resolvedToolProtocol ??
               "native",
           };
+          const countTokens = cacheTokenCounts((text) =>
+            tokenizer.countTokens(text),
+          );
           const prepare = (
             tools?: AgentReadToolDefinition[],
             overflow?: ContextWindowExceededError,
@@ -4115,8 +4137,9 @@ export function createMastraTurnOwner(
                 envelopeTokens: 0,
                 safetyMarginTokens: TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
               },
-              (text) => tokenizer.countTokens(text),
+              countTokens,
             );
+            preparedRequest.messages = messages;
             preparedRequest.tools = tools ?? auditRequest.tools;
             preparedRequest.systemCacheSegments =
               finalized.transport.systemCacheSegments ?? null;
@@ -4135,9 +4158,27 @@ export function createMastraTurnOwner(
               cacheDowngradeReason: finalized.cacheDowngradeReason ?? null,
             };
           };
+          /** 窓を超えたら、集めた結果を入る分まで短くし、道具を閉じて答えさせる。 */
+          const prepareWithinWindow = (tools?: AgentReadToolDefinition[]) => {
+            while (true) {
+              try {
+                return prepare(tools);
+              } catch (error) {
+                const overflow = getWindowOverflowTokens(error);
+                const shortened =
+                  overflow > 0 &&
+                  shortenLargestReadResult(messages, overflow, countTokens);
+                if (!shortened) throw error;
+                messages = shortened;
+                // 最初の送信では、まだこの回の道具を使わせる。
+                if (ctx.sendIndex > 0 && !loopState.limitMessageInserted)
+                  closeTools("limit_tokens");
+              }
+            }
+          };
           try {
             const tools = restrictedTools ?? auditRequest.tools;
-            prepare(
+            prepareWithinWindow(
               turn.sessionVisible === true
                 ? restrictedTools
                 : tools.filter(({ name }) => !isUiOperationTool(name)),

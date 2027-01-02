@@ -11,7 +11,7 @@ import {
 
 const tokyo = {
   type: "ruby",
-  attrs: { base: "東京", annotation: "とうきょう" },
+  attrs: { base: "東京", annotation: "とうきょう", baseAuthorship: null },
 };
 const text = (text: string) => ({ type: "text", text });
 const dotted = (value: string) => ({
@@ -150,7 +150,10 @@ it("ルビの読みだけの変更は削除として扱わない", () => {
   editor.commands.setRuby("東京", "とうけい");
   vi.advanceTimersByTime(600);
   expect(inlineJSON()).toEqual([
-    { type: "ruby", attrs: { base: "東京", annotation: "とうけい" } },
+    {
+      type: "ruby",
+      attrs: { base: "東京", annotation: "とうけい", baseAuthorship: null },
+    },
   ]);
   expect(useTrashBinStore.getState().pendingQueue).toEqual([]);
 });

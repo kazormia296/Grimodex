@@ -926,7 +926,6 @@ export function createChatTurnStoreActions(
               agentApiVariant,
               aiSettings?.reasoningEffortOverride ?? undefined,
             );
-          // Accumulate tool calls for live metadata update
           const accToolCalls: ToolCallRecord[] = [];
           // 短絡: get_codex_entry が「事前に full body + custom details +
           // aliases が注入されているエントリ」に対して呼ばれた場合は、
@@ -1041,6 +1040,7 @@ export function createChatTurnStoreActions(
                   userQuestionLimitMessage:
                     agentControl.userQuestionLimitMessage,
                   fallbackSystem: systemPromptForAgent,
+                  ...runResearchSubagent,
                   dismissNote: agentControl.userDismissMessage,
                   onSendAccepted: (rebuilt) => {
                     if (queueTurn?.current?.() === false)

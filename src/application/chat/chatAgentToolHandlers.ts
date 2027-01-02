@@ -14,6 +14,7 @@ import type {
   AgentToolAuthorization,
   ToolResult,
 } from "@/features/chat/agent/agentTypes";
+import type { MastraResearchUsage } from "@/../electron/shared/mastraAgentTurnWire";
 import type { ThinkingParams } from "@/features/chat/agent/modelLimits";
 import { countTokens } from "@/features/chat/contextBuilder";
 import {
@@ -56,6 +57,54 @@ const SAFE_MASTRA_ONLY_EFFECTS = new Set(["read", "ui"]);
 const TOOL_EFFECT_BY_NAME = new Map(
   AGENT_TOOL_MANIFEST.map(({ name, effect }) => [name, effect]),
 );
+
+export function createResearchUsageRecorder(
+  record: RecordAiUsage,
+  input: {
+    model: string;
+    provider: string;
+    projectId: string;
+    messageId: string;
+    route: InputTokenRouteSnapshot | null;
+    estimatorFamily: InputTokenEstimatorFamily;
+    language: string;
+  },
+): (usage: MastraResearchUsage) => void {
+  return (usage) => {
+    if (usage.requestCount === 0) return;
+    void record({
+      surface: "agent",
+      model: input.model || undefined,
+      provider: input.provider,
+      projectId: input.projectId,
+      tokensIn: usage.tokensIn,
+      tokensOut: usage.tokensOut,
+      cacheReadTokens: usage.cacheReadTokens,
+      cacheWriteTokens: usage.cacheWriteTokens,
+      costUsd: usage.cost ?? null,
+      traceId: input.messageId,
+      refId: input.messageId,
+      metadata: input.route
+        ? buildInputTokenDriftMetadata({
+            scope: "agent-research",
+            projectId: input.projectId,
+            route: input.route,
+            estimatorFamily: input.estimatorFamily,
+            language: input.language,
+            contextPlanDigest: null,
+            totals: {
+              estimatedInputTokens: usage.estimatedInputTokens,
+              normalizedActualInputTokens: usage.normalizedActualInputTokens,
+              safetyMarginTokens: null,
+              cacheReadTokens: usage.cacheReadTokens,
+              cacheWriteTokens: usage.cacheWriteTokens,
+              requestCount: usage.requestCount,
+            },
+          })
+        : null,
+    });
+  };
+}
 
 export function hasUnsafeFallback(
   tools: readonly { readonly name: string }[],
@@ -396,9 +445,25 @@ export function createChatResearchSubagentHandler({
       ...union?.finish(),
     };
   };
-  const dispatch: DispatchResearchSubagent = (name, toolCallId, params) =>
-    name === RESEARCH_SUBAGENT_TOOL ? run(toolCallId, params) : null;
-  return Object.assign(dispatch, { callCount: () => callCount });
+  const dispatch = (
+    name: string,
+    toolCallId: string,
+    params: Record<string, unknown>,
+  ) => (name === RESEARCH_SUBAGENT_TOOL ? run(toolCallId, params) : null);
+  return Object.assign(dispatch, {
+    callCount: () => callCount,
+    researchInstructions: systemPrompt,
+    researchLimit: limitMessage,
+    recordResearchUsage: createResearchUsageRecorder(recordAiUsage, {
+      model,
+      provider,
+      projectId: turnProjectId,
+      messageId: assistantMessageId,
+      route: usageRoute,
+      estimatorFamily: tokenEstimatorFamily,
+      language: projectLanguage,
+    }),
+  });
 }
 
 export function createAskUserToolHandler(input: {

@@ -13,8 +13,11 @@ import {
   recordUnplacedBeatBasis,
   trackBodySave,
 } from "./unplacedBeatBasis";
-import { setLoadedBeats } from "./unplacedBeatLoad";
-import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
+import { discardBeatEdits, setLoadedBeats } from "./unplacedBeatLoad";
+import {
+  unplacedBeatEditRevision,
+  useUnplacedBeatsStore,
+} from "./unplacedBeatsStore";
 import type { UnplacedBeat } from "./unplacedBeatsStore";
 
 vi.mock("@/features/tree/api", () => ({ loadSceneFull: vi.fn() }));
@@ -154,5 +157,25 @@ describe("discardBeatEditsOnClose: 閉じた後に列が変わった時", () => 
     finish();
     await vi.waitFor(() => expect(ids()).toContain("b"));
     expect(ids()).not.toContain("c");
+  });
+});
+
+describe("discardBeatEdits: 捨てた列の編集", () => {
+  beforeEach(() => {
+    useUnplacedBeatsStore.getState().resetForProject();
+    clearAllUnplacedBeatBases();
+  });
+
+  it("捨てた後の列の行は、新しい版として扱われる（捨てると選んだ編集だけを置き換える）", () => {
+    const saved = [makeBeat("a", "a"), makeBeat("b", "b")];
+    recordUnplacedBeatBasis(ID, 1, beatDocOf(saved));
+    useUnplacedBeatsStore.getState().setBeats(ID, saved, "load");
+    useUnplacedBeatsStore
+      .getState()
+      .setBeats(ID, [makeBeat("a", "typed"), makeBeat("b", "b")], "user");
+    discardBeatEdits(ID);
+    const restored = beats().find(({ id }) => id === "a");
+    expect(restored?.content[0]?.text).toBe("a");
+    expect(unplacedBeatEditRevision(restored!.content)).toBeGreaterThan(0);
   });
 });

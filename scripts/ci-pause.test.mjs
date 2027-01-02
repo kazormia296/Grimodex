@@ -62,6 +62,24 @@ const PRODUCT_JOURNEY_JOB_IDS = [
   "electron-product-journeys-aggregate",
 ];
 
+// 合否を見ない子の上限と、子が始まるのを待つ上限。混んだ機械では node や python の
+// 起動だけで数秒かかるので、止まったままにしないためだけの値にする。
+const STALL_LIMIT_MS = 120_000;
+
+// 子が始まった印の file を待つ。操作が先に終わったら待つのをやめて、その失敗を出す。
+async function waitForStarted(file, operation) {
+  let settled = false;
+  void operation.then(() => { settled = true; });
+  const deadline = Date.now() + STALL_LIMIT_MS;
+  for (;;) {
+    try { await access(file); return; } catch (error) {
+      if (error.code !== "ENOENT" || Date.now() >= deadline) throw error;
+      if (settled) throw (await operation) ?? error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 async function readWorkflow(relativePath) {
   const source = await readFile(path.join(repoRoot, relativePath), "utf8");
   return yaml.load(source);
@@ -1589,7 +1607,7 @@ else if (args[0] === 'run') {
     for (const command of ["uname", "cygpath", "mktemp", "cargo"]) {
       await writeFile(path.join(bin, command), stub, { mode: 0o755 });
     }
-    const shell = (args, overrides = {}) => execute("bash", [script, ...args], { timeout: 10000, env: {
+    const shell = (args, overrides = {}) => execute("bash", [script, ...args], { timeout: STALL_LIMIT_MS, env: {
       ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, CALLS: calls,
       RUNNER_TEMP: fixtureRoot, RUNNER_OS: "Linux", MOCK_WINDOWS: "0", MOCK_MACOS: "0", FAIL_PHASE: "", FAIL_CASE: "", DENY_CONSUMER: "0", ...overrides,
     } });
@@ -1804,7 +1822,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert m.observe([('deadline', str(a))], seconds=0)['components'][0]['allocatedBytes'] is None
     for count, expected_code in [(17, 0), (18, 1)]:
         bounded_roots = [[f'root-{index}', str(payload)] for index in range(count)]
-        cli = subprocess.run([sys.executable, 'scripts/local-ci-setup-allocation.py', json.dumps(bounded_roots)], capture_output=True, text=True, timeout=5)
+        cli = subprocess.run([sys.executable, 'scripts/local-ci-setup-allocation.py', json.dumps(bounded_roots)], capture_output=True, text=True, timeout=${STALL_LIMIT_MS / 1000})
         assert cli.returncode == expected_code
         if count == 17: assert len(json.loads(cli.stdout)['components']) == 17
     fifo = root / 'fifo'; os.mkfifo(fifo)
@@ -1823,7 +1841,7 @@ with tempfile.TemporaryDirectory() as temporary:
         assert cross['status'] == 'changed-shared-inode' and cross['coexistence'] is None
 print('synthetic allocation adversaries passed')
 `;
-  await promisify(execFile)("python3", ["-c", source], { cwd: repoRoot, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }, timeout: 10000 });
+  await promisify(execFile)("python3", ["-c", source], { cwd: repoRoot, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }, timeout: STALL_LIMIT_MS });
 });
 
 for (const payloadCase of ["internal", "workspace-sibling", "installer-root"]) test(`installed observation confines the exact pnpm package without inferring bootstrap v3: ${payloadCase}`, async () => {
@@ -2358,10 +2376,8 @@ else if (tool === 'sudo') {
       }
       const pending = stageFullGroupedReference(options).then(() => null, (error) => error);
       if (mode === "cancel") {
-        try {
-          const deadline = Date.now() + 5000;
-          for (;;) { try { await access(path.join(root, "started")); break; } catch (error) { if (error.code !== "ENOENT" || Date.now() >= deadline) throw error; } await new Promise((resolve) => setTimeout(resolve, 10)); }
-        } finally { controller.abort(new Error("synthetic cancellation")); }
+        try { await waitForStarted(path.join(root, "started"), pending); }
+        finally { controller.abort(new Error("synthetic cancellation")); }
       }
       const error = await pending;
       const closed = JSON.parse(await readFile(path.join(directory, `${cpu ? "lfm.setup" : "bootstrap.install"}-close.json`), "utf8"));
@@ -2606,13 +2622,8 @@ if (tool === "git") {
       // Attach rejection handling immediately while waiting for the cancel seam.
       const observed = operation.then(() => null, (error) => error);
       if (mode === "cancel") {
-        try {
-          const deadline = Date.now() + 5000;
-          for (;;) {
-            try { await access(path.join(root, "started")); break; } catch (error) { if (error.code !== "ENOENT" || Date.now() >= deadline) throw error; }
-            await new Promise((resolve) => setTimeout(resolve, 10));
-          }
-        } finally { controller.abort(new Error("synthetic cancellation")); }
+        try { await waitForStarted(path.join(root, "started"), observed); }
+        finally { controller.abort(new Error("synthetic cancellation")); }
       }
       const error = await observed;
       // Report the operation's original error before a missing output masks it.
@@ -3422,7 +3433,7 @@ reject()
 print(json.dumps(facts))
 `;
     const { stdout } = await promisify(execFile)("python3", ["-I", "-c", source,
-      path.join(repoRoot, "scripts/local-ci-full-filesystems.py"), temporary], { timeout: 10000 });
+      path.join(repoRoot, "scripts/local-ci-full-filesystems.py"), temporary], { timeout: STALL_LIMIT_MS });
     const facts = JSON.parse(stdout);
     const plan = { tasks: [{ id: "synthetic-task" }] };
     const estimate = { sources: [{ path: "synthetic", sha256: "a".repeat(64) }], memoryCgroup: facts.membership,
@@ -3836,7 +3847,7 @@ for options in ({'rw','quota'},{'rw','usrquota'},{'rw','grpquota'},{'rw','prjquo
     else: raise AssertionError('unknown/readonly tmpfs became unlimited')
 print('synthetic tmpfs schema only, not actual host/private-root admission')
 `;
-  const { stdout } = await promisify(execFile)("python3", ["-I", "-c", source, path.join(repoRoot, "scripts/local-ci-full-filesystems.py")], { timeout: 10000 });
+  const { stdout } = await promisify(execFile)("python3", ["-I", "-c", source, path.join(repoRoot, "scripts/local-ci-full-filesystems.py")], { timeout: STALL_LIMIT_MS });
   assert.match(stdout, /synthetic tmpfs schema/u);
 });
 
@@ -3950,7 +3961,7 @@ with patch.object(m.os, 'stat', return_value=destination), patch.object(m.os, 's
     assert query.groups == [11, 12, 77], query.groups
 print(json.dumps({'sgid': sgid, 'ordinary': ordinary, 'inherited': inherited}))
 `;
-  const { stdout } = await promisify(execFile)("python3", ["-c", source], { cwd: repoRoot, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }, timeout: 10000 });
+  const { stdout } = await promisify(execFile)("python3", ["-c", source], { cwd: repoRoot, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }, timeout: STALL_LIMIT_MS });
   const { sgid, ordinary, inherited } = JSON.parse(stdout);
   const terms = (bytes, inodes) => ["retained", "transient", "uncertainty"].map((kind) => ({ ...syntheticTerm("workspace", bytes, inodes), kind }));
   assert.equal(assessFullSetupDemand(sgid, terms("100", "1"))[0].bytes, "1024");

@@ -59,6 +59,8 @@ DevTools の Console / Network / Performance タブと Electron main process の
 ### 4.2 リッチ機能
 
 - [ ] ルビ（Ruby）: 挿入 / 解除 / 範囲選択挿入
+- [ ] ルビの右クリック: Codex の項目名の上で「ルビを付ける」、ルビの上で「ルビを外す」（縦書きでも）
+- [ ] 自動ルビ: 設定 ON、IME（確定・連続変換・ライブ変換）で項目名を打ち、初出にだけ付く / 続けて打っても変換が途切れない / 取り消し 1 回で外れる
 - [ ] 圏点（EmphasisDots）
 - [ ] シーン区切り (SceneBreakNode)
 - [ ] Beat ノード挿入、Inline Synopsis 編集

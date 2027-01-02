@@ -1,0 +1,272 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Editor } from "@tiptap/core";
+import { getEditorExtensions } from "@/features/editor/extensions";
+import { createAiEditedPlugin } from "@/features/attribution/AiEditedPlugin";
+import { removeRubyAt, rubyTargetAt } from "../rubyRange";
+import { autoRubyKey, createAutoRubyPlugin } from "./AutoRubyPlugin";
+import type { AutoRubyEntry } from "./autoRubyMatch";
+
+const entry = (
+  id: string,
+  name: string,
+  reading: string | null,
+  aliases: [string, string?][] = [],
+): AutoRubyEntry => ({
+  id,
+  name,
+  type: "character",
+  aliases: JSON.stringify(aliases.map(([alias]) => alias)),
+  excludedAliases: null,
+  readings: JSON.stringify(
+    Object.fromEntries(
+      [[name, reading] as const, ...aliases]
+        .filter(([, r]) => r)
+        .map(([surface, r]) => [surface, [r]]),
+    ),
+  ),
+});
+
+const MIO = entry("k", "霧島澪", "きりしまみお", [
+  ["霧島", "きりしま"],
+  ["澪", "みお"],
+]);
+const SHRINE = entry("j", "霧島神宮", "きりしまじんぐう");
+const AKIRA = entry("a", "明", "あきら");
+const AI = { type: "authorship", attrs: { source: "ai", model: "m1" } };
+
+describe("自動ルビ", () => {
+  let editor: Editor;
+  let entries: AutoRubyEntry[];
+  let composing: boolean;
+  const onAsk = vi.fn();
+  const asked = new Set<string>();
+
+  const start = (content: object | string = "<p></p>") => {
+    editor?.destroy();
+    editor = new Editor({
+      extensions: getEditorExtensions({ setMentionPopup: vi.fn() }),
+      content,
+    });
+    editor.registerPlugin(createAiEditedPlugin());
+    editor.registerPlugin(
+      createAutoRubyPlugin({
+        getEntries: () => entries,
+        isComposing: () => composing,
+        shouldAsk: (id, surface) => !asked.has(`${id}${surface}`),
+        onAsk: (ask) => {
+          asked.add(`${ask.entryId}${ask.surface}`);
+          onAsk(ask);
+        },
+      }),
+    );
+    editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+  };
+  /** 1 回の確定（または打鍵）。静まるのを待つ。 */
+  const type = (text: string) => {
+    editor.view.dispatch(editor.state.tr.insertText(text));
+    vi.advanceTimersByTime(100);
+  };
+  const show = () => {
+    const blocks: string[] = [];
+    editor.state.doc.forEach((block) => {
+      let out = "";
+      block.descendants((node) => {
+        if (node.type.name === "ruby") {
+          out += `[${node.attrs.base}|${node.attrs.annotation}]`;
+        } else if (node.isText) out += node.text;
+      });
+      blocks.push(out);
+    });
+    return blocks.join("/");
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    entries = [MIO, SHRINE, AKIRA];
+    composing = false;
+    asked.clear();
+    onAsk.mockClear();
+    start();
+  });
+  afterEach(() => {
+    editor.destroy();
+    vi.useRealTimers();
+  });
+
+  it("次の字を打った時に、場面で最初の名前にだけ付ける", () => {
+    type("霧島");
+    expect(show()).toBe("霧島");
+    type("は笑った。");
+    expect(show()).toBe("[霧島|きりしま]は笑った。");
+    type("霧島は帰った。");
+    expect(show()).toBe("[霧島|きりしま]は笑った。霧島は帰った。");
+  });
+
+  it("別名ごとに初出を数える", () => {
+    type("霧島澪は笑った。");
+    type("澪は帰った。");
+    expect(show()).toBe("[霧島澪|きりしまみお]は笑った。[澪|みお]は帰った。");
+  });
+
+  it("もっと長い登録名に育つ間は待ち、長い方に付ける", () => {
+    type("霧島");
+    type("神");
+    expect(show()).toBe("霧島神");
+    type("宮");
+    type("へ");
+    expect(show()).toBe("[霧島神宮|きりしまじんぐう]へ");
+  });
+
+  it("改行と、キャレットが離れた時は、次の字を待たない", () => {
+    type("霧島");
+    editor.commands.splitBlock();
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("[霧島|きりしま]/");
+    type("澪");
+    editor.commands.setTextSelection(1);
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("[霧島|きりしま]/[澪|みお]");
+  });
+
+  it("1 字の名前は助詞・約物の前だけ。普通の語は初出にも数えない", () => {
+    type("明るい朝、");
+    expect(show()).toBe("明るい朝、");
+    type("明は");
+    expect(show()).toBe("明るい朝、[明|あきら]は");
+  });
+
+  it("まとめて確定した文の、複数の名前に付ける", () => {
+    type("朝、霧島は澪を見た。");
+    expect(show()).toBe("朝、[霧島|きりしま]は[澪|みお]を見た。");
+  });
+
+  it("長く打ち続けても、見直す範囲はキャレットの近くだけ", () => {
+    type("朝が来て、昼になり、夜が更けていった。");
+    const typed = autoRubyKey.getState(editor.state)?.typed;
+    expect(typed!.to - typed!.from).toBe("霧島神宮".length);
+    type("霧島は");
+    expect(show()).toContain("[霧島|きりしま]は");
+  });
+
+  it("変換中は付けず、確定して静まってから付ける", () => {
+    composing = true;
+    editor.view.dom.dispatchEvent(new Event("compositionstart"));
+    type("霧島は");
+    expect(show()).toBe("霧島は");
+    composing = false;
+    editor.view.dom.dispatchEvent(new Event("compositionend"));
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("霧島は");
+    vi.advanceTimersByTime(300);
+    expect(show()).toBe("[霧島|きりしま]は");
+  });
+
+  it("1 回の取り消しでルビだけが外れ、打ち続けても付け直さない", () => {
+    type("霧島は");
+    type("笑った。");
+    editor.commands.undo();
+    editor.commands.undo();
+    expect(show()).toBe("霧島は");
+    type("笑った。");
+    type("霧島は帰った。");
+    expect(show()).toBe("霧島は笑った。霧島は帰った。");
+  });
+
+  it("手で外した後は、その場面で付け直さない", () => {
+    type("霧島は");
+    removeRubyAt(editor.view, rubyTargetAt(editor.state.doc, 1, [])!);
+    vi.advanceTimersByTime(100);
+    type("笑った。霧島は");
+    expect(show()).toBe("霧島は笑った。霧島は");
+  });
+
+  it("前からある名前には付けず、初出に数える", () => {
+    start("<p>霧島が来た。</p>");
+    type("霧島は");
+    expect(show()).toBe("霧島が来た。霧島は");
+  });
+
+  it("ルビのある所より前に打った名前は、新しい初出として付ける", () => {
+    type("霧島は来た。");
+    editor.commands.setTextSelection(1);
+    type("霧島が、");
+    expect(show()).toBe("[霧島|きりしま]が、[霧島|きりしま]は来た。");
+  });
+
+  it("AI の文の中に打った名前に付けても、AI の印は変わらない", () => {
+    start({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "夜。", marks: [AI] }],
+        },
+      ],
+    });
+    type("霧島は");
+    expect(show()).toBe("夜。[霧島|きりしま]は");
+    const sources: unknown[] = [];
+    editor.state.doc.descendants((node) => {
+      if (node.isInline) {
+        sources.push(
+          node.marks.find((m) => m.type.name === "authorship")?.attrs.source ??
+            null,
+        );
+      }
+    });
+    expect(sources).toEqual(["ai", null, null]);
+  });
+
+  it("AI の字と打った字が混ざる名前、貼り付け、プログラムの挿入には付けない", () => {
+    start({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "霧", marks: [AI] }],
+        },
+      ],
+    });
+    type("島");
+    type("は");
+    expect(show()).toBe("霧島は");
+
+    for (const meta of ["paste", "programmaticInsert"]) {
+      start();
+      editor.view.dispatch(
+        editor.state.tr.insertText("霧島は").setMeta(meta, true),
+      );
+      type("笑った。");
+      expect(show()).toBe("霧島は笑った。");
+    }
+  });
+
+  it("同じ表記で読みの違う項目があれば、付けも聞きもしない", () => {
+    entries = [MIO, entry("x", "霧島", "むとう", [["むとう"]])];
+    type("霧島は");
+    expect(show()).toBe("霧島は");
+    expect(onAsk).not.toHaveBeenCalled();
+  });
+
+  it("読みが無く、かなの別名があれば、場面で一度だけ聞く", () => {
+    entries = [entry("y", "霧島", null, [["きりしま"], ["キリ"], ["島"]])];
+    type("霧島は");
+    type("笑った。霧島は");
+    expect(show()).toBe("霧島は笑った。霧島は");
+    expect(onAsk).toHaveBeenCalledTimes(1);
+    expect(onAsk).toHaveBeenCalledWith(
+      expect.objectContaining({
+        entryId: "y",
+        surface: "霧島",
+        aliases: ["きりしま", "キリ"],
+      }),
+    );
+  });
+
+  it("かなだけの名前には付けない", () => {
+    entries = [entry("z", "ミオ", "みお"), entry("w", "さくら", "サクラ")];
+    type("ミオはさくらを見た。");
+    expect(show()).toBe("ミオはさくらを見た。");
+  });
+});
