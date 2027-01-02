@@ -370,8 +370,8 @@ export async function deleteTreeSubtree(
 }
 
 /**
- * The node as the Undo and the Trash create it: its title, synopsis and status
- * are the values read at the delete, not the store's copy, which may be older.
+ * The node as the Undo and the Trash create it: its title, synopsis, status and
+ * intent are the values read at the delete, not the store's copy, which may be older.
  */
 function withRowFields(
   node: TreeNodeData,
