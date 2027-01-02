@@ -88,6 +88,12 @@ function ChronicleTemporalGraph({
       ),
     [events, layout, lanes, viewport, showEdges],
   );
+  const drawGroups = new Map<string, string>();
+  for (const section of view.sections) {
+    for (const reason of section.reasons) {
+      if (reason.kind === "間に起きる") drawGroups.set(section.id, reason.id);
+    }
+  }
 
   return (
     <div
@@ -188,6 +194,7 @@ function ChronicleTemporalGraph({
             return rowIds.map((rowId, index) => (
               <button
                 key={`${section.id}:${rowId}`}
+                data-draw-group={drawGroups.get(section.id)}
                 type="button"
                 data-testid={
                   index === 0 ? `temporal-node-${section.id}` : undefined
@@ -207,6 +214,16 @@ function ChronicleTemporalGraph({
                         title || t("chronicle.untitledScene", "無題のシーン"),
                     })
                   : title || t("chronicle.untitled", "無題のイベント")}
+                {section.borrowedSpan && (
+                  <span className="ms-2 rounded bg-muted px-1 text-[10px] text-muted-foreground">
+                    {t("chronicle.temporalBorrowed", "借りた")}
+                  </span>
+                )}
+                {drawGroups.has(section.id) && (
+                  <span className="ms-2 rounded bg-primary/10 px-1 text-[10px] text-primary">
+                    {t("chronicle.temporalDrawGroup", "描くまとまり")}
+                  </span>
+                )}
                 {provisionalEventIds?.has(section.eventId) && (
                   <span className="ms-2 rounded bg-muted px-1 text-[10px] text-muted-foreground">
                     {t(
@@ -219,6 +236,49 @@ function ChronicleTemporalGraph({
             ));
           })}
         </div>
+        {layout.drawConflicts && layout.drawConflicts.length > 0 && (
+          <section
+            data-testid="temporal-draw-conflicts"
+            className="border-t border-border p-3"
+          >
+            <h3 className="mb-2 text-xs font-medium text-muted-foreground">
+              {t("chronicle.temporalConflict", "食い違い")}
+            </h3>
+            <div className="flex flex-wrap gap-2">
+              {layout.drawConflicts.flatMap((conflict, index) =>
+                [conflict.left, conflict.right].flatMap((position) => {
+                  const section = view.sections.find(
+                    ({ id }) => id === position.id,
+                  );
+                  const event = section && view.eventById.get(section.eventId);
+                  if (!section || !event) return [];
+                  return [
+                    <button
+                      key={`${index}:${position.id}`}
+                      type="button"
+                      data-testid={`temporal-conflict-${index}-${position.id}`}
+                      aria-pressed={selectedEventId === section.eventId}
+                      onClick={() => onSelectEvent(section.eventId)}
+                      className="max-w-52 truncate rounded border border-destructive/50 px-2 py-1 text-left text-xs"
+                    >
+                      <span className="me-1 text-destructive">
+                        {t("chronicle.temporalConflictMark", "食い違い")}
+                      </span>
+                      {section.kind === "scene"
+                        ? t("chronicle.extract.scene", "場面：{{title}}", {
+                            title:
+                              event.title ||
+                              t("chronicle.untitledScene", "無題のシーン"),
+                          })
+                        : event.title ||
+                          t("chronicle.untitled", "無題のイベント")}
+                    </button>,
+                  ];
+                }),
+              )}
+            </div>
+          </section>
+        )}
         {view.storageEvents.length > 0 && (
           <section
             data-testid="temporal-storage"
