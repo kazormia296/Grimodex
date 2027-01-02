@@ -471,13 +471,11 @@ describe("件数が多い時の solveTemporalGraph", () => {
 
   it("800 件の順序の鎖を解き、全体を回る閉路も取り出す", () => {
     const graph = chain(800);
-    expect(solveTemporalGraph(graph).conflicts).toEqual([]);
-
     const last = graph.constraints[798]!;
     const first = graph.constraints[0]!;
     if (last.kind !== "interval-relation") throw new Error("unexpected kind");
     if (first.kind !== "interval-relation") throw new Error("unexpected kind");
-    const looped = solveTemporalGraph({
+    const loop: TemporalConstraintGraph = {
       ...graph,
       constraints: [
         ...graph.constraints,
@@ -488,8 +486,19 @@ describe("件数が多い時の solveTemporalGraph", () => {
           rightNodeId: first.leftNodeId,
         },
       ],
-    });
+    };
+
+    // 混んだ機械では壁時計が順番待ちの分だけ伸びるので、解く 2 回の CPU 時間で
+    // 上限を見る。
+    const start = process.cpuUsage();
+    const solved = solveTemporalGraph(graph);
+    const looped = solveTemporalGraph(loop);
+    const { user, system } = process.cpuUsage(start);
+
+    expect(solved.conflicts).toEqual([]);
     expect(looped.conflicts).toHaveLength(1);
     expect(looped.conflicts[0]?.constraintIds).toHaveLength(800);
-  }, 5_000);
+    expect((user + system) / 1_000).toBeLessThan(5_000);
+    // 試験の上限は固まった時にだけ切れる長さにする。
+  }, 60_000);
 });

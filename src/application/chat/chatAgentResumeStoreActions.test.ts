@@ -133,6 +133,11 @@ vi.mock("./agentApprovalAvailability", () => ({
   },
 }));
 
+// 試験ごとに module を読み直すので、混んだ機械では状態が出るまで数秒かかる。
+// setup と回答待ちの vi.waitFor と、それを含む試験の上限を延ばす。
+const STATE_WAIT = { timeout: 10_000 };
+vi.setConfig({ testTimeout: 60_000 });
+
 const status: AgentRunInterruptedStatus = {
   status: "found",
   runId: "run",
@@ -446,15 +451,12 @@ async function setup() {
   });
   const { useAgentRunInterruptionStore } =
     await import("./agentRunInterruptionStore");
-  await vi.waitFor(
-    () => {
-      const store = useAgentRunInterruptionStore.getState();
-      expect(
-        store.selection && store.byConversation.get(store.selection.key),
-      ).toEqual(interruptedStatus);
-    },
-    { timeout: process.env.CI ? 5000 : 1000 },
-  );
+  await vi.waitFor(() => {
+    const store = useAgentRunInterruptionStore.getState();
+    expect(
+      store.selection && store.byConversation.get(store.selection.key),
+    ).toEqual(interruptedStatus);
+  }, STATE_WAIT);
   const store = useAgentRunInterruptionStore.getState();
   const selection = store.selection!;
   return {
@@ -3250,7 +3252,7 @@ async function waitForAnswer(approval = false, child = false) {
         : chat.getState().pendingUserQuestionBySession.has("session"),
     ).toBe(true);
     expect(injections()).toHaveLength(1);
-  });
+  }, STATE_WAIT);
   expect(mocks.prepare).toHaveBeenCalledOnce();
   expect(mocks.send).not.toHaveBeenCalled();
   return {

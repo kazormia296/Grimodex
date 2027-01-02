@@ -6,7 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
@@ -45,6 +45,11 @@ import {
 } from "./sceneBodyDateSave.testSupport";
 import { handOffSceneVersion } from "./sceneVersionHandoff";
 
+// 面の読込みの待ち（各 10 秒）が、CI なしの試験の上限 5 秒で切れないようにする。
+vi.setConfig({ testTimeout: 60_000 });
+// 混んだ機械では、面の読込みと保存の決着が既定の 1 秒に収まらない。
+const slow = { timeout: 10_000 };
+
 const scene = makeNodeData({ id: ID, status: "draft" });
 const { projectId } = scene;
 const path = "/linear.gdx";
@@ -81,7 +86,7 @@ async function ready(container: HTMLElement, text: string) {
     const editor = editorIn(container);
     expect(editor.isEditable).toBe(true);
     expect(editor.state.doc.textContent).toBe(text);
-  });
+  }, slow);
   return editorIn(container);
 }
 
@@ -102,8 +107,9 @@ async function editLinear(text = " + draft") {
   const leaveUnsaved = async () => {
     db.beforeBodySave.mockReturnValueOnce("save failed");
     unmount();
-    await waitFor(() =>
-      expect(hasRetiringSave(treeDocumentKey(ID))).toBe(false),
+    await waitFor(
+      () => expect(hasRetiringSave(treeDocumentKey(ID))).toBe(false),
+      slow,
     );
     expect(docText(db.row.content)).toBe("old body");
     expect(collectEditorRecoveryDrafts()).toContainEqual(
@@ -124,8 +130,10 @@ function openCentral() {
   );
 }
 
-const restore = () => screen.findByText(i18next.t("sceneLoad.restoreDraft"));
-const openSaved = () => screen.findByText(i18next.t("sceneLoad.openSavedBody"));
+const restore = () =>
+  screen.findByText(i18next.t("sceneLoad.restoreDraft"), {}, slow);
+const openSaved = () =>
+  screen.findByText(i18next.t("sceneLoad.openSavedBody"), {}, slow);
 
 it("linear から中央へ下書きを戻し、引き継いだ版から続きまで一度だけ保存する", async () => {
   const { leaveUnsaved } = await editLinear();

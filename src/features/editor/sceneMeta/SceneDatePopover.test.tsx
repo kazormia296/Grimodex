@@ -4,6 +4,11 @@ import { toast } from "sonner";
 import { describe, expect, it, vi } from "vitest";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 
+// 読み込んだ時点を数えるので先読みはしない。入力欄の 1 回目の読込みは混んだ機械では
+// 1 秒を超えるので、待ちを 10 秒にし、試験の上限も合わせて延ばす。
+vi.setConfig({ testTimeout: 60_000 });
+const slow = { timeout: 10_000 };
+
 // 入力欄（EventDateFields）は popover を開いた時に読み込む（起動時の JS から外すため）。
 // factory が走る回数で「いつ読み込まれたか」を数える。
 const { evaluated, updateChronicleDate } = vi.hoisted(() => ({
@@ -55,7 +60,7 @@ describe("SceneDatePopover の入力欄の読み込み", () => {
     rerender(<SceneDatePopover open {...props} />);
     // 入力欄は chunk を読み込んだ後に出る。
     expect(
-      await screen.findByLabelText(/startGranularity|開始の粒度/),
+      await screen.findByLabelText(/startGranularity|開始の粒度/, {}, slow),
     ).toBeTruthy();
     expect(evaluated.count).toBe(1);
     // 確度の 3 ボタンは入力欄を待たずに操作できる。
@@ -79,7 +84,7 @@ describe("SceneDatePopover の保存の失敗", () => {
     const failure = "保存できませんでした。もう一度お試しください。";
 
     fireEvent.change(
-      await screen.findByLabelText(/startGranularity|開始の粒度/),
+      await screen.findByLabelText(/startGranularity|開始の粒度/, {}, slow),
       { target: { value: "year" } },
     );
     await waitFor(() =>

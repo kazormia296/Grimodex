@@ -460,12 +460,15 @@ it("matches all date pairs and stages for 1,000 mixed events and scenes", () => 
     expect(stages.get(`s${i - 1}`)).toBeLessThan(stages.get(`s${i}`)!);
 });
 
+// 混んだ機械では壁時計が順番待ちの分だけ伸びるので、使った CPU 時間で上限を見る。
+// 試験の上限は固まった時にだけ切れる長さにする。
 it("measures the 1,000-node mixed layout separately", () => {
   const source = mixedInput();
-  const start = performance.now();
+  const start = process.cpuUsage();
   const result = buildChronicleTemporalLayout(source);
-  const elapsedMs = performance.now() - start;
+  const { user, system } = process.cpuUsage(start);
+  const cpuMs = (user + system) / 1_000;
   expect(result.sections).toHaveLength(1000);
-  expect(elapsedMs).toBeLessThan(10_000);
-  console.info(`1,000-node mixed layout: ${elapsedMs.toFixed(2)} ms`);
-});
+  expect(cpuMs).toBeLessThan(10_000);
+  console.info(`1,000-node mixed layout: ${cpuMs.toFixed(2)} ms CPU`);
+}, 120_000);

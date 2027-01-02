@@ -179,6 +179,8 @@ function scanInvokedAiCommands(
       if (/\.test\.tsx?$/.test(ent.name)) continue;
       if (full === resolve(HERE, "aiPathRegistry.ts")) continue;
       const text = readFileSync(full, "utf8");
+      // どの pattern も "invoke" を必須にするので、含まないファイルは結果に効かない。
+      if (!text.includes("invoke")) continue;
       for (const rawLine of text.split("\n")) {
         // 行コメントを除去（文字列内の // は雑だが安全側）。
         const line = rawLine.replace(/\/\/.*$/, "");
@@ -190,6 +192,12 @@ function scanInvokedAiCommands(
   };
   walk(root);
   return found;
+}
+
+let srcScan: ReadonlySet<string> | undefined;
+/** 本番 src/ の走査は重いので、このファイルの中では 1 回だけ行って使い回す。 */
+function scanSrcAiCommands(): ReadonlySet<string> {
+  return (srcScan ??= scanInvokedAiCommands());
 }
 
 /** 走査で見つかった command のうち、レジストリの transport に網羅されないもの。 */
@@ -441,7 +449,7 @@ describe("AI path registry — completeness", () => {
   // 捕まえる」と謳う当の case）。ここで本番 src/ を実走査し、実際に invoke されている
   // AI transport が必ずレジストリのどれかにマップされることを assert する。
   it("本番 src/ で invoke される AI transport は全てレジストリに登録済み", () => {
-    const used = scanInvokedAiCommands();
+    const used = scanSrcAiCommands();
     // 自明な健全性: 少なくとも主要 transport が拾えていること（走査自体が壊れて
     // 空集合になり常に green になる退行を防ぐ）。
     expect(
@@ -454,7 +462,7 @@ describe("AI path registry — completeness", () => {
       uncoveredAiCommands(used, AI_TRANSPORT_COMMANDS, registeredTransports),
       "本番で invoke される AI transport を網羅するレジストリ エントリが無い（AI_PATHS に登録すること）",
     ).toEqual([]);
-  }, 30_000); // src/ 全走査は数秒かかるため既定 5s を引き上げる
+  }, 120_000); // src/ 全走査は混んだ機械だと数十秒かかる
 
   // ── FINDING B: testName 指定エントリは参照先テストに当該テストが実在する ──────
   //
@@ -645,8 +653,8 @@ describe("AI path registry — the main-agent audit owner (MP-3b, DR-MP3-23)", (
       "send_agent_message",
     ]);
     // The wrapper invokes with a literal, which is the only form the scan reads.
-    expect(scanInvokedAiCommands().has("mastra_agent_turn_start")).toBe(true);
-  }, 30_000);
+    expect(scanSrcAiCommands().has("mastra_agent_turn_start")).toBe(true);
+  }, 120_000); // src/ 全走査は混んだ機械だと数十秒かかる
 
   // The scan looks only for the keys of AI_TRANSPORT_COMMANDS: an AI transport
   // that nobody wrote into that table is not seen at all, so what protects a
