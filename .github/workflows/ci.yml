@@ -1960,21 +1960,22 @@ jobs:
           --features legacy-keyring-migration
           -- -D warnings
 
-      # Distribution builds leave `licensing` off. This compile-only step keeps
-      # the configuration with `licensing` on building.
-      - name: Check the native configuration with licensing
-        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-static'"
-        run: >-
-          cargo check
-          --manifest-path electron/native/grimodex-node/Cargo.toml
-          --features licensing,legacy-keyring-migration
-
       - name: Test the release native configuration
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-tests'"
         run: >-
           cargo test
           --manifest-path electron/native/grimodex-node/Cargo.toml
           --features legacy-keyring-migration
+
+      # Distribution builds leave `licensing` off. These unit tests exist only
+      # with `licensing` on, so this step also keeps that configuration building.
+      - name: Test the native license modes with licensing
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-tests'"
+        run: >-
+          cargo test
+          --manifest-path electron/native/grimodex-node/Cargo.toml
+          --features licensing,legacy-keyring-migration
+          --lib license_mode
 
       - name: Test licensed MCP sidecar
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-licensed-mcp'"

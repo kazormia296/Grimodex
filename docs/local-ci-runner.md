@@ -794,10 +794,8 @@ For independently admitted release-feature compilation, `canonical_profile=nativ
 selects the **existing `electron-native` owner** and only these commands:
 - `cargo check --manifest-path electron/native/grimodex-node/Cargo.toml --features legacy-keyring-migration`
 - `cargo clippy --manifest-path electron/native/grimodex-node/Cargo.toml --all-targets --features legacy-keyring-migration -- -D warnings`
-- `cargo check --manifest-path electron/native/grimodex-node/Cargo.toml --features licensing,legacy-keyring-migration`
 
-The first two use the distributed configuration, where `licensing` is off. The
-third is compile-only and keeps the configuration with `licensing` on building.
+Both use the distributed configuration, where `licensing` is off.
 
 The development N-API build/public tests, release-feature Rust tests and licensed
 MCP tests are skipped, not passed. Clippy compiles test targets but does not run
@@ -814,8 +812,12 @@ build scope. Review current source and applicable prerequisites before a distinc
 ordinary dispatch; source contracts do not admit unsafe runtime consumers.
 
 For separately admitted release-feature runtime tests, `canonical_profile=native-release-tests`
-selects the same **existing `electron-native` owner** and only the original complete,
-unfiltered `cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --features legacy-keyring-migration`.
+selects the same **existing `electron-native` owner** and only these commands:
+- the complete, unfiltered `cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --features legacy-keyring-migration`
+- `cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --features licensing,legacy-keyring-migration --lib license_mode`
+
+The second runs the unit tests that exist only with `licensing` on, and keeps
+that configuration building.
 Cargo builds its own test target in that new job; no development `.node` or earlier
 compile receipt is transferred. Development build/public tests, release-feature
 check/clippy and licensed MCP are skipped, not passed or replayed. Empty/default

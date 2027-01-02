@@ -118,7 +118,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex -
 
 無償版では、`package.json` の `napi:build:release` と `mcp:build:release` の両方で Cargo の `licensing` を指定しません。既存の `license.json` はお礼を表示するために読み取るだけで、試用日数も消費しません。
 
-全面的に有償版へ戻す場合は、両方に `licensing` を追加し、N-API の `legacy-keyring-migration` は維持します。`electron/scripts/verify-release-native.mjs` の期待値、`electron/main/packagingConfig.test.ts` と `scripts/quality/nir1-graph-eval/native-architecture.mjs` の配布条件も合わせて更新し、`pnpm electron:native:release` で検証します。旧版の試用日数や失効状態も再び判定対象になります。一部の機能のみを有料化する場合は、既存の編集制限と分けて対象機能ごとに利用可否を判定します。
+全面的に有償版へ戻す場合は、両方に `licensing` を追加し、N-API の `legacy-keyring-migration` は維持します。`electron/scripts/verify-release-native.mjs` の期待値、`electron/main/packagingConfig.test.ts` と `scripts/quality/nir1-graph-eval/native-architecture.mjs` の配布条件、`.github/workflows/ci.yml` と `scripts/local-ci-registry.json` の native の段（固定する試験と割り当て表の照合値を含む）も合わせて更新し、`pnpm electron:native:release` で検証します。旧版の試用日数や失効状態も再び判定対象になります。一部の機能のみを有料化する場合は、既存の編集制限と分けて対象機能ごとに利用可否を判定します。
 
 ### 型検査
 

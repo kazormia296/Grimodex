@@ -1304,8 +1304,8 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   const nativeCommands = native.steps.filter(({ name }) => [
     "Build the development N-API module", "Test the development N-API module",
     "Check the release native configuration",
-    "Clippy the release native configuration", "Check the native configuration with licensing",
-    "Test the release native configuration",
+    "Clippy the release native configuration",
+    "Test the release native configuration", "Test the native license modes with licensing",
     "Test licensed MCP sidecar",
   ].includes(name));
   assert.equal(nativeCommands.length, 7);
@@ -1315,8 +1315,8 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
     "pnpm --dir electron/native/grimodex-node test",
     "cargo check --manifest-path electron/native/grimodex-node/Cargo.toml --features legacy-keyring-migration",
     "cargo clippy --manifest-path electron/native/grimodex-node/Cargo.toml --all-targets --features legacy-keyring-migration -- -D warnings",
-    "cargo check --manifest-path electron/native/grimodex-node/Cargo.toml --features licensing,legacy-keyring-migration",
     "cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --features legacy-keyring-migration",
+    "cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --features licensing,legacy-keyring-migration --lib license_mode",
     "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-mcp --features licensing",
   ]);
   const buildCommands = nativeCommands.slice(0, 1);
@@ -1324,8 +1324,8 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   // Adjacent unchanged commands use the same job/workspace; implicit success()
   // prevents the unfiltered test command after build/setup failure or cancellation.
   assert.equal(native.steps.indexOf(publicCommands[1]), native.steps.indexOf(publicCommands[0]) + 1);
-  const staticCommands = nativeCommands.slice(2, 5);
-  const releaseCommands = nativeCommands.slice(5, 6);
+  const staticCommands = nativeCommands.slice(2, 4);
+  const releaseCommands = nativeCommands.slice(4, 6);
   const mcpCommands = nativeCommands.slice(6);
   for (const step of native.steps.slice(1)) {
     assert.equal(step["continue-on-error"], undefined);
