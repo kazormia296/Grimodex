@@ -75,7 +75,10 @@ export async function generateSynopsisFromContent(
       expectedWorkspacePath: workspace.path,
       pathId: "synopsis",
       ipcDispatchGuard: {
-        allow: () => isOwnerCurrent() && (canSend?.() ?? true),
+        allow: () =>
+          isOwnerCurrent() &&
+          !isAiFeatureBlockedByPolicy("bodyWrite", projectId) &&
+          (canSend?.() ?? true),
         cancellationReason: "workspace-scope-changed",
       },
     },

@@ -42,6 +42,7 @@ import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { DetailsTab as DetailFields } from "./DetailsTab";
 import { CodexDetailContent } from "./CodexDetailContent";
 import * as tracking from "./TrackingTab";
+import { toast } from "sonner";
 import * as chatApi from "@/features/chat/chatApi";
 import * as policyGuard from "@/features/ai-policy/policyGuard";
 import * as licenseGate from "@/features/license/gate";
@@ -762,6 +763,48 @@ describe("DetailsTab Phase preview", () => {
       expect.any(Function),
     );
   });
+
+  it.each([
+    ["送信が止まった", () => Promise.reject(new Error("blocked"))],
+    ["生成が終わった", () => Promise.resolve("概要")],
+  ])(
+    "概要の生成を待つ間に bodyWrite がオフになり%s時は、概要を変えず拒否だけを出す",
+    async (_, result) => {
+      setCurrentWorkspaceIdentity(workspace);
+      useCodexStore.setState({ previewPhaseByEntry: {} });
+      phaseState.phasesByEntry = { "entry-1": [] };
+      const policy = vi
+        .spyOn(policyGuard, "blockIfPolicyOff")
+        .mockReturnValue(false);
+      const error = vi.spyOn(toast, "error");
+      vi.spyOn(chatApi, "generateSynopsisFromContent").mockImplementationOnce(
+        () => {
+          policy.mockReturnValue(true);
+          return result();
+        },
+      );
+      const onSummaryChange = vi.fn();
+      render(
+        <DetailsTab
+          entry={{
+            ...entry,
+            summary: "",
+            content: summaryDocFromPlain("本文"),
+          }}
+          draftContextModeRef={{ current: entry.contextMode }}
+          summary=""
+          onSummaryChange={onSummaryChange}
+          onContentChange={vi.fn()}
+        />,
+      );
+      error.mockClear();
+      fireEvent.click(screen.getByTestId("codex-generate-summary"));
+      await waitFor(() => expect(policy).toHaveBeenCalledTimes(2));
+      await act(async () => {});
+      expect(onSummaryChange).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["summary", "content"] as const)(
     "復元した %s の保持と写す選択を分け、選択後の再開では聞かない",
