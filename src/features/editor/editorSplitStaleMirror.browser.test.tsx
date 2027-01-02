@@ -293,6 +293,8 @@ beforeEach(() => {
   setCurrentWorkspaceIdentity({ path: "/split.gdx", openRevision: 1 });
   useEditorSessionStore.getState().resetForProject();
   useSceneContentStore.getState().resetForProject();
+  // 前の試験の未配置ビートを持ち越さない（欄の editor を本文の editor と取り違える）。
+  useUnplacedBeatsStore.getState().resetForProject();
   useTreeStore.setState({
     nodes: [SCENE],
     scenes: [SCENE],
