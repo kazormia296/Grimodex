@@ -119,8 +119,16 @@ it.each([
   },
 );
 
-it("null の表は、対象の道具の省ける欄を全部含む", () => {
-  const tools = new Set(nullInputCases.map(({ tool }) => tool));
+it("null の表は、引数を検査する道具の省ける欄を全部含む", () => {
+  const tools = new Set([
+    "create_codex_entry",
+    "update_codex_entry",
+    "create_foreshadow",
+    "update_foreshadow",
+    "create_snippet",
+    "create_event",
+    "update_event",
+  ]);
   const optional = createMastraWriteToolDefinitions()
     .filter(({ name }) => tools.has(name))
     .flatMap(({ name, inputSchema }) => {

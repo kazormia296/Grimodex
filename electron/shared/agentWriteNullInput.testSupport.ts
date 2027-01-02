@@ -2,7 +2,8 @@ import { CHRONICLE_EVENT_DATE_REQUIRED } from "./chronicleEventDate.js";
 
 const DATE = CHRONICLE_EVENT_DATE_REQUIRED;
 const PRECISION = "precision must be one of: exact, approx, unknown";
-const GRANT = "MASTRA_AGENT_WRITE_CAPABILITY_INVALID";
+/** 送る値が AI の入力と違い、Main の許可の照合で断る。 */
+export const GRANT = "MASTRA_AGENT_WRITE_CAPABILITY_INVALID";
 const expected = (field: string, type = "string") =>
   `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`;
 
@@ -43,10 +44,10 @@ const table: [
     "update_codex_entry",
     { id: "c", name: "B", summary: "S" },
     {
-      name: [null, null],
-      summary: [null, null],
-      content: [null, null],
-      aliases: [GRANT, null],
+      name: [null, GRANT],
+      summary: [null, GRANT],
+      content: [null, GRANT],
+      aliases: [GRANT, GRANT],
     },
   ],
   [
@@ -58,9 +59,9 @@ const table: [
     "update_foreshadow",
     { id: "h", baseVersion: 2, title: "B", notes: "N" },
     {
-      title: [null, null],
-      intent: [null, null],
-      notes: [null, null],
+      title: [null, GRANT],
+      intent: [null, GRANT],
+      notes: [null, GRANT],
       loadBearing: [
         null,
         "loadBearing must be one of critical|supporting|optional, got 'null'",
@@ -79,7 +80,7 @@ const table: [
     { title: "A" },
     {
       note: [null, null],
-      kind: [null, null],
+      kind: [null, GRANT],
       primaryCodexId: [null, null],
       locationCodexId: [null, null],
       startTime: [null, null],
@@ -90,8 +91,8 @@ const table: [
       endGranularity: [null, DATE],
       precision: [null, PRECISION],
       revealSceneId: [null, null],
-      participantCodexIds: [null, null],
-      sceneIds: [null, null],
+      participantCodexIds: [null, GRANT],
+      sceneIds: [null, GRANT],
     },
   ],
   [

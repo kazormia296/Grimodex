@@ -8,7 +8,11 @@ import { beginTimelapseGenesisBarrier } from "@/features/timelapse/genesisBarrie
 import type { AiTreePlan } from "@/features/tree/aiScaffold/types";
 import { executeTool } from "./toolExecutors";
 import { PROTECTED_TOOLS } from "./toolWriteAuthorization";
-import { nullInputCases } from "@/../electron/shared/agentWriteNullInput.testSupport";
+import { canonicalAgentToolInputDigest } from "@/../electron/main/agentToolInputDigest";
+import {
+  GRANT,
+  nullInputCases,
+} from "@/../electron/shared/agentWriteNullInput.testSupport";
 
 const m = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -466,8 +470,21 @@ it.each(nullInputCases)(
   async ({ tool, input, legacy }) => {
     dispatch(tool, async () => {});
     const result = await executeTool(tool, "call", input, grant, context());
-    expect(result.error ?? null).toBe(legacy);
-    expect(sent).toHaveBeenCalledTimes(legacy === null ? 1 : 0);
+    const refused = legacy !== null && legacy !== GRANT;
+    expect(result.error ?? null).toBe(refused ? legacy : null);
+    expect(sent).toHaveBeenCalledTimes(refused ? 0 : 1);
+    if (refused) return;
+    // Main の許可の照合と同じ比べ方。
+    const { payload } = sent.mock.calls[0]![1];
+    expect(
+      canonicalAgentToolInputDigest(
+        tool,
+        payload,
+        false,
+        "model",
+        "effective",
+      ) === canonicalAgentToolInputDigest(tool, input, true),
+    ).toBe(legacy === null);
   },
 );
 
