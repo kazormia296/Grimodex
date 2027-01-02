@@ -106,7 +106,8 @@ mod tests {
     const ENTRY: &str = "e:1";
     const DEF: &str = "d/~x";
     const PATH: &str = "/details/d~1~0x";
-    const ID: &str = "v";
+    // ゴミ箱の復元が作る ID と同じ、`:` を含む形。
+    const ID: &str = "restored-detail:e:0";
     const DOC: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a","marks":[{"type":"bold"}]}]},{"type":"paragraph","content":[{"type":"text","text":"b"}]}]}"#;
     const MARKED: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a","marks":[{"type":"bold"},{"type":"authorship","attrs":{"source":"human"}}]}]},{"type":"paragraph","content":[{"type":"text","text":"b","marks":[{"type":"authorship","attrs":{"source":"ai"}}]}]}]}"#;
     const CHANGE: Option<(&str, &str)> = Some((DOC, MARKED));
@@ -395,9 +396,10 @@ mod tests {
                 )
             };
             let before = db.with_conn(|conn| {
-                conn.execute_batch(
+                conn.execute(
                     "INSERT INTO authorship_spans (id, detail_value_id, from_pos, to_pos, source, model)
-                       VALUES ('h','v',1,2,'human',NULL), ('a','v',4,5,'ai','test');",
+                       VALUES ('h',?1,1,2,'human',NULL), ('a',?1,4,5,'ai','test')",
+                    [ID],
                 )?;
                 Ok((stored(conn)?, spans(conn)?))
             })?;
