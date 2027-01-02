@@ -1,5 +1,6 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
+import { AI_REQUEST_STOPPED_BY_USER } from "../shared/aiRequestStop.js";
 import { DEFAULT_AUTHOR_MEMORY_SETTINGS } from "../shared/authorMemorySettings.js";
 import {
   HOLD_EVENT_STICKIES,
@@ -512,6 +513,40 @@ it.each(["opened", "loop", "returned", "native"])(
       when === "native" ? "confirmed" : "failed",
     ]);
     if (when !== "native") h.notIssued();
+  },
+);
+
+it.each(["停止の印", "最後まで届いた応答"])(
+  "承認を待つ間の次の送信の途中で停止したら、送信を切り、承認を閉じて終わる: %s",
+  async (arrived) => {
+    const h = setup([remove], { allowUpdate: true });
+    const next = deferred<string>();
+    h.model.mockReturnValueOnce(next.promise);
+    const abort = vi.spyOn(h.backend, "abortChatStream");
+    const updateWriter = vi.fn(async () => JSON.stringify(written.content));
+    h.backend.agentEventUpdate = updateWriter;
+    const turn = h.start();
+    await h.opened();
+    await vi.waitFor(() => expect(h.model).toHaveBeenCalledTimes(2));
+    expect(abort).not.toHaveBeenCalled();
+    expect(h.stop()).toBe(true);
+    expect(abort).toHaveBeenCalledOnce();
+    expect(h.answer()).not.toBe("accepted");
+    if (arrived === "停止の印")
+      next.reject(new Error(AI_REQUEST_STOPPED_BY_USER));
+    else next.resolve(useTool(update));
+    await expect(turn).resolves.toMatchObject({
+      loopResult: {
+        stoppedReason: "aborted",
+        toolCallRecords: [
+          { resultSummary: AGENT_RUN_FIXED_TEXT_LOCALES.ja.notExecuted },
+        ],
+      },
+    });
+    expect(h.outcomes()).toEqual(["pending_approval", "failed"]);
+    expect(h.model).toHaveBeenCalledTimes(2);
+    expect(updateWriter).not.toHaveBeenCalled();
+    h.notIssued();
   },
 );
 
