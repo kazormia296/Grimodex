@@ -1635,6 +1635,8 @@ it("an unversioned phase title save advances a dirty base editor and the detail 
   await waitFor(() =>
     expect(editorIn(phase.container)?.getText()).toBe("phase body"),
   );
+  // 段階の解決条件が変わると中央も読み直すので、書けるようになるまで待つ。
+  await waitFor(() => expect(central()?.isEditable).toBe(true));
   await edit("central");
   await submitTitle(await openTitle(within(phase.container)), "Stage title");
   expect(row()).toMatchObject({ name: "Stage title", version: 1 });
