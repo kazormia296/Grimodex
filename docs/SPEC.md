@@ -1065,7 +1065,7 @@ Mod は macOS では Cmd、Windows/Linux では Ctrl に置き換わります。
 - [ ] フローティングウィンドウ（レイアウトシステム）
 - [x] キーストロークリプレイ（執筆タイムラプス）— v0.8 で出荷（11.5 参照、change_events）
 - コラボレーション / マルチユーザー — 見送り（[ADR 016](adr/016-single-writer-authority.md)）
-- [ ] クラウド同期
+- [ ] クラウド同期 — 設計を採択、未実装（[ADR 017](adr/017-cloud-sync-by-whole-snapshot.md)）
 - [ ] プラグインシステム
 
 ### 14.1 v0.8 で追加された主要機能（当初仕様外）
