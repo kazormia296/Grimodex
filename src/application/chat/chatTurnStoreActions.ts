@@ -586,7 +586,7 @@ export function createChatTurnStoreActions(
         if (!shouldAbortTurn()) notifyRefusal();
         return failBeforeTransport(fallbackRefusal);
       }
-      // 対象外と Main の拒否のどちらも、従来経路は単独の回だけで実行する。
+      // Mastra の試行がない回だけ、単独で従来経路を実行する。
       const enterLegacy = () => {
         if (turnLifecycle.claimForSend(sendControl, true)) return true;
         turnCoordinator.abort(sendControl);
@@ -1070,8 +1070,7 @@ export function createChatTurnStoreActions(
               agentLoopResult = mastraResult.result;
             } else {
               if (fallbackRefusal) throw fallbackRefusal;
-              if (mastraAttempted && !enterLegacy()) return;
-              mastraTurnAdmitted = false;
+              if (mastraAttempted) throw new Error("MASTRA_AGENT_TURN_FAILED");
               const runWithUiLimit = withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({
                 messages: agentMsgs,
@@ -1346,7 +1345,8 @@ export function createChatTurnStoreActions(
               return;
             }
           }
-          const { msg, fixed, kind } = chatFailure(e, mastraTurnAdmitted);
+          // 開始を断られて受理状態が解除されても、試行した回の内部符号は表示・保存しない。
+          const { msg, fixed, kind } = chatFailure(e, mastraAttempted);
           if (!transportStarted) removeOwnedTurnMessages();
           else if (
             (await recovery.preserveFailedTurn(e, fixed ?? msg, {
