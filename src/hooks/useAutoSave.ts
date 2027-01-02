@@ -338,14 +338,26 @@ function autoSaveTargetsDocument(
   }
 }
 
+/** 閉じた画面の保存で、その画面が `owners` に入っている。 */
+function isRetiredSaveOf(
+  autoSave: AutoSave,
+  owners: ReadonlySet<string>,
+): boolean {
+  if (!retiringAutoSaves.has(autoSave)) return false;
+  const owner = autoSaveDetachedOwners.get(autoSave)?.();
+  return !!owner && owners.has(owner);
+}
+
 /**
  * True only when an active or retiring AutoSave for this exact document still
  * owns queued, in-flight, or failed persistence work. A clean mounted editor
- * does not block external file import.
+ * does not block external file import. Retired AutoSaves of the `exceptOwners`
+ * are not counted.
  */
 export function hasPendingOrFailedAutoSaveForDocument(
   documentKey: DocumentKey,
   proposal = false,
+  exceptOwners?: ReadonlySet<string>,
 ): boolean {
   const target = encodeDocumentKey(documentKey);
   const instances = new Set([
@@ -355,6 +367,7 @@ export function hasPendingOrFailedAutoSaveForDocument(
   return [...instances].some(
     (autoSave) =>
       autoSaveTargetsDocument(autoSave, target) &&
+      !(exceptOwners && isRetiredSaveOf(autoSave, exceptOwners)) &&
       (autoSavePendingWorkChecks.get(autoSave)?.(proposal) ?? true),
   );
 }
@@ -479,8 +492,7 @@ export function discardOpenAutoSavesForDocument(
   ]);
   for (const autoSave of instances) {
     if (!autoSaveTargetsDocument(autoSave, target)) continue;
-    const owner = autoSaveDetachedOwners.get(autoSave)?.();
-    if (retiringAutoSaves.has(autoSave) && owner && keptOwners.has(owner)) {
+    if (isRetiredSaveOf(autoSave, keptOwners)) {
       autoSave.pause();
       continue;
     }

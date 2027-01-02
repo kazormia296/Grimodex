@@ -58,7 +58,10 @@ import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { rememberDiskContent } from "@/features/external-mount/diskContentBaseline";
 import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
-import { resolveReloadConflict } from "@/features/external-mount/mountManager";
+import {
+  handleFileEvent,
+  resolveReloadConflict,
+} from "@/features/external-mount/mountManager";
 import { buildSourceUri } from "@/features/external-mount/sourceUri";
 import {
   _resetWriteBackTimers,
@@ -904,7 +907,7 @@ it("choosing the file version keeps no draft of an open edit whose screen closes
   holdRead = true;
   const reloading = reloadChangedFile();
   await until(() => reading !== undefined, "file body stored");
-  await until(() => wide("tree")?.getText() !== draft, "screen is reloading");
+  // 場面の読みは finishRead まで止まる。その間に画面を閉じる。
   await leave("frame");
   await act(async () => {
     finishRead();
@@ -944,6 +947,84 @@ it("choosing the file version keeps the closed draft and offers it on each open"
   );
   await until(() => fileWrites.length > 0, "file written after the save");
   expect(file.trim()).toBe(draft);
+});
+
+/** ほかのアプリがファイルを変えた通知が届く。 */
+async function changeFile(text: string) {
+  file = text;
+  useExternalRootStore.setState({
+    roots: [{ id: "root-1", path: "/mount", label: "Mount" }],
+    mutedWrites: [],
+  });
+  await act(() =>
+    handleFileEvent({ rootId: "root-1", relPath: "scene.md", kind: "changed" }),
+  );
+}
+const fileConflicts = () =>
+  useExternalRootStore
+    .getState()
+    .conflicts.map(({ incomingContent }) => incomingContent);
+
+it("after choosing the file version, later file changes come in and the kept draft asks before replacing them", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  await changeFile("changed again");
+  expect(fileConflicts()).toEqual([]);
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed again");
+  expect(recovery()).toEqual([draft]);
+
+  failDraft = false;
+  fileWrites = [];
+  await reopen("frame");
+  await choice();
+  file = "changed before its notice";
+  await click(screen.getByRole("button", { name: restoreLabel }));
+  await center("tree").findByTestId("external-edit-conflict");
+  expect(wide("tree")?.getText()).toBe(draft);
+  expect(stored(sceneId)).toEqual(persisted);
+  await click(center("tree").getByTestId("external-edit-keep"));
+  await until(
+    () => stored(sceneId).text === draft && recovery().length === 0,
+    "chosen draft saved",
+  );
+  await until(() => fileConflicts().length === 1, "file conflict offered");
+  expect(fileConflicts()).toEqual(["changed before its notice"]);
+  expect(file).toBe("changed before its notice");
+  expect(fileWrites).toEqual([]);
+});
+
+it("after choosing the file version, a later file change asks while the scene has unsaved input", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  await reopen("frame");
+  await choice();
+  await click(screen.getByRole("button", { name: openSavedLabel }));
+  await until(() => wide("tree")?.isEditable, "saved body is editable");
+  const persisted = stored(sceneId);
+  delaySave();
+  await input(wide("tree")!, draft);
+  await changeFile("changed again");
+  expect(fileConflicts()).toEqual(["changed again"]);
+  expect(stored(sceneId)).toEqual(persisted);
+  expect(wide("tree")?.getText()).toBe(draft);
+});
+
+it("offers the kept draft again when its file changes before the choice", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  await reopen("frame");
+  const first = await choice();
+  await changeFile("changed again");
+  await until(() => !first.isConnected, "scene is read again");
+  await choice();
+  await expectInputBlocked("tree");
+  await click(screen.getByRole("button", { name: openSavedLabel }));
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed again");
+  fileWrites = [];
+  failDraft = false;
+  await expectDraftKept(persisted);
 });
 
 it.each([true, false])(

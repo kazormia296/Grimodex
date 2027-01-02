@@ -613,9 +613,11 @@ export function useEditorPaneDocumentLoad({
             !retainedDraftFor(nextDocumentKey, scope)
               ? { ...nextDocumentKey, storage: "file" }
               : nextDocumentKey;
-          const draft = externalReloadRequested
-            ? undefined
-            : retainedDraftFor(draftKey, scope);
+          // 開いている本文を読み直す時は出さない。選ぶ画面の間に読み直した時は、出し直す。
+          const draft =
+            externalReloadRequested && previousKey
+              ? undefined
+              : retainedDraftFor(draftKey, scope);
           const previous =
             draft && previousSceneSave(draftKey, abandoned.signal, retryLoad);
           if (previous) {

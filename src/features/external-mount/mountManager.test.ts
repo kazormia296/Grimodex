@@ -208,6 +208,7 @@ import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 import {
   clearRetainedEditorRecoveryDraft,
   collectEditorRecoveryDrafts,
+  discardRegisteredDocumentDrafts,
   hasRetainedRecoveryDraftForDocument,
   registerDiscardHandler,
   retainEditorRecoveryDraft,
@@ -239,6 +240,7 @@ import {
 import { serializeSceneWrite } from "@/features/tree/pendingSceneWrites";
 import {
   discardAllAutoSaves,
+  discardOpenAutoSavesForDocument,
   hasPendingOrFailedAutoSaveForDocument,
   useAutoSave,
 } from "@/hooks/useAutoSave";
@@ -1489,6 +1491,30 @@ describe("handleFileEvent removed deferral", () => {
     vi.useRealTimers();
   });
 
+  it("ファイルの内容を選んだ時に持った下書きがあれば、ファイルが消えても保管しない", async () => {
+    const held = await leaveFailedDraft("scene-1");
+    held.keepOnFileChoice();
+    vi.useFakeTimers();
+    try {
+      singleRemoval();
+      await handleFileEvent({
+        rootId: "root-1",
+        relPath: "chapter/01.md",
+        kind: "removed",
+      });
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(mockScanMount).toHaveBeenCalledOnce();
+      expect(mockUpdateNode).not.toHaveBeenCalledWith(
+        "scene-1",
+        expect.objectContaining({ archivedAt: expect.any(String) }),
+      );
+      held.expectKept();
+    } finally {
+      vi.useRealTimers();
+      held.drop();
+    }
+  });
+
   it("archives after RENAME_WINDOW_MS elapses with no follow-up event", async () => {
     vi.useFakeTimers();
     singleRemoval();
@@ -2135,6 +2161,49 @@ describe("initializeExternalMounts", () => {
     ]);
   });
 });
+
+/** 保存に失敗したまま閉じた画面の下書きを持つ。 */
+async function leaveFailedDraft(sceneId: string, editor = "closed") {
+  const key = { kind: "tree", id: sceneId, storage: "file" } as const;
+  const owner = createEditorInstanceId(editor);
+  const save = vi.fn().mockRejectedValue(new Error("disk full"));
+  const hook = renderHook(() =>
+    useAutoSave(save, 0, {
+      documentKey: () => key,
+      detachedOwner: () => owner,
+    }),
+  );
+  act(() => {
+    hook.result.current.schedule();
+  });
+  retainEditorRecoveryDraft(
+    key,
+    owner,
+    { plainText: editor, prosemirror: markdownToPmJson(editor) },
+    { scope: "workspace", version: 1 },
+  );
+  hook.unmount();
+  await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+  return {
+    key,
+    /** 「ファイルから再読み込み」を選んだ時と同じく、この下書きを持ったままにする。 */
+    keepOnFileChoice: () =>
+      discardOpenAutoSavesForDocument(
+        key,
+        discardRegisteredDocumentDrafts(key),
+      ),
+    expectKept() {
+      expect(hasPendingOrFailedAutoSaveForDocument(key)).toBe(true);
+      expect(
+        collectEditorRecoveryDrafts().map(({ plainText }) => plainText),
+      ).toContain(editor);
+    },
+    drop() {
+      clearRetainedEditorRecoveryDraft(key, owner);
+      discardAllAutoSaves();
+    },
+  };
+}
 
 describe("reload conflict queue", () => {
   beforeEach(() => {
@@ -2795,6 +2864,78 @@ describe("reload conflict queue", () => {
         expect.objectContaining({ content: pm("external\n") }),
       );
       expect(useExternalRootStore.getState().conflicts).toEqual([]);
+    });
+
+    describe("ファイルの内容を選んだ後に、ファイルがまた変わった時", () => {
+      let held: Awaited<ReturnType<typeof leaveFailedDraft>>;
+      const changeFile = (markdown: string) => {
+        mockReadExternalFile.mockResolvedValue(markdown);
+        return handleFileEvent({
+          rootId: "root-1",
+          relPath: "chapter/01.md",
+          kind: "changed",
+        });
+      };
+
+      beforeEach(async () => {
+        held = await leaveFailedDraft(key.id);
+        await resolveReloadConflict("reload");
+        useExternalRootStore.setState({ mutedWrites: [] });
+        mockSaveSceneContent.mockClear();
+        return () => held.drop();
+      });
+
+      it("持っている下書きだけなら、聞かずに取り込み、下書きは持ったままにする", async () => {
+        for (const version of ["next\n", "last\n"]) {
+          await changeFile(version);
+          expect(mockSaveSceneContent).toHaveBeenLastCalledWith(
+            "scene-1",
+            expect.objectContaining({ content: pm(version) }),
+          );
+        }
+        expect(mockSaveSceneContent).toHaveBeenCalledTimes(2);
+        expect(useExternalRootStore.getState().conflicts).toEqual([]);
+        held.expectKept();
+      });
+
+      it.each(["未保存の入力", "保存に失敗した本文", "書き出し待ちの本文"])(
+        "その後の%sがあれば、取り込まずに聞く",
+        async (edit) => {
+          let later: typeof held | undefined;
+          if (edit === "未保存の入力") {
+            useEditorSessionStore.getState().setDocumentDirty(key, true);
+          } else if (edit === "保存に失敗した本文") {
+            later = await leaveFailedDraft(key.id, "later");
+          } else {
+            scheduleWriteBack(key.id, sceneUri1, pm("local\n"));
+          }
+          await changeFile("next\n");
+          expect(mockSaveSceneContent).not.toHaveBeenCalled();
+          expect(useExternalRootStore.getState().conflicts).toEqual([
+            conflictFor("next\n"),
+          ]);
+          held.expectKept();
+          later?.expectKept();
+          later?.drop();
+        },
+      );
+
+      it("その後に保存に失敗した下書きも、もう一度ファイルの内容を選んだ後は数えない", async () => {
+        const later = await leaveFailedDraft(key.id, "later");
+        await changeFile("next\n");
+        await resolveReloadConflict("reload");
+        useExternalRootStore.setState({ mutedWrites: [] });
+        mockSaveSceneContent.mockClear();
+        await changeFile("last\n");
+        expect(mockSaveSceneContent).toHaveBeenCalledExactlyOnceWith(
+          "scene-1",
+          expect.objectContaining({ content: pm("last\n") }),
+        );
+        expect(useExternalRootStore.getState().conflicts).toEqual([]);
+        held.expectKept();
+        later.expectKept();
+        later.drop();
+      });
     });
   });
 
@@ -3561,6 +3702,44 @@ describe("再走査の本文の取り込み", () => {
     expect(sceneSaves()).toHaveLength(1);
     expect(sceneSaves()[0][1].content).toBe(body("external"));
     expect(reloaded.join()).toContain("scene-existing");
+  });
+
+  it("ファイルの内容を選んだ時に持った下書きだけなら、再走査も聞かずに取り込む", async () => {
+    await mount(body("old"), "old\n");
+    const held = await leaveFailedDraft("scene-existing");
+    held.keepOnFileChoice();
+    mockSaveSceneContent.mockClear();
+    try {
+      await rescan(body("old"), "external\n");
+      expect(sceneSaves()).toEqual([
+        [
+          "scene-existing",
+          expect.objectContaining({ content: body("external") }),
+        ],
+      ]);
+      expect(reloaded.join()).toContain("scene-existing");
+      expect(useExternalRootStore.getState().conflicts).toEqual([]);
+      held.expectKept();
+    } finally {
+      held.drop();
+    }
+  });
+
+  it("ファイルの内容を選んだ後に保存に失敗した本文があれば、再走査は取り込まず競合を知らせる", async () => {
+    await mount(body("old"), "old\n");
+    const held = await leaveFailedDraft("scene-existing");
+    held.keepOnFileChoice();
+    const later = await leaveFailedDraft("scene-existing", "later");
+    mockSaveSceneContent.mockClear();
+    try {
+      await rescan(body("old"), "external\n");
+      expectScanConflict();
+      held.expectKept();
+      later.expectKept();
+    } finally {
+      later.drop();
+      held.drop();
+    }
   });
 
   function expectScanConflict() {
@@ -4652,6 +4831,24 @@ describe("外部フォルダの照合", () => {
       });
       expect(row.archivedAt).toBe(archivedAt);
       expect(callsForOld()).toBe(0);
+    });
+
+    it("ファイルの内容を選んだ時に持った下書きだけなら、file の本文を入れて表示中にする", async () => {
+      const held = await leaveFailedDraft("old");
+      held.keepOnFileChoice();
+      try {
+        useExternalRootStore.setState({ roots: [root] });
+        await handleFileEvent({
+          kind: "added",
+          rootId: root.id,
+          relPath: "old.md",
+        });
+        expect(row.archivedAt).toBeNull();
+        expect(rowBody).toBe(body);
+        held.expectKept();
+      } finally {
+        held.drop();
+      }
     });
 
     it("本文が同じ時は版も本文の保存も作らない", async () => {
