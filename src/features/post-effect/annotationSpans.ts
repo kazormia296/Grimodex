@@ -153,7 +153,7 @@ export function placementSpanFor(
   const saved = matchingSavedSpan(doc, ann);
   if (saved) {
     const beat = skipBeats && beatOverlap(doc, saved.from, saved.to);
-    // 英数字だけの引用は文書位置とバイト位置の長さが同じで区別できないため、初回は本文を優先する。
+    // ASCII だけの引用は文書位置とバイト位置の長さが同じで区別できないため、初回は本文を優先する。
     if (
       beat === "inside" &&
       !inSet &&

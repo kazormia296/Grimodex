@@ -365,18 +365,34 @@ it.each(["ja", "en"])(
   "全部読めなければ木の順で無題も含め、警告だけを出す：%s",
   async (lang) => {
     await i18next.changeLanguage(lang);
-    const titles = ["後日談", "", "序章"];
+    // 配列の並びは、木の表示の順（章も場面も sortOrder）と逆にする。
     useTreeStore.setState({
-      nodes: titles.map((title, i) => makeNodeData({ id: `s${i}`, title })),
+      nodes: [
+        makeNodeData({
+          id: "s2",
+          title: "後日談",
+          parentId: "c2",
+          sortOrder: "a0",
+        }),
+        makeNodeData({ id: "s1", title: "", parentId: "c1", sortOrder: "a1" }),
+        makeNodeData({
+          id: "s0",
+          title: "序章",
+          parentId: "c1",
+          sortOrder: "a0",
+        }),
+        makeNodeData({ id: "c2", nodeType: "folder", sortOrder: "a1" }),
+        makeNodeData({ id: "c1", nodeType: "folder", sortOrder: "a0" }),
+      ],
     });
     where.mockResolvedValue([{ content: broken }]);
     await runCategoryCheck("typo", { type: "project" });
     expectNoRun();
     expectWarning(
       new Intl.ListFormat(lang, { style: "narrow" }).format([
-        "後日談",
-        i18next.t("common.untitled"),
         "序章",
+        i18next.t("common.untitled"),
+        "後日談",
       ]),
     );
     expect(toast.info).not.toHaveBeenCalled();
@@ -423,5 +439,31 @@ it.each([html, broken])("起動前に中止されたら知らせない：%s", as
     skipped: true,
   });
   expectNoRun();
+  expect(toast.warning).not.toHaveBeenCalled();
+});
+
+it("別の作品へ移った後は、前の作品の場面の名前を知らせない", async () => {
+  const leave = () => useTreeStore.setState({ projectId: "other" });
+  bodies(html, broken);
+  const hooks = terminal("done", { annotation_count: 1 });
+  const result = await runTypoCheck(folder, {
+    onRunStarted(runId) {
+      leave();
+      hooks.onRunStarted(runId);
+    },
+  });
+  expect(result).toMatchObject({ ok: true, count: 1 });
+  expect(toast.warning).not.toHaveBeenCalled();
+
+  useTreeStore.setState({ projectId: "p" });
+  where
+    .mockResolvedValueOnce([{ content: broken }])
+    .mockImplementationOnce(async () => {
+      leave();
+      return [{ content: broken }];
+    });
+  invoke.mockClear();
+  expect(await runTypoCheck(folder)).toEqual({ ok: true, skipped: true });
+  expect(starts()).toEqual([]);
   expect(toast.warning).not.toHaveBeenCalled();
 });

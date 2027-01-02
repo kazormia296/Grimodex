@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { loadPostEffectPrompts } from "@/prompts/index";
 import { appendKouetsuGuidance } from "@/features/post-effect/customInstruction";
 import { flushPendingSceneSaves } from "@/features/post-effect/api";
+import { useTreeStore } from "@/features/tree/treeStore";
 import { buildMultiPayload } from "@/features/post-effect/consistencyPayloadBuilder";
 import {
   buildTypoPayload,
@@ -76,6 +77,8 @@ export async function runTypoCheck(
   const warnUnreadable = () => {
     const titles = payload.unreadableSceneTitles;
     if (!titles?.length || hooks?.canDispatch?.(projectId) === false) return;
+    // 実行中に別の作品へ移ったら、前の作品の場面の名前を出さない。
+    if (projectId !== useTreeStore.getState().projectId) return;
     const scenes = new Intl.ListFormat(i18next.language, {
       style: "narrow",
     }).format(titles.map((title) => title || i18next.t("common.untitled")));

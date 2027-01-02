@@ -42,7 +42,10 @@ import {
   readExposureInputs,
 } from "./consistencyExposureRead";
 import { kouetsuScopeSuffix } from "./customInstruction";
-import { useTreeStore } from "@/features/tree/treeStore";
+import {
+  getAllProjectScenesInOrder,
+  useTreeStore,
+} from "@/features/tree/treeStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { CodexPayloadEntry, SqliteSourceRevisionGuard } from "./types";
 import { TYPO_PROMPT_VERSION } from "./typoPayloadBuilder";
@@ -571,6 +574,15 @@ function getScenesForScope(
   return result;
 }
 
+/** 送る順は nodes の並びのまま変えず、画面に出す名前だけを木の表示の順にする。 */
+function titlesInTreeOrder(
+  nodes: TreeNodeData[],
+  scenes: Set<TreeNodeData>,
+): string[] {
+  const ordered = new Set([...getAllProjectScenesInOrder(nodes), ...scenes]);
+  return [...ordered].filter((n) => scenes.has(n)).map((n) => n.title);
+}
+
 export async function buildMultiPayload(
   projectId: string,
   scopeType: "folder" | "project",
@@ -593,8 +605,9 @@ export async function buildMultiPayload(
 
   const payloadIds = new Set<string>();
   const scenes: MultiSceneEntry[] = [];
-  const unreadableSceneTitles: string[] = [];
-  for (const { id: sceneId, title } of targets) {
+  const unreadable = new Set<TreeNodeData>();
+  for (const target of targets) {
+    const sceneId = target.id;
     const { sceneText, semanticEntryIds } =
       effectType === "typo_detection"
         ? {
@@ -603,7 +616,7 @@ export async function buildMultiPayload(
           }
         : await getSceneBodySnapshot(sceneId);
     if (sceneText === null) {
-      unreadableSceneTitles.push(title);
+      unreadable.add(target);
       continue;
     }
     if (effectType === "consistency") {
@@ -688,6 +701,8 @@ export async function buildMultiPayload(
     scenes,
     inputHash,
     excludedCount,
-    ...(unreadableSceneTitles.length > 0 && { unreadableSceneTitles }),
+    ...(unreadable.size > 0 && {
+      unreadableSceneTitles: titlesInTreeOrder(nodes, unreadable),
+    }),
   };
 }
