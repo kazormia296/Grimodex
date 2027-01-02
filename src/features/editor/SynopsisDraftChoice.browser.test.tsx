@@ -120,6 +120,37 @@ describe("保存できていないあらすじを選ぶ画面", () => {
     },
   );
 
+  it.each([
+    ["Enter", "{Enter}"],
+    ["Space", " "],
+  ] as const)(
+    "親がキーを止めている表示の中でも、%s で保存できていない文を選べる",
+    async (_name, key) => {
+      await leaveUnsaved("一つ目");
+      await i18next.changeLanguage("ja");
+      render(
+        <div
+          onKeyDown={(event) => {
+            event.preventDefault();
+          }}
+        >
+          <InlineSynopsisEditor
+            nodeId="f1"
+            synopsis="今の値"
+            className="line-clamp-2 cursor-text rounded text-[11px] leading-snug"
+            rows={3}
+            triggerOn="doubleClick"
+          />
+        </div>,
+      );
+      await userEvent.dblClick(screen.getByText("今の値"));
+      const use = await screen.findByRole("button", { name: names.ja.use });
+      use.focus();
+      await userEvent.keyboard(key);
+      await expect.poll(() => writes).toEqual(["一つ目"]);
+    },
+  );
+
   it("続けて 2 回押しても、次の文は選ばない", async () => {
     await leaveUnsaved("一つ目");
     await leaveUnsaved("二つ目");

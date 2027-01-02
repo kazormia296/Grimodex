@@ -46,7 +46,12 @@ export default function SynopsisDraftChoice({
       aria-labelledby={labelId}
       // 文を選んで写す時も、焦点を欄の外へ出さない。
       tabIndex={-1}
-      onKeyDown={(event) => event.key === "Escape" && onEscape()}
+      onKeyDown={(event) => {
+        // 一覧の行などがこの欄の Enter と Space の既定の動きを止めると、選ぶボタンが押せない。
+        // ここでは伝播だけを止め、ボタンの押下は既定の動きのまま残す。
+        if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+        if (event.key === "Escape") onEscape();
+      }}
       className="mb-1 space-y-1 rounded border border-border bg-muted/40 px-2 py-1.5 text-xs outline-none"
     >
       <p id={labelId} role="status" className="text-muted-foreground">
