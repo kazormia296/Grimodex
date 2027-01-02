@@ -811,7 +811,7 @@ const READ_PORTS: Pick<
     foreshadowOpen: async ({ projectId }) => {
       const wire = await readOpenForeshadowWire(projectId);
       if (isElectron()) return wire;
-      // ブラウザーの Drizzle 分岐は Native の一覧と違い、仕掛けの場所で絞っていない。
+      // ブラウザーでは、一覧の取得中に消えた伏線も結果から除く。
       const visible = await readAiVisibleForeshadowIds(db, projectId);
       const { foreshadows, setups } = wire as {
         foreshadows: { id: string }[];
@@ -1378,11 +1378,12 @@ async function updateForeshadowTool(
     if (!requestId || !owner) {
       throw new Error("update_foreshadow request identity is missing");
     }
-    const isVisible = () =>
-      readAiVisibleForeshadowIds(db, owner.projectId, id)
-        .then((ids) => ids.has(id))
-        .catch(() => false);
-    if (!(await isVisible()) || !isCurrentToolOwner(owner)) {
+    const isVisible = async () =>
+      (await readAiVisibleForeshadowIds(db, owner.projectId, id)).has(id);
+    const visible = await isVisible().catch(() => {
+      throw new Error(i18next.t("aiVisibility.unconfirmed"));
+    });
+    if (!visible || !isCurrentToolOwner(owner)) {
       throw new Error("foreshadow not found in project");
     }
     const input = {
@@ -1416,7 +1417,7 @@ async function updateForeshadowTool(
     const state =
       item.id === id &&
       isCurrentToolOwner(owner) &&
-      (await isVisible()) &&
+      (await isVisible().catch(() => false)) &&
       isCurrentToolOwner(owner)
         ? item
         : input;

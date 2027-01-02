@@ -7821,6 +7821,10 @@ pub fn agent_foreshadow_update_with_request_impl(
     agent_foreshadow_update_with_context_impl(db, payload, request_id, surface, None)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("foreshadow not found in project")]
+struct ForeshadowNotFound;
+
 fn agent_foreshadow_update_with_context_impl(
     db: &Database,
     payload: AgentForeshadowUpdatePayload,
@@ -7855,7 +7859,15 @@ fn agent_foreshadow_update_with_context_impl(
     .collect::<Vec<_>>();
     let authority_updated_at = chrono::Utc::now().to_rfc3339();
     db.with_conn(|conn| {
+        let is_visible = |conn: &rusqlite::Connection| {
+            if matches!(surface, "manual" | "import") {
+                return Ok(true);
+            }
+            crate::foreshadow::is_visible_to_ai(conn, &payload.project_id, &payload.foreshadow_id)
+        };
+        // 取引内では再送結果が先なので、後から除外された再送は道具の事前確認で断る。
         let before_change = |conn: &rusqlite::Connection| {
+            anyhow::ensure!(is_visible(conn)?, ForeshadowNotFound);
             preflight_agent_field_authority(
                 conn,
                 &payload.project_id,
@@ -7911,10 +7923,13 @@ fn agent_foreshadow_update_with_context_impl(
                 before_change,
                 append,
             )
-            .map_err(|error| anyhow::anyhow!("agent_foreshadow_update: {error:#}"))?;
-        result
-            .ok_or_else(|| anyhow::anyhow!("foreshadow not found in project"))
-            .and_then(agent_write_result_json)
+            .map_err(|error| match error.downcast::<ForeshadowNotFound>() {
+                Ok(missing) => anyhow::Error::new(missing),
+                // 版の照合は可視の確認より先なので、除外中は版を返さず未発見にそろえる。
+                Err(_) if matches!(is_visible(conn), Ok(false)) => ForeshadowNotFound.into(),
+                Err(error) => anyhow::anyhow!("agent_foreshadow_update: {error:#}"),
+            })?;
+        agent_write_result_json(result.ok_or(ForeshadowNotFound)?)
     })
 }
 
