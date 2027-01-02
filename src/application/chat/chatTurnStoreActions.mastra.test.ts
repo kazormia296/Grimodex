@@ -672,47 +672,63 @@ describe("Mastra turn wiring", () => {
     },
   );
 
-  it("records finished research usage once after the turn is no longer visible", async () => {
-    const usage = {
-      totalTokens: 8,
-      tokensIn: 5,
-      tokensOut: 3,
-      cost: 0.01,
-      cacheReadTokens: null,
-      cacheWriteTokens: null,
-      estimatedInputTokens: 5,
-      normalizedActualInputTokens: 5,
-      deltaInputTokens: 0,
-      requestCount: 1,
-    };
-    mastraMocks.start.mockReset().mockImplementation(async () => {
-      const listener = mastraMocks.listenProgress.mock.lastCall?.[1];
-      expect(listener).toBeDefined();
-      const payload = {
-        turnId: admission.turnId,
-        event: { kind: "research", phase: "finished", usage },
-      } as never;
-      listener!(payload);
-      listener!(payload);
-      return { kind: "completed", response: { blocks: [] } };
-    });
-    mastraMocks.registerQuestion.mockResolvedValue(vi.fn());
-    mastraMocks.listenProgress.mockResolvedValue(vi.fn());
-    mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
-    const attempt = createMastraTurnAttempt(admission, {
-      claimMastraTurn: () => true,
-      hasActiveMastraTurn: () => false,
-      releaseMastraTurn: vi.fn(),
-    })!;
-    await attempt.preflight;
-    const context = executionContext();
-    context.isCurrentTurn = () => false;
-    context.isAborted = () => true;
-    await attempt.run(context);
-    expect(context.recordResearchUsage).toHaveBeenCalledOnce();
-    expect(context.recordResearchUsage).toHaveBeenCalledWith(usage);
-    expect(context.set).not.toHaveBeenCalled();
-  });
+  it.each([
+    [
+      "開始と終了が 1 組で、終了が重ねて届く",
+      ["started", "finished", "finished"],
+      1,
+    ],
+    ["開始と終了が 2 組", ["started", "started", "finished", "finished"], 2],
+  ] as const)(
+    "調べ役の使用量は、開始と終了の組ごとに 1 回ずつ、表示中でなくても記録する（%s）",
+    async (_, phases, expected) => {
+      const usage = {
+        totalTokens: 8,
+        tokensIn: 5,
+        tokensOut: 3,
+        cost: 0.01,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        estimatedInputTokens: 5,
+        normalizedActualInputTokens: 5,
+        deltaInputTokens: 0,
+        requestCount: 1,
+      };
+      mastraMocks.start.mockReset().mockImplementation(async () => {
+        const listener = mastraMocks.listenProgress.mock.lastCall?.[1];
+        expect(listener).toBeDefined();
+        for (const phase of phases) {
+          listener!({
+            turnId: admission.turnId,
+            event: {
+              kind: "research",
+              phase,
+              totalCalls: 0,
+              maxCalls: 3,
+              ...(phase === "finished" && { usage }),
+            },
+          } as never);
+        }
+        return { kind: "completed", response: { blocks: [] } };
+      });
+      mastraMocks.registerQuestion.mockResolvedValue(vi.fn());
+      mastraMocks.listenProgress.mockResolvedValue(vi.fn());
+      mastraMocks.flushSceneWrites.mockResolvedValue(undefined);
+      const attempt = createMastraTurnAttempt(admission, {
+        claimMastraTurn: () => true,
+        hasActiveMastraTurn: () => false,
+        releaseMastraTurn: vi.fn(),
+      })!;
+      await attempt.preflight;
+      const context = executionContext();
+      context.isCurrentTurn = () => false;
+      context.isAborted = () => true;
+      await attempt.run(context);
+      expect(context.recordResearchUsage).toHaveBeenCalledTimes(expected);
+      expect(context.recordResearchUsage).toHaveBeenCalledWith(usage);
+      expect(context.set).not.toHaveBeenCalled();
+    },
+  );
 
   it("adds research instructions only when the request includes run_research", async () => {
     mastraMocks.start.mockReset().mockResolvedValue({

@@ -395,7 +395,9 @@ export function createMastraTurnAttempt(
   let unregisterProgress: (() => void) | null = null;
   let stopWatching: (() => void) | null = null;
   let auditReservation = false;
-  let researchUsageRecorded = false;
+  // 調べ役は 1 回ごとに started と finished が 1 組で届く。組の数だけ使用量を記録する。
+  let researchStarts = 0;
+  let researchRecords = 0;
   let startInvoked = false;
   let released = false;
   let admitted = true;
@@ -539,12 +541,15 @@ export function createMastraTurnAttempt(
           input.turnId,
           (progress) => {
             const event = progress.event;
-            if (
+            if (event.kind === "research" && event.phase === "started") {
+              researchStarts += 1;
+            } else if (
               event.kind === "research" &&
               event.phase === "finished" &&
-              !researchUsageRecorded
+              researchRecords < researchStarts
             ) {
-              researchUsageRecorded = true;
+              // 記録は表示の判定より前。停止の後や別の会話を表示中でも、組の分だけ残す。
+              researchRecords += 1;
               context.recordResearchUsage?.(event.usage);
             }
             if (!context.isCurrentTurn() || context.isAborted()) return;
