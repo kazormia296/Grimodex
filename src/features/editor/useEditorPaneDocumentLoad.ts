@@ -843,12 +843,12 @@ export function useEditorPaneDocumentLoad({
                 storage: "file",
               })
             ) {
-              await awaitExclusiveDocumentLeaseReleased({
-                kind: "tree",
-                id: nodeId,
-                storage: "file",
-              });
-              if (isLoadStale()) return;
+              await awaitExclusiveDocumentLeaseReleased(
+                { kind: "tree", id: nodeId, storage: "file" },
+                abandoned.signal,
+              );
+              // 待つ間に画面を閉じたら、選ぶ画面は出し直さない（下書きは残る）。
+              if (abandoned.signal.aborted || isLoadStale()) return;
               return retryLoad();
             }
             // 回答待ちの間は表示中の文書の監視がない。読んだ本文の出所で公開設定を確かめ直す。

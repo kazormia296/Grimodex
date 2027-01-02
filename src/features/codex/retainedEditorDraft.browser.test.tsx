@@ -1282,6 +1282,10 @@ it("restoring the kept draft waits while a file write holds the scene, then offe
   } finally {
     lease.release();
   }
+  // 書込みが終わっても、すぐには戻さない。選ぶ画面を出し直すまで、確認なしに本文を替えない。
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(wide("tree")?.getText()).not.toBe(draft);
+  expect(recovery()).toEqual([draft]);
   // 書込みが終わったら、選ぶ画面を出し直す。もう一度選ぶと戻る。
   // 書込みが終わると選ぶ画面を出し直す。出し直す前の画面のボタンは何もしないので、届くまで押す。
   for (let attempt = 0; attempt < 100; attempt++) {
