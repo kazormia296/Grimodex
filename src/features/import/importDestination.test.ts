@@ -24,7 +24,6 @@ const h = vi.hoisted(() => ({
   remove: vi.fn(),
   tags: vi.fn(),
   value: vi.fn(),
-  updateNode: vi.fn(),
   snippet: vi.fn(),
   node: vi.fn(),
   values: vi.fn(),
@@ -69,7 +68,6 @@ vi.mock("@/features/snippets/api", () => ({ createSnippet: h.snippet }));
 vi.mock("@/features/tree/api", () => ({
   listNodes: h.roots,
   createNode: h.node,
-  updateNode: h.updateNode,
 }));
 vi.mock("@/db/client", () => ({
   db: { insert: () => ({ values: h.values }) },
@@ -238,7 +236,7 @@ it.each(["entry", "update", "tags", "value"] as const)(
     expect(h.remove).not.toHaveBeenCalled();
   },
 );
-it("会話とメモの途中で作業場が替わったら、続きを書かない", async () => {
+it("会話の途中で作業場が替わったら、続きを書かない", async () => {
   h.values.mockImplementationOnce(replaceWorkspace);
   const session = {
     id: "s1",
@@ -251,15 +249,6 @@ it("会話とメモの途中で作業場が替わったら、続きを書かな�
     importChatSessionsBatch(destination, [session]),
   ).rejects.toMatchObject(changed);
   expect(h.values).toHaveBeenCalledTimes(1);
-  destination = captureImportDestination();
-  h.node.mockImplementationOnce(async () => {
-    setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 3 });
-    return { id: "memo" };
-  });
-  await expect(
-    importMemoNote(destination, "title", "body"),
-  ).rejects.toMatchObject(changed);
-  expect(h.updateNode).not.toHaveBeenCalled();
 });
 it("作品の id が同じでも作業場が替わったら次の書込みも基準の付け直しもしない", async () => {
   h.snippet.mockImplementationOnce(() =>
@@ -304,7 +293,7 @@ it.each([
     h.metadata,
     () => importProjectMetadata(destination, { title: "title" }),
   ],
-  ["メモ", h.updateNode, () => importMemoNote(destination, "title", "body")],
+  ["メモ", h.node, () => importMemoNote(destination, "title", "body")],
   ["Codex", h.tags, () => importCodexEntries(destination, [entry])],
 ] as const)(
   "%s: 最後の書込みと同時に切り替わっても止めない",
@@ -315,6 +304,15 @@ it.each([
     expect(last).toHaveBeenCalledOnce();
   },
 );
+it("メモの書込みと同時に作業場が替わっても止めず、書込みは 1 回", async () => {
+  h.node.mockImplementationOnce(async () => replaceWorkspace());
+  await importMemoNote(destination, "title", "body");
+  expect(h.node).toHaveBeenCalledOnce();
+  expect(h.node.mock.calls[0][0]).toMatchObject({
+    projectId: "A",
+    contextMode: "suppress",
+  });
+});
 it("会話の途中で切り替わると次の会話を作らない", async () => {
   h.values.mockImplementationOnce(switchProject);
   await expect(

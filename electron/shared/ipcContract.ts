@@ -6426,6 +6426,18 @@ function requireTreeNodeCreatePayload(args: CommandArgs): CommandArgs {
     if (Object.hasOwn(payload, key))
       requireNullableStringField(payload, key, command);
   }
+  if (Object.hasOwn(payload, "contextMode")) {
+    const mode = requireString(payload, "contextMode", command);
+    if (
+      nodeType !== "note" ||
+      Object.hasOwn(payload, "restoreState") ||
+      !["hidden", "suppress", "mentioned", "always"].includes(mode)
+    ) {
+      throw new Error(
+        `invalid args \`contextMode\` for command \`${command}\`: expected hidden, suppress, mentioned, or always for a new note`,
+      );
+    }
+  }
   if (Object.hasOwn(payload, "restoreState")) {
     requireTreeNodeRestoreState(payload, command);
   }
