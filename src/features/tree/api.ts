@@ -539,6 +539,10 @@ export interface TreeNodeRestoreSnapshot {
   sourceMtime: string | null;
   restoreState: TreeNodeRestoreState;
   chronicleUnreadable?: true;
+  /** 読んだ時の題・あらすじ・状態。Undo はこれで項目を作り直す（古い店の値は使わない）。 */
+  title?: string;
+  synopsis?: string | null;
+  status?: string | null;
 }
 
 /** 取り消しの控えに使う列。schema の mock に備え、呼び出し時に組み立てる。 */
@@ -565,7 +569,16 @@ const restoreRowColumns = () => ({
   chronicleEndMinute: treeNodes.chronicleEndMinute,
   chronicleEndGranularity: treeNodes.chronicleEndGranularity,
   chroniclePrecision: treeNodes.chroniclePrecision,
+  title: treeNodes.title,
+  synopsis: treeNodes.synopsis,
+  status: treeNodes.status,
 });
+
+/** The columns a restore reads, as the schema types them. */
+type RestoreRow = Pick<
+  typeof treeNodes.$inferSelect,
+  keyof ReturnType<typeof restoreRowColumns>
+>;
 
 /**
  * Read the row an Undo of a delete must put back, from the database (not from
@@ -582,7 +595,14 @@ export async function loadTreeNodeRestoreSnapshot(
     .from(treeNodes)
     .where(eq(treeNodes.id, nodeId));
   const row = rows[0];
-  if (!row) return null;
+  return row ? restoreSnapshotOfRow(row, nodeId) : null;
+}
+
+/** The snapshot an Undo takes from one row (see `loadTreeNodeRestoreSnapshot`). */
+function restoreSnapshotOfRow(
+  row: RestoreRow,
+  nodeId: string,
+): TreeNodeRestoreSnapshot {
   const restoreState: TreeNodeRestoreState = {};
   // ゴミ箱には読み値をそのまま渡し、取り消しの送信時に配列か確かめる。
   restoreState.unplacedBeatsDoc = row.unplacedBeatsDoc;
@@ -642,9 +662,73 @@ export async function loadTreeNodeRestoreSnapshot(
     content: row.content,
     sourceUri: row.sourceUri ?? null,
     sourceMtime: row.sourceMtime ?? null,
+    title: row.title,
+    synopsis: row.synopsis ?? null,
+    status: row.status ?? null,
     restoreState,
     ...(chronicleUnreadable ? { chronicleUnreadable: true } : {}),
   };
+}
+
+/** The text columns a restore reads; each is a string, null, or left out. */
+const RESTORE_TEXT_KEYS = [
+  "sourceUri",
+  "sourceMtime",
+  "synopsis",
+  "status",
+  "intent",
+  "storyTimeOrder",
+  "storyTimeLabel",
+  "povCharacterId",
+  "locationId",
+  "contextMode",
+  "aliases",
+  "excludedAliases",
+  "unplacedBeatsDoc",
+  "unplacedBeatPreview",
+  "placedBeatPreview",
+  "createdAt",
+] as const;
+
+/** A row a delete transaction returned, or null when it lacks what a restore reads. */
+function restoreRowFromWire(
+  value: unknown,
+): (RestoreRow & { id: string }) | null {
+  if (typeof value !== "object" || value === null) return null;
+  const row = value as Record<string, unknown>;
+  if (
+    typeof row.id !== "string" ||
+    typeof row.title !== "string" ||
+    typeof row.content !== "string"
+  ) {
+    return null;
+  }
+  for (const key of RESTORE_TEXT_KEYS) {
+    const field = row[key];
+    if (field !== undefined && field !== null && typeof field !== "string") {
+      return null;
+    }
+  }
+  return value as RestoreRow & { id: string };
+}
+
+/**
+ * Takes the rows that a delete read inside its own transaction out of its
+ * receipt, keyed by node id. They are the values the database held at the
+ * delete, so an Undo and the Trash use them rather than a read made before it.
+ * The receipt kept for the history does not hold them afterwards.
+ */
+export function takeDeletedRowSnapshots(
+  receipt: { restoreRows?: unknown[] } | undefined,
+): Map<string, TreeNodeRestoreSnapshot> {
+  const snapshots = new Map<string, TreeNodeRestoreSnapshot>();
+  if (!receipt) return snapshots;
+  for (const value of receipt.restoreRows ?? []) {
+    const row = restoreRowFromWire(value);
+    if (row) snapshots.set(row.id, restoreSnapshotOfRow(row, row.id));
+  }
+  delete receipt.restoreRows;
+  return snapshots;
 }
 
 /**
@@ -1045,6 +1129,8 @@ export function updateNode(
 type TreeDeleteReceipt = CanonicalWriteReceipt & {
   sceneLinkSnapshots?: (LinkSnapshot & { sceneId: string })[];
   deletedIds?: string[];
+  /** The rows the delete read in its transaction (not stored with a replayed response). */
+  restoreRows?: unknown[];
 };
 
 export async function deleteNode(

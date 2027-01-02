@@ -5210,6 +5210,9 @@ pub fn tree_node_delete_wire_with_authority(
         }
         insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
         tx.commit()?;
+        // この取引が読んだ行。取り消しとゴミ箱は、削除の時点で DB が持っていた行を正本にする。
+        // 保存される応答には入れない（同じ要求の再送は、行の無い保存済みの応答を返す）。
+        response["restoreRows"] = Value::Array(before_nodes);
         Ok(response)
     })
 }

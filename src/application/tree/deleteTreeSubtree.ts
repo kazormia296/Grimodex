@@ -53,6 +53,13 @@ type TreeMovedFields = Pick<
   "id" | "parentId" | "sortOrder" | "updatedAt" | "version"
 >;
 
+/** What a persisted delete reports back. */
+export interface PersistedDelete {
+  deletedIds?: readonly string[];
+  /** Each removed node's row as the delete's own transaction read it. */
+  rows?: ReadonlyMap<string, TreeNodeRestoreSnapshot>;
+}
+
 export interface DeleteTreeSubtreePorts {
   /** 見つからない場面の一覧から、確認後に読み直した行。 */
   archivedScene?: TreeNodeData;
@@ -67,7 +74,7 @@ export interface DeleteTreeSubtreePorts {
    * Optional: without it an Undo restores the create fields only.
    */
   loadRestoreSnapshot?(id: string): Promise<TreeNodeRestoreSnapshot | null>;
-  deletePersisted(id: string): Promise<readonly string[] | void>;
+  deletePersisted(id: string): Promise<PersistedDelete | void>;
   loadMovedNodes?(ids: readonly string[]): Promise<readonly TreeMovedFields[]>;
   flushPendingAutoSaves(id: string): Promise<void>;
   hasPendingOrFailedAutoSave(id: string): boolean;
@@ -232,8 +239,8 @@ export async function savePendingText(
 }
 
 /**
- * まとめての削除の前に、取り消しで本文まで入れ直せるかを全部の対象で確かめる。
- * 行も本文も読めない項目が 1 つでもあれば、その失敗を返す。
+ * まとめての削除の前に、取り消しで項目を入れ直せるかを全部の対象で確かめる。
+ * 行が読めない項目が 1 つでもあれば、その失敗を返す。
  */
 export async function findDeleteReadFailure(
   nodes: readonly TreeNodeData[],
@@ -241,7 +248,6 @@ export async function findDeleteReadFailure(
   reads: {
     checkRows(ids: readonly string[]): Promise<unknown>;
     loadRestoreSnapshot(id: string): Promise<unknown>;
-    loadSceneContent(id: string): Promise<unknown>;
   },
 ): Promise<{ error: unknown } | null> {
   const ids = new Set(rootIds.flatMap((id) => [...descendants(nodes, id)]));
@@ -253,7 +259,7 @@ export async function findDeleteReadFailure(
     await reads.checkRows(targets.map((node) => node.id));
     return null;
   } catch (error) {
-    // どの項目かと、場面の本文だけは読めるかを、下で 1 件ずつ調べる。
+    // どの項目の行が読めないかを、下で 1 件ずつ調べる。
     debugLog.warn("tree", "undo snapshots unreadable", rootCause(error));
   }
   for (const node of targets) {
@@ -265,12 +271,8 @@ export async function findDeleteReadFailure(
         "undo snapshot unreadable",
         `${node.id}: ${rootCause(error)}`,
       );
-      if (node.nodeType !== "scene") return { error };
-      try {
-        await reads.loadSceneContent(node.id);
-      } catch (contentError) {
-        return { error: contentError };
-      }
+      // 行が無いと、取り消しで狙いなどの欄を戻せない。場面もメモと同じく止める。
+      return { error };
     }
   }
   return null;
@@ -367,6 +369,23 @@ export async function deleteTreeSubtree(
   }
 }
 
+/**
+ * The node as the Undo and the Trash create it: its title, synopsis and status
+ * are the values read at the delete, not the store's copy, which may be older.
+ */
+function withRowFields(
+  node: TreeNodeData,
+  snapshot: TreeNodeRestoreSnapshot | undefined,
+): TreeNodeData {
+  if (!snapshot || snapshot.title === undefined) return node;
+  return {
+    ...node,
+    title: snapshot.title,
+    synopsis: snapshot.synopsis ?? null,
+    status: snapshot.status ?? null,
+  };
+}
+
 /** 削除できたら true。永続化に失敗したら false（画面の状態は変えない）。 */
 async function deleteTreeSubtreeWithAuthority(
   id: string,
@@ -399,10 +418,11 @@ async function deleteTreeSubtreeWithAuthority(
           snapshot = await ports.loadRestoreSnapshot(node.id);
         } catch (error) {
           snapshot = null;
-          if (node.nodeType === "note") bodyFailure ??= { error };
-          // A scene or a folder stays deletable, but say so: this Undo restores
-          // the create fields only, so after a reload the node's other columns
-          // are the defaults.
+          // A note or a scene whose row cannot be read is not deleted: an Undo
+          // could not put back its fields.
+          if (node.nodeType !== "folder") bodyFailure ??= { error };
+          // A folder stays deletable, but say so: this Undo restores the create
+          // fields only, so after a reload the node's other columns are the defaults.
           debugLog.warn(
             "tree",
             "undo snapshot unreadable",
@@ -432,6 +452,19 @@ async function deleteTreeSubtreeWithAuthority(
     return bodyFailure;
   }
 
+  // The row that the delete read inside its own transaction replaces the read
+  // above, so a save made between the two reads is kept by the Undo and the Trash.
+  function adoptDeletedRows(
+    rows: ReadonlyMap<string, TreeNodeRestoreSnapshot> | undefined,
+    removed: ReadonlySet<string>,
+  ): void {
+    for (const [nodeId, snapshot] of rows ?? []) {
+      if (!removed.has(nodeId)) continue;
+      restoreSnapshots[nodeId] = snapshot;
+      contentSnapshots[nodeId] = snapshot.content;
+      unreadableSnapshots.delete(nodeId);
+    }
+  }
   const bodyFailure = trackHistory
     ? await captureSnapshots(candidates, false)
     : null;
@@ -443,17 +476,20 @@ async function deleteTreeSubtreeWithAuthority(
   // 削除の直前の並び。Undo が並び値を付け直す時に、元の位置を決める。
   let orderBefore: readonly TreeNodeData[] = nodes;
 
-  let deletedIds;
+  let persisted: PersistedDelete | void;
   try {
-    deletedIds = await ports.deletePersisted(id);
+    persisted = await ports.deletePersisted(id);
   } catch (error) {
     ports.notifyDeleteFailure(error);
     return false;
   }
-  const successfullyDeleted = deletedIds ? new Set(deletedIds) : targetIds;
-  const deletedNodes = candidates.filter((node) =>
-    successfullyDeleted.has(node.id),
-  );
+  const successfullyDeleted = persisted?.deletedIds
+    ? new Set(persisted.deletedIds)
+    : targetIds;
+  if (trackHistory) adoptDeletedRows(persisted?.rows, successfullyDeleted);
+  const deletedNodes = candidates
+    .filter((node) => successfullyDeleted.has(node.id))
+    .map((node) => withRowFields(node, restoreSnapshots[node.id]));
   await reflectDeletion(ports, targetIds, successfullyDeleted);
   if (successfullyDeleted.size === 0) return true;
 
@@ -677,9 +713,9 @@ async function deleteTreeSubtreeWithAuthority(
           id,
         );
         await captureSnapshots(refreshed, true);
-        let redoneIds;
+        let redone: PersistedDelete | void;
         try {
-          redoneIds = await ports.deletePersisted(id);
+          redone = await ports.deletePersisted(id);
           orderBefore = current;
         } catch (error) {
           const message = rootCause(error);
@@ -693,20 +729,27 @@ async function deleteTreeSubtreeWithAuthority(
           throw error;
         }
         // やり直しの削除が確定したら、今回の受け取り ID で印付きの控えを積む。
-        const removed = redoneIds ? new Set(redoneIds) : currentIds;
+        const removed = redone?.deletedIds
+          ? new Set(redone.deletedIds)
+          : currentIds;
+        adoptDeletedRows(redone?.rows, removed);
         for (const node of refreshed) {
           if (!removed.has(node.id)) continue;
           const prior = trashCaptures.get(node.id);
           if (!prior) continue;
-          const capture = { ...prior, node, ...trashContent(node.id) };
+          const capture = {
+            ...prior,
+            node: withRowFields(node, restoreSnapshots[node.id]),
+            ...trashContent(node.id),
+          };
           trashCaptures.set(node.id, capture);
           if (unreadableSnapshots.has(node.id)) enqueueCapture(capture);
         }
         restoredIds.clear();
         restoredFields.clear();
-        undoNodes = (refreshed.length ? refreshed : undoNodes).filter((node) =>
-          removed.has(node.id),
-        );
+        undoNodes = (refreshed.length ? refreshed : undoNodes)
+          .filter((node) => removed.has(node.id))
+          .map((node) => withRowFields(node, restoreSnapshots[node.id]));
         await reflectDeletion(ports, currentIds, removed);
       } finally {
         navigationAuthority.release();

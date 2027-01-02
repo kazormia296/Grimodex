@@ -18,7 +18,7 @@ vi.mock("@/db/client", () => ({
   },
 }));
 
-import { loadTreeNodeRestoreSnapshot } from "./api";
+import { loadTreeNodeRestoreSnapshot, takeDeletedRowSnapshots } from "./api";
 
 const base = {
   content: "{}",
@@ -136,5 +136,46 @@ describe("loadTreeNodeRestoreSnapshot date range shape", () => {
     state.row = { ...base };
     const snapshot = (await loadTreeNodeRestoreSnapshot("node-1"))!;
     expect(chronicleKeys(snapshot.restoreState)).toEqual([]);
+  });
+});
+
+describe("takeDeletedRowSnapshots (the rows a delete read in its transaction)", () => {
+  const wireRow = {
+    ...base,
+    id: "node-1",
+    title: "題",
+    synopsis: "後のあらすじ",
+    status: "draft",
+    intent: "後の狙い",
+    content: "後の本文",
+  };
+
+  it("行を、取り消しの控えにして受け取りから外す", () => {
+    const receipt: { restoreRows?: unknown[]; changeEventUid: string } = {
+      restoreRows: [wireRow],
+      changeEventUid: "uid",
+    };
+    const snapshots = takeDeletedRowSnapshots(receipt);
+    expect(snapshots.get("node-1")).toMatchObject({
+      content: "後の本文",
+      title: "題",
+      synopsis: "後のあらすじ",
+      status: "draft",
+      restoreState: { intent: "後の狙い" },
+    });
+    expect(receipt.restoreRows).toBeUndefined();
+    expect(receipt.changeEventUid).toBe("uid");
+  });
+
+  it("題や本文の形が読めない行は取らず、ほかの場面の控えは残す", () => {
+    const snapshots = takeDeletedRowSnapshots({
+      restoreRows: [{ ...wireRow, id: "broken", title: 42 }, wireRow],
+    });
+    expect([...snapshots.keys()]).toEqual(["node-1"]);
+  });
+
+  it("受け取りが無い時は、空の控えを返す", () => {
+    expect(takeDeletedRowSnapshots(undefined).size).toBe(0);
+    expect(takeDeletedRowSnapshots({}).size).toBe(0);
   });
 });
