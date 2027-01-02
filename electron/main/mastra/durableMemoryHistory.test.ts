@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { RESEARCH_SUBAGENT_TOOL } from "../../shared/researchToolDefinitions.js";
 import {
+  missingCodexExposure,
   restoreDurableMastraHistory,
   type SavedMastraStep,
 } from "./durableMemoryHistory.js";
@@ -134,6 +135,17 @@ describe("Mastra completed-batch history", () => {
     await replay({ ...codex, exposure: [] });
     await replay({ ...codex, result: { type: "error-text", value: "error" } });
     expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("調べ役の失敗は露出の欄が無ければ版が分からないとし、読みの失敗は数えない", () => {
+    const failed = { type: "error-text", value: "failed" };
+    expect(
+      missingCodexExposure(RESEARCH_SUBAGENT_TOOL, failed, undefined),
+    ).toBe(true);
+    expect(missingCodexExposure(RESEARCH_SUBAGENT_TOOL, failed, [])).toBe(
+      false,
+    );
+    expect(missingCodexExposure("search_codex", failed, undefined)).toBe(false);
   });
 
   it("版が分からない調べ役の結果が一つでもあれば再開用の履歴を送らない", async () => {

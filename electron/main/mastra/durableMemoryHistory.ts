@@ -36,16 +36,18 @@ const codexReads = new Set<string>([
   RESEARCH_SUBAGENT_TOOL,
 ]);
 
-// 空配列は「露出した項目なし」。成功した読みで欄が欠けた時だけ版が不明。
+// 空配列は「露出した項目なし」。欄が欠けた成功の読みと、調べ役の失敗は版が分からない。
+// 調べ役の失敗は子が読んだ内容を返せないので、失敗の値（error-text）でも欄が無ければ版が分からない（DR-A3R-32 決定 3）。
+// ほかの読みの失敗の値は内容を出していないので、数えない。
 export function missingCodexExposure(
   name: string,
   result: unknown,
   exposure: MemoryStepFill["exposure"],
 ) {
   return (
-    typeof result === "string" &&
     codexReads.has(name) &&
-    !Array.isArray(exposure)
+    !Array.isArray(exposure) &&
+    (typeof result === "string" || name === RESEARCH_SUBAGENT_TOOL)
   );
 }
 

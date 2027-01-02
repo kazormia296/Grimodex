@@ -627,6 +627,41 @@ it.each([true, false])(
   },
 );
 
+it("調べ役の送信が失敗した回は、同じ回の書込みを断り、内部の詳細を出さない", async () => {
+  const { memoryOwner } = memory();
+  const h = harness(
+    [
+      calls(research("research")),
+      () => {
+        throw new Error("provider-private");
+      },
+      calls(writes[0]!),
+      response("done"),
+    ],
+    [research(), writes[0]!],
+    {
+      memoryOwner,
+      memoryRunRecorder: { resolveMastraMemoryRun: () => "trusted" },
+    },
+  );
+  expect((await h.run()).finalText).toBe("done");
+  // 調べ役の失敗は子の内容の版を返せないので、以後の書込みはこの回では通さない。
+  expect(h.writer).not.toHaveBeenCalled();
+  const lastResults = h.sent
+    .at(-1)!
+    .messages.filter(({ role }) => role === "tool_result");
+  expect(lastResults).toContainEqual(
+    expect.objectContaining({
+      toolUseId: "write-1",
+      content: "Error: Tool not available this turn: create_foreshadow",
+      isError: true,
+    }),
+  );
+  expect(
+    JSON.stringify([h.sent, h.progress(), h.log.mock.calls]),
+  ).not.toContain("provider-private");
+});
+
 it("版が分からない読みの後も二回目の調べ役は使え、書込みは 0 回のまま。子の道具は読みだけ", async () => {
   const { memoryOwner, fill } = memory();
   const h = harness(
@@ -710,15 +745,17 @@ it("版が分からない読みの後も二回目の調べ役は使え、書込�
       isError: true,
     }),
   );
-  // 子に渡す道具は読みだけ（書込み・質問・調べ役は含まない）。
+  // 子に渡す道具は、一回目も二回目も読みだけ（書込み・質問・調べ役は含まない）。
   const readNames = new Set<string>([
     ...M4_READ_TOOL_NAMES,
     ...RESEARCH_UI_TOOL_NAMES,
   ]);
-  const childTools = h.sent[1]!.tools.map(({ name }) => name);
-  expect(childTools.length).toBeGreaterThan(0);
-  expect(childTools.filter((name) => !readNames.has(name))).toEqual([]);
-  expect(childTools).not.toContain("run_research");
+  for (const sent of [h.sent[1]!, h.sent[4]!]) {
+    const childTools = sent.tools.map(({ name }) => name);
+    expect(childTools.length).toBeGreaterThan(0);
+    expect(childTools.filter((name) => !readNames.has(name))).toEqual([]);
+    expect(childTools).not.toContain("run_research");
+  }
 });
 
 it("読み取り専用の回でも調べ役は使え、親にも子にも書込みを許さない", async () => {
