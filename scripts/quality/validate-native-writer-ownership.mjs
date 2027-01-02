@@ -456,6 +456,7 @@ const TABLE_EXACT_WRITERS = {
   codex_detail_values: [
     "src-tauri/crates/grimodex-db/src/authorship_feed/base_detail.rs",
   ],
+  snippets: ["src-tauri/crates/grimodex-db/src/authorship_feed/snippet.rs"],
   // 本文・概要の投影、整合性の修復と undo／redo の復元。
   codex_entries: [
     "src-tauri/crates/grimodex-db/src/authorship_feed/codex_entry.rs",
