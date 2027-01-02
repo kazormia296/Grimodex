@@ -3712,6 +3712,7 @@
     },
     "store": {
       "evaluateFailed": "Failed to get AI evaluation",
+      "setupsHidden": "This foreshadow's setups are only in notes excluded from AI, so it isn't sent to AI. To use AI on it, change those notes' AI Context Settings.",
       "createSuccess": "Registered as foreshadow",
       "updateFailed": "Failed to update foreshadow",
       "adoptDone": "Adopted",

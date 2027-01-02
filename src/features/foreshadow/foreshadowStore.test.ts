@@ -103,7 +103,7 @@ vi.mock("./api", () => ({
   reinsertOrphanSetup: vi.fn(),
   proposePastSetups: vi.fn(),
   auditChapter: vi.fn(),
-  readAiVisibleForeshadowIds: vi.fn().mockResolvedValue(new Set()),
+  readAiVisibleForeshadowIds: vi.fn().mockResolvedValue(new Set(["f-1"])),
   detectRelatedCodex: vi.fn(),
 }));
 

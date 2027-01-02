@@ -7,6 +7,7 @@ const mockBlockIfPolicyOff = vi.hoisted(() => vi.fn(() => false));
 vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageWithThinking: mockSendChatMessageWithThinking,
 }));
+vi.mock("@/features/project/api", () => ({ getProject: async () => null }));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: mockBlockIfPolicyOff,
 }));
@@ -20,6 +21,22 @@ const PROPOSE_REQ: ProposeRequest = {
   payoffExcerpt: "本文",
   pastScenes: [],
   relatedCodex: [],
+};
+
+const EVALUATE_REQ = {
+  setupId: "s-1",
+  sceneId: "scene-1",
+  content: JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "text",
+        text: "抜粋",
+        marks: [{ type: "foreshadowSetup", attrs: { setupId: "s-1" } }],
+      },
+    ],
+  }),
+  foreshadowIntent: "意図",
 };
 
 const AUDIT_REQ: ChapterAuditRequest = {
@@ -51,13 +68,7 @@ describe("foreshadow api — AiPolicy (analysis) gate", () => {
 
   it("evaluateSetupStrength: analysis=off なら LLM を呼ばず null を返す", async () => {
     mockBlockIfPolicyOff.mockReturnValue(true);
-    await expect(
-      evaluateSetupStrength({
-        setupId: "s-1",
-        setupExcerpt: "抜粋",
-        foreshadowIntent: "意図",
-      }),
-    ).resolves.toBeNull();
+    await expect(evaluateSetupStrength(EVALUATE_REQ)).resolves.toBeNull();
     expect(mockBlockIfPolicyOff).toHaveBeenCalledWith("analysis");
     expect(mockSendChatMessageWithThinking).not.toHaveBeenCalled();
   });
@@ -71,11 +82,7 @@ describe("foreshadow api — AiPolicy (analysis) gate", () => {
 
   it("許可時は 3 関数とも LLM 呼び出しへ進む", async () => {
     await proposePastSetups(PROPOSE_REQ);
-    await evaluateSetupStrength({
-      setupId: "s-1",
-      setupExcerpt: "抜粋",
-      foreshadowIntent: "意図",
-    });
+    await evaluateSetupStrength(EVALUATE_REQ);
     await auditChapter(AUDIT_REQ);
     expect(mockSendChatMessageWithThinking).toHaveBeenCalledTimes(3);
   });

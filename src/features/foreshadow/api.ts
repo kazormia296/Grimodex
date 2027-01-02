@@ -1316,19 +1316,21 @@ function isValidCandidate(candidate: unknown): candidate is ProposedSetup {
 
 const loadPromptInputs = () => import("./aiPromptInputs");
 
+function foreshadowDispatchGuard(canSend?: () => boolean) {
+  if (!canSend) return;
+  if (!canSend()) throw new Error("send-authority-lost");
+  return { allow: canSend, cancellationReason: "send-authority-lost" };
+}
+
 export async function proposePastSetups(
   req: ProposeRequest,
+  canSend?: () => boolean,
 ): Promise<ProposedSetup[]> {
   // 分析・提案系の LLM 呼び出し — kouetsu views と同じく analysis で gate する
   // (presentation から独立した correctness 層、policyGuard.ts 参照)。
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return [];
-  let _project;
-  try {
-    _project = await getProject(useTreeStore.getState().projectId);
-  } catch {
-    // ignore
-  }
-  const _lang = _project?.language ?? "ja";
+  const project = await getProject(useTreeStore.getState().projectId);
+  const _lang = project?.language ?? "ja";
   await ensurePromptsForLanguage(_lang);
 
   const { proposalInput } = await loadPromptInputs();
@@ -1342,6 +1344,7 @@ export async function proposePastSetups(
     {
       projectId: requireAuditProjectId(useTreeStore.getState().projectId),
       pathId: "foreshadow_propose_past_setups",
+      ipcDispatchGuard: foreshadowDispatchGuard(canSend),
     },
     undefined, // thinkingParams
     undefined, // systemCacheSegments
@@ -1373,26 +1376,23 @@ export async function proposePastSetups(
 
 export interface EvaluateStrengthRequest {
   setupId: string;
-  setupExcerpt: string;
+  sceneId: string;
+  content: string;
   foreshadowIntent: string;
 }
 
 export async function evaluateSetupStrength(
   req: EvaluateStrengthRequest,
+  canSend?: () => boolean,
 ): Promise<AiEvaluation | null> {
   if (blockIfPolicyOff("analysis") || blockIfUnlicensed()) return null;
-  let _project;
-  try {
-    _project = await getProject(useTreeStore.getState().projectId);
-  } catch {
-    // ignore
-  }
-  const lang = _project?.language ?? "ja";
+  const project = await getProject(useTreeStore.getState().projectId);
+  const lang = project?.language ?? "ja";
   await ensurePromptsForLanguage(lang);
   const { strengthInput } = await loadPromptInputs();
   const prompt = getPromptCatalog(
     lang,
-  ).foreshadow.buildEvaluateSetupStrengthPrompt(await strengthInput(req));
+  ).foreshadow.buildEvaluateSetupStrengthPrompt(await strengthInput(req, lang));
 
   const ovEval = resolveRoleSendOverride("foreshadow_evaluate_setup_strength");
   const response = await sendChatMessageWithThinking(
@@ -1400,6 +1400,7 @@ export async function evaluateSetupStrength(
     {
       projectId: requireAuditProjectId(useTreeStore.getState().projectId),
       pathId: "foreshadow_evaluate_setup_strength",
+      ipcDispatchGuard: foreshadowDispatchGuard(canSend),
     },
     undefined, // thinkingParams
     undefined, // systemCacheSegments
@@ -1494,15 +1495,12 @@ export async function auditChapter(
   ).foreshadow.buildAuditChapterPrompt(await auditInput(req, nonEmptyScenes));
 
   const ovAudit = resolveRoleSendOverride("foreshadow_audit_chapter");
-  if (canSend && !canSend()) throw new Error("send-authority-lost");
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
     {
       projectId: requireAuditProjectId(useTreeStore.getState().projectId),
       pathId: "foreshadow_audit_chapter",
-      ipcDispatchGuard: canSend
-        ? { allow: canSend, cancellationReason: "send-authority-lost" }
-        : undefined,
+      ipcDispatchGuard: foreshadowDispatchGuard(canSend),
     },
     undefined, // thinkingParams
     undefined, // systemCacheSegments

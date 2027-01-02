@@ -25,7 +25,7 @@ import {
   getCreateResultMetadata,
   isCreateResultEntityPresent,
 } from "@/lib/createResultMetadata";
-import { loadSceneContents } from "@/features/tree/api";
+import { loadSceneContents, loadSceneFull } from "@/features/tree/api";
 import {
   blockHiddenNote,
   isNoteExclusionPending,
@@ -135,12 +135,7 @@ interface ForeshadowState {
   removeSetup: (setupId: string, foreshadowId: string) => Promise<void>;
   reanchorSetup: (setupId: string, foreshadowId: string) => Promise<void>;
   reinsertSetup: (setupId: string, foreshadowId: string) => Promise<void>;
-  evaluateSetup: (
-    setupId: string,
-    foreshadowId: string,
-    setupExcerpt: string,
-    foreshadowIntent: string,
-  ) => Promise<void>;
+  evaluateSetup: (setupId: string, foreshadowId: string) => Promise<void>;
   evaluatingSetupIds: Set<string>;
 
   /** Phase 3: propose setups from AI */
@@ -212,6 +207,49 @@ function shouldRetainPendingForeshadowCreate(error: unknown): boolean {
 function foreshadowScope(projectId: string): () => boolean {
   const authority = captureMutationAuthority(projectId, getCurrentProjectId);
   return () => isCurrentMutationAuthority(authority);
+}
+
+function foreshadowAiScope(projectId: string) {
+  const revision = getProjectRevision();
+  const inScope = foreshadowScope(projectId);
+  const isCurrent = () => inScope() && getProjectRevision() === revision;
+  // 保存値での判定後に始まった除外も、一度外して戻した除外も、送出時に止める。
+  const hiddenNotes = () =>
+    new Map(
+      listTreeNodes()
+        .filter(isNoteHiddenFromAi)
+        .map((n) => [n.id, n.updatedAt]),
+    );
+  let hiddenBeforeRead = hiddenNotes();
+  // 本文の保存も更新時刻を進めるため、保存の後、可視性を読む前に控え直す。
+  const saveBeforeRead = async (sceneId: string) => {
+    await saveScene(sceneId);
+    hiddenBeforeRead = hiddenNotes();
+  };
+  const canSend = () =>
+    isCurrent() &&
+    !listTreeNodes().some(
+      (n) =>
+        n.nodeType === "note" &&
+        (isNoteExclusionPending(n.id) ||
+          (isNoteHiddenFromAi(n) &&
+            (!hiddenBeforeRead.has(n.id) ||
+              hiddenBeforeRead.get(n.id) !== n.updatedAt))),
+    );
+  return { isCurrent, canSend, saveBeforeRead };
+}
+
+async function visibleForSetupAi(
+  { projectId, id }: ForeshadowRow,
+  canSend: () => boolean,
+) {
+  if (!canSend()) throw new Error("send-authority-lost");
+  const visible = await readAiVisibleForeshadowIds(projectId);
+  if (!canSend()) throw new Error("send-authority-lost");
+  if (visible.has(id)) return true;
+  const key = "foreshadow.store.setupsHidden";
+  toast.info(i18next.t(key), { id: key });
+  return false;
 }
 
 function swallowForeshadowLoadFailure(promise: Promise<void>): Promise<void> {
@@ -870,30 +908,40 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     }
   },
 
-  evaluateSetup: async (
-    setupId,
-    foreshadowId,
-    setupExcerpt,
-    foreshadowIntent,
-  ) => {
+  evaluateSetup: async (setupId, foreshadowId) => {
+    const { items, setupsByForeshadowId, evaluatingSetupIds } = get();
+    const item = items.find((f) => f.id === foreshadowId);
+    const setup = setupsByForeshadowId[foreshadowId]?.find(
+      (s) => s.id === setupId,
+    );
+    if (!item || !setup || setup.isOrphan || evaluatingSetupIds.has(setupId))
+      return;
+    const { isCurrent, canSend, saveBeforeRead } = foreshadowAiScope(
+      item.projectId,
+    );
     set((s) => ({
       evaluatingSetupIds: new Set([...s.evaluatingSetupIds, setupId]),
     }));
     try {
-      const evaluation = await evaluateSetupStrength({
-        setupId,
-        setupExcerpt,
-        foreshadowIntent,
-      });
-      if (!evaluation) {
-        toast.error(
-          i18next.t(
-            "foreshadow.store.evaluateFailed",
-            "AI評価の取得に失敗しました",
-          ),
-        );
-        return;
-      }
+      if (!canSend()) throw new Error("send-authority-lost");
+      const { sceneId } = setup;
+      await saveBeforeRead(sceneId);
+      if (!(await visibleForSetupAi(item, canSend))) return;
+      if (await blockHiddenNote(sceneId)) return;
+      const body = await loadSceneFull(sceneId);
+      if (body.projectId !== item.projectId || !canSend())
+        throw new Error("send-authority-lost");
+      const evaluation = await evaluateSetupStrength(
+        {
+          setupId,
+          sceneId,
+          content: body.content,
+          foreshadowIntent: item.intent ?? "",
+        },
+        canSend,
+      );
+      if (!isCurrent()) return;
+      if (!evaluation) throw new Error("missing-setup-evaluation");
 
       const row = await updateSetup(
         setupId,
@@ -904,6 +952,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         },
         loadedForeshadowVersion(foreshadowId),
       );
+      if (!isCurrent()) return;
       publishAuthoritativeForeshadowRows([row]);
 
       set((s) => {
@@ -943,6 +992,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         };
       });
     } catch (e) {
+      if (!isCurrent()) return;
       toast.error(
         i18next.t(
           "foreshadow.store.evaluateFailed",
@@ -960,6 +1010,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   },
 
   proposeSetups: async (foreshadowId) => {
+    if (get().proposingForForeshadowIds.has(foreshadowId)) return;
     const foreshadow = get().items.find((i) => i.id === foreshadowId);
     if (!foreshadow?.payoffSceneId) {
       toast.error(
@@ -971,6 +1022,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
+    const { isCurrent, canSend, saveBeforeRead } = foreshadowAiScope(
+      foreshadow.projectId,
+    );
     set((s) => ({
       proposingForForeshadowIds: new Set([
         ...s.proposingForForeshadowIds,
@@ -981,8 +1035,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     try {
       // DB content を読む前に、編集中シーンの debounce 未 flush 保存を確定させる
       // (ChatPanel.handleSend と同じ仕組み)。
+      if (!canSend()) throw new Error("send-authority-lost");
       const activeSceneId = getActiveTreeSceneId();
-      if (activeSceneId) await saveScene(activeSceneId);
+      if (activeSceneId) await saveBeforeRead(activeSceneId);
+      if (!(await visibleForSetupAi(foreshadow, canSend))) return;
 
       // 回収場面より前の場面は読む順（木の DFS 順）で決める。sortOrder は親ごとの
       // fractional index で、章をまたぐ文字列比較には使えない。
@@ -994,12 +1050,15 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
       if (await blockHiddenNote(foreshadow.payoffSceneId)) return;
       const selectedSceneNodes = sceneNodes.slice(0, 30);
-      const sceneContents = await loadSceneContents([
+      const sceneIds = [
         ...selectedSceneNodes.map((scene) => scene.id),
         foreshadow.payoffSceneId,
-      ]);
+      ];
+      const sceneContents = await loadSceneContents(sceneIds);
+      if (sceneIds.some((id) => !sceneContents.has(id)))
+        throw new Error("missing-scene-content");
       const pastScenes = selectedSceneNodes.map((scene, idx) => {
-        const bodyText = prosemirrorToText(sceneContents.get(scene.id) ?? "");
+        const bodyText = prosemirrorToText(sceneContents.get(scene.id)!);
         return {
           sceneId: scene.id,
           title: scene.title,
@@ -1008,7 +1067,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         };
       });
 
-      const payoffContent = sceneContents.get(foreshadow.payoffSceneId) ?? "";
+      const payoffContent = sceneContents.get(foreshadow.payoffSceneId)!;
       const payoffText = prosemirrorToSceneText(payoffContent);
 
       // hidden の判定は回収の場面（payoffSceneId）の Phase 解決後で行う。
@@ -1017,19 +1076,25 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         { sceneIds: [foreshadow.payoffSceneId] },
       );
 
+      if (!canSend()) throw new Error("send-authority-lost");
       if (await blockHiddenNote(foreshadow.payoffSceneId)) return;
-      const results = await proposePastSetups({
-        intent: foreshadow.intent ?? foreshadow.title,
-        payoffSceneId: foreshadow.payoffSceneId,
-        payoffExcerpt: payoffText.slice(0, 1000),
-        pastScenes,
-        relatedCodex,
-      });
+      const results = await proposePastSetups(
+        {
+          intent: foreshadow.intent ?? foreshadow.title,
+          payoffSceneId: foreshadow.payoffSceneId,
+          payoffExcerpt: payoffText.slice(0, 1000),
+          pastScenes,
+          relatedCodex,
+        },
+        canSend,
+      );
+      if (!isCurrent()) return;
 
       set((s) => ({
         proposeResults: { ...s.proposeResults, [foreshadowId]: results },
       }));
     } catch (e) {
+      if (!isCurrent()) return;
       toast.error(
         i18next.t(
           "foreshadow.store.proposeFailed",
@@ -1374,9 +1439,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   auditChapter: async (chapterId) => {
     if (get().auditingChapterIds.has(chapterId)) return;
     const projectId = getCurrentProjectId();
-    const revision = getProjectRevision();
-    const inScope = foreshadowScope(projectId);
-    const isCurrent = () => inScope() && getProjectRevision() === revision;
+    const { isCurrent, canSend, saveBeforeRead } = foreshadowAiScope(projectId);
 
     set((s) => ({
       auditingChapterIds: new Set([...s.auditingChapterIds, chapterId]),
@@ -1386,7 +1449,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       // DB content を読む前に、編集中シーンの debounce 未 flush 保存を確定させる
       // (ChatPanel.handleSend と同じ仕組み)。
       const activeSceneId = getActiveTreeSceneId();
-      if (activeSceneId) await saveScene(activeSceneId);
+      if (activeSceneId) await saveBeforeRead(activeSceneId);
 
       const nodes = listTreeSceneSummaries();
       const sceneNodes = nodes
@@ -1409,23 +1472,6 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         { sceneIds: scenes.map((s) => s.sceneId) },
       );
 
-      // 仕掛けの判定は保存値に任せ、判定中・依頼文の準備中に始まった除外は送出時にも止める。
-      // 一度外して戻した除外も分かるように、更新の時刻も控える。
-      const hiddenBeforeRead = new Map(
-        listTreeNodes()
-          .filter(isNoteHiddenFromAi)
-          .map((n) => [n.id, n.updatedAt]),
-      );
-      const canSend = () =>
-        isCurrent() &&
-        !listTreeNodes().some(
-          (n) =>
-            n.nodeType === "note" &&
-            (isNoteExclusionPending(n.id) ||
-              (isNoteHiddenFromAi(n) &&
-                (!hiddenBeforeRead.has(n.id) ||
-                  hiddenBeforeRead.get(n.id) !== n.updatedAt))),
-        );
       if (!canSend()) throw new Error("send-authority-lost");
       const visible = await readAiVisibleForeshadowIds(projectId);
       if (!canSend()) throw new Error("send-authority-lost");
