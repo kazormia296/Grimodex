@@ -358,12 +358,17 @@ export function createMastraWriteToolDefinitions(): AgentReadToolDefinition[] {
     {
       name: "stamp_scene_event",
       description:
-        "Stamp a chronicle event onto a scene (record that the scene depicts the event). Requires knowledgeWrite policy.",
+        "Stamp a chronicle event onto a scene (record that the scene depicts the event). Optionally specify kind as draw, touch, or unclassified; when omitted, the link remains unclassified. Requires knowledgeWrite policy.",
       inputSchema: {
         type: "object",
         properties: {
           sceneId: { type: "string", description: "Scene id" },
           eventId: { type: "string", description: "Event id" },
+          kind: {
+            type: "string",
+            enum: ["draw", "touch", "unclassified"],
+            description: "Scene link kind",
+          },
         },
         required: ["sceneId", "eventId"],
       },

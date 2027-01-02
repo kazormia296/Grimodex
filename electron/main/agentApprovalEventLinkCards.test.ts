@@ -47,6 +47,7 @@ describe("buildAgentApprovalSceneLinkCard", () => {
         scene: { id: "scene-1", label: "海岸" },
         event: { id: "event-1", label: null },
         linkedBefore,
+        kind: "unclassified",
       },
     };
     expect(buildAgentApprovalSceneLinkCard(facts)).toEqual(expected);
@@ -101,6 +102,12 @@ describe("buildAgentApprovalSceneLinkCard", () => {
         },
       }),
     ).toEqual(unsupported);
+  });
+
+  it("includes the requested kind in the approval card", () => {
+    expect(
+      buildAgentApprovalSceneLinkCard({ ...sceneLink, kind: "draw" }),
+    ).toMatchObject({ kind: "card", card: { kind: "draw" } });
   });
 });
 

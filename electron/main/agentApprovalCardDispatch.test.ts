@@ -199,6 +199,16 @@ describe("buildAgentApprovalCard", () => {
     }
   });
 
+  it("refuses an unknown scene-link kind at approval dispatch", () => {
+    expect(
+      buildAgentApprovalCard(
+        "stamp_scene_event",
+        { sceneId: "scene", eventId: "event", kind: "mystery" },
+        { refLabels, linkedBefore: false },
+      ),
+    ).toEqual(unsupported);
+  });
+
   it.each(AGENT_APPROVAL_PROTECTED_TOOL_NAMES)(
     "builds the card for %s",
     (toolName) => {

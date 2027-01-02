@@ -8072,6 +8072,22 @@ function requireAgentChroniclePayload(
   return payload;
 }
 
+function requireAgentSceneEventLinkPayload(
+  args: CommandArgs,
+  cmd: string,
+): CommandArgs {
+  const payload = requireAgentChroniclePayload(args, cmd);
+  if (
+    Object.hasOwn(payload, "kind") &&
+    payload.kind !== "draw" &&
+    payload.kind !== "touch" &&
+    payload.kind !== "unclassified"
+  ) {
+    throw new Error(`invalid args \`kind\` for command \`${cmd}\``);
+  }
+  return payload;
+}
+
 /** Event aggregate mutations also carry the loaded OCC token. */
 function requireEventMutationPayload(
   args: CommandArgs,
@@ -14414,7 +14430,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentSceneEventLink(
-          requireAgentChroniclePayload(a, "agent_scene_event_link"),
+          requireAgentSceneEventLinkPayload(a, "agent_scene_event_link"),
         ),
       ),
   },

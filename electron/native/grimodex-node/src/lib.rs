@@ -16484,10 +16484,9 @@ impl Backend {
             "payload",
             payload,
             |db, p, context| {
-                agent_writes::agent_scene_event_mutate_with_authority_impl(
+                agent_writes::agent_scene_event_link_with_authority_impl(
                     db,
                     p,
-                    true,
                     Some(context),
                 )
             },

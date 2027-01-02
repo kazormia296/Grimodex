@@ -279,6 +279,7 @@ export type AgentApprovalCard =
       readonly scene: AgentApprovalRef;
       readonly event: AgentApprovalRef;
       readonly linkedBefore: boolean;
+      readonly kind?: "draw" | "touch" | "unclassified";
     }
   | {
       readonly layout: "event_relation";

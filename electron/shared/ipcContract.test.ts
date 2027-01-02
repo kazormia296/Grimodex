@@ -13078,6 +13078,26 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("agent_scene_event_link: 未知のkindはN-API前に拒否する", async () => {
+    const { backend, calls } = fakeBackend();
+    const result = await dispatchInvoke(
+      "agent_scene_event_link",
+      {
+        payload: {
+          requestId: "r1",
+          projectId: "p1",
+          sessionId: "s1",
+          sceneId: "scene-1",
+          eventId: "event-1",
+          kind: "unknown",
+        },
+      },
+      { backend, shell: noShell },
+    );
+    expect(result.ok).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
   it("agent_scene_event_set_kind は画面の3値だけを Native に渡す", async () => {
     const command = "agent_scene_event_set_kind";
     const { backend, calls } = fakeBackend();
