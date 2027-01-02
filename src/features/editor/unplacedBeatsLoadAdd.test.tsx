@@ -2625,6 +2625,47 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     },
   );
 
+  it.each(
+    edits.flatMap((what) => [[what, "成功"] as const, [what, "失敗"] as const]),
+  )(
+    "%sの保存の途中に閉じ、閉じた後に残る行の字を変えても、保存の結果の後に変えた字を黙って置き換えない（保存の%s）",
+    async (what, result) => {
+      const change = edit(what);
+      const view = render(pane(mode));
+      await editable(view.container);
+      const editor = editorIn(view.container);
+      // 移す操作で列が減っても、閉じた後に残る行が二つ以上あるように足す。
+      act(() =>
+        useUnplacedBeatsStore
+          .getState()
+          .setBeats(ID, [...current(), second, row("third", "third")]),
+      );
+      act(() => void change(editor));
+      const [target] = current();
+      const finish = await holdBodySave(result);
+      act(() => void placeBeatAtEnd(editor, ID, target));
+      closeWithoutSaving();
+      view.unmount();
+      const remaining = current();
+      const kept = remaining[remaining.length - 1];
+      expect(kept.id).not.toBe(target.id);
+      act(() =>
+        useUnplacedBeatsStore
+          .getState()
+          .setBeats(
+            ID,
+            remaining.map((beat) =>
+              beat.id === kept.id ? { ...beat, content: [{ type: "text", text: "changed" }] } : beat,
+            ),
+          ),
+      );
+      await finish();
+      expect(
+        textOf(current().find(({ id }) => id === kept.id) as UnplacedBeat),
+      ).toBe("changed");
+    },
+  );
+
   it.each(edits)(
     "手動の保存の途中に%sの保存が後ろに並んだまま保存せずに閉じると、両方の結果が決まった後に DB にある本文と列を、開き直しても保つ",
     async (what) => {

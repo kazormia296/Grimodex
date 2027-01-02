@@ -56,6 +56,17 @@ async function discardAfterSave(
   // 閉じた後に足した行（生成・Grid の追加）は捨てる編集に入れず、読み直しの間も残す。
   const addedSinceClose = () =>
     rows().filter(({ id }) => !closed.rows.some((row) => row.id === id));
+  // 閉じた時点の行が、変わったり消えたり並べ替えられていたら、黙って置き換えない（残す）。
+  // 読み直した画面が読込み中に打った字を、結果の後に捨てないため。足された行だけを許す。
+  const onlyAdded = () => {
+    const kept = rows().filter(({ id }) =>
+      closed.rows.some((row) => row.id === id),
+    );
+    return (
+      kept.length === closed.rows.length &&
+      kept.every((row, index) => row === closed.rows[index])
+    );
+  };
   for (let save = runningSave(key, sceneId); save; ) {
     await save;
     save = runningSave(key, sceneId);
@@ -63,14 +74,14 @@ async function discardAfterSave(
   // 捨てた画面の保存が失敗していても、後で書き直さない。
   resolveRetiringEditorSave(key, instanceId);
   // 別の画面が未保存の間は捨てない。
-  if (isShared()) return;
+  if (isShared() || !onlyAdded()) return;
   // 結果が決まった後に列を読み直す。書けた時は書いた列（基点）に、失敗した時は DB の列に揃える。
   // 閉じた後に足した行は残し、捨てる編集（閉じた画面の本文から列へ戻すはずの字）だけを外す。
   if (getUnplacedBeatBasis(sceneId) !== closed.basis) {
     return keepAddedWhile(addedSinceClose, () => discardBeatEdits(sceneId));
   }
   const { version, unplacedBeatsDoc } = await loadSceneFull(sceneId);
-  if (isShared()) return;
+  if (isShared() || !onlyAdded()) return;
   allowBeatDiscard(sceneId);
   keepAddedWhile(addedSinceClose, () =>
     loadUnplacedBeatDoc(sceneId, version, unplacedBeatsDoc),
