@@ -614,6 +614,7 @@ fn save_body(fixture: &Fixture, scene: &str, tag: &str) {
             annotation_anchors: vec![],
             beat_mentions: vec![],
             beat_pov_overrides: vec![],
+            removed_foreshadow_marks: None,
             doc_content_size: 0,
         },
     )

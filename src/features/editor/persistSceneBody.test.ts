@@ -197,6 +197,10 @@ vi.mock("@/features/editor/sceneBodySnapshot", () => ({
 }));
 vi.mock("@/features/editor/sceneBodyBundleApi", () => ({
   saveSceneBodyBundle: h.saveSceneBodyBundle,
+  applyProseStageWithSceneBody: (_stagingId: string, body: unknown) =>
+    h.saveSceneBodyBundle(body),
+  revertProseStageWithSceneBody: (_stagingId: string, body: unknown) =>
+    h.saveSceneBodyBundle(body),
 }));
 vi.mock("@/features/timelapse/recorder", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/timelapse/recorder")>()),
@@ -688,6 +692,65 @@ describe("persistSceneBody — DB-native scene", () => {
 
       expect(h.runTimelapseEditorBodyWrite).not.toHaveBeenCalled();
       expect(h.runOrdinaryTimelapseMutation).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("作者が消した伏線の印", () => {
+    const removedForeshadowMarks = {
+      setupIds: ["setup-1"],
+      foreshadowIds: ["f-1"],
+    };
+    type Options = Partial<Parameters<typeof persistSceneBody>[2]>;
+    const sentFor = async (options: Options) => {
+      h.state.electron = true;
+      const saved = await persistSceneBody("scene-1", fakeDoc, {
+        removedForeshadowMarks,
+        ...options,
+      } as never);
+      const sent = h.saveSceneBodyBundle.mock.calls[0]?.[0] as
+        | Options
+        | undefined;
+      // 伝えた印だけを返す。呼び手はそれを控えから外す。
+      expect(saved.removedForeshadowMarks).toEqual(
+        sent?.removedForeshadowMarks,
+      );
+      return sent;
+    };
+
+    it("作者の通常の保存だけで送る", async () => {
+      expect(await sentFor({ writer: "editor-autosave" })).toMatchObject({
+        removedForeshadowMarks,
+      });
+    });
+
+    it.each([
+      ["画面の無い書き手", {}],
+      ["AI の反映", { writer: "editor-autosave", origin: "ai-apply" }],
+      ["提案の反映", { writer: "editor-autosave", proseStagingId: "stage-1" }],
+      [
+        "提案の反映の取り消し",
+        {
+          writer: "editor-autosave",
+          proseRevertStagingId: "stage-1",
+          baseVersion: 0,
+        },
+      ],
+      [
+        "渡されない",
+        { writer: "editor-autosave", removedForeshadowMarks: undefined },
+      ],
+    ] as const)("送らない：%s", async (_name, options) => {
+      expect(await sentFor(options)).not.toHaveProperty(
+        "removedForeshadowMarks",
+      );
+    });
+
+    it("送らない：外部の file の場面", async () => {
+      h.state.treeNodes = [{ id: "scene-1", sourceUri: "file:///x.md" }];
+      h.state.fileBacked = true;
+      expect(await sentFor({ writer: "editor-autosave" })).not.toHaveProperty(
+        "removedForeshadowMarks",
+      );
     });
   });
 

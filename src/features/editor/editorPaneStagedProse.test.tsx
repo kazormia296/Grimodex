@@ -661,11 +661,9 @@ function installBridge() {
         }
         return success({ rows: [] });
       }
-      if (cmd === "foreshadow_load_anchors_for_scene") duringSidecarRead?.();
-      if (
-        cmd === "foreshadow_load_anchors_for_scene" &&
-        foreshadowVersion !== null
-      ) {
+      if (cmd === "foreshadow_load_anchors_for_scene") {
+        duringSidecarRead?.();
+        if (foreshadowVersion === null) return { ok: true, value: [] };
         return success([
           {
             from: 1,

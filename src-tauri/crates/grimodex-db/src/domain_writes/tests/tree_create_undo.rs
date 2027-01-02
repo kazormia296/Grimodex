@@ -74,6 +74,7 @@ fn save_body_with_beats(db: &Database, id: &str, base_version: i64, body: &str, 
             annotation_anchors: Vec::new(),
             beat_mentions: Vec::new(),
             beat_pov_overrides: Vec::new(),
+            removed_foreshadow_marks: None,
             doc_content_size: 0,
         },
     )
