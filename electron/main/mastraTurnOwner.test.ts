@@ -13298,6 +13298,7 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
           auditRequestFor(input),
           0,
         );
+        if (first.response.stopReason === "end_turn") return;
         const tool = first.response.blocks[0];
         if (tool?.type !== "tool_use") throw new Error("write tool missing");
         const binding = input.bindings?.find((item) => item.name === name);
@@ -13487,6 +13488,116 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
       expect(questionDeliveries).toHaveLength(0);
     },
   );
+
+  async function stopWithLinkPending(perSenderMax = 1) {
+    vi.useFakeTimers();
+    const entered = deferred<void>();
+    const finish = deferred<void>();
+    const { h, context, started } = await startProposalTurn(
+      {
+        stagingIdOf: agentAuthorityStagingIdFor,
+        async link() {
+          entered.resolve();
+          await finish.promise;
+          return { taskId: "task-1" };
+        },
+        settle: async () => undefined,
+      },
+      {},
+      { perSenderMax, forcedBoundMs: 50 },
+    );
+    await entered.promise;
+    h.owner.cancel(context, { turnId: TURN_A });
+    await started;
+    expect(h.owner.activeTurnCount()).toBe(0);
+    expect(h.owner.slotsInUse()).toBe(1);
+    const next = startRequest(uuid(), { chatSessionId: `session-${TURN_A}` });
+    const sent = h.sends.length;
+    return { h, context, next, finish, sends: () => h.sends.length - sent };
+  }
+
+  it.each([1, 2])(
+    "停止後の同じ会話は書込みが終わってから一度だけ送る（枠 %i）",
+    async (limit) => {
+      const { h, context, next, finish, sends } =
+        await stopWithLinkPending(limit);
+      const started = h.owner.start(context, next);
+      await vi.advanceTimersByTimeAsync(49);
+      expect(await Promise.race([started, "pending"])).toBe("pending");
+      expect(h.owner.activeTurnCount()).toBe(0);
+      expect(sends()).toBe(0);
+      finish.resolve();
+      completed(await started);
+      expect(sends()).toBe(1);
+      expect(h.owner.slotsInUse()).toBe(0);
+    },
+  );
+
+  it("停止後の同じ会話で書込みを待つ上限に達したら、断りを返さず失敗する", async () => {
+    const { h, context, next, finish, sends } = await stopWithLinkPending();
+    const started = h.owner.start(context, next);
+    await vi.advanceTimersByTimeAsync(49);
+    expect(await Promise.race([started, "pending"])).toBe("pending");
+    const failed = expect(started).rejects.toThrow(
+      /^MASTRA_AGENT_TURN_FAILED$/,
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    await failed;
+    expect(h.owner.slotsInUse()).toBe(1);
+    finish.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.owner.slotsInUse()).toBe(0);
+    expect(sends()).toBe(0);
+  });
+
+  it("停止後の別の会話は書込みを待たず容量で断る", async () => {
+    const { h, context, finish, sends } = await stopWithLinkPending();
+    const started = h.owner.start(context, startRequest(uuid()));
+    await flush();
+    expect(await Promise.race([started, "pending"])).toMatchObject({
+      status: "refused",
+      reason: "capacity",
+    });
+    expect(sends()).toBe(0);
+    finish.resolve();
+  });
+
+  it("停止後の同じ会話は書込みを待つ間に始まった作業場の切替を見落とさない", async () => {
+    const { h, context, next, finish, sends } = await stopWithLinkPending();
+    const started = h.owner.start(context, next);
+    const switching = h.owner.quiesceForWorkspaceSwitch();
+    finish.resolve();
+    expect(refusalReason(await started)).toBe("busy");
+    await (await switching).resume(false);
+    expect(sends()).toBe(0);
+  });
+
+  it("停止後の同じ会話で待っている次の送信も停止できる", async () => {
+    const { h, context, next, finish, sends } = await stopWithLinkPending();
+    const started = h.owner.start(context, next);
+    expect(
+      h.owner.cancel(h.newContext().context, { turnId: next.turnId }),
+    ).toMatchObject({ found: false });
+    expect(h.owner.cancel(context, { turnId: next.turnId })).toMatchObject({
+      found: true,
+    });
+    await expect(started).rejects.toThrow("MASTRA_AGENT_TURN_CANCELLED");
+    finish.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sends()).toBe(0);
+  });
+
+  it("停止後の同じ会話で待っている窓が閉じたら送らない", async () => {
+    const { h, next, finish, sends } = await stopWithLinkPending();
+    const { context, win } = h.newContext();
+    const started = h.owner.start(context, next);
+    win.emit("closed");
+    await expect(started).rejects.toThrow("ABORTED: sender-gone");
+    expect(win.listenerCount("closed")).toBe(0);
+    finish.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sends()).toBe(0);
+  });
 
   it("紐付けの確認後に停止した場合も、遅れて届いた結果を一度だけ failed にする", async () => {
     const checked = deferred<void>();
