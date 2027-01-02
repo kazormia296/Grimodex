@@ -1135,7 +1135,7 @@ function MountedSceneBlock({
       unregisterDiscardHandler(documentKey, instanceId, discard);
       // 捨てた後も画面が開いたまま（切り替えの失敗）なら、列は画面の本文と組で持つ。外れる時に列の編集も捨てる。
       if (discarded && !isDirtyRef.current)
-        discardBeatEditsOnClose(documentKey);
+        discardBeatEditsOnClose(documentKey, instanceId);
     };
   }, [cancel, documentKey]);
 

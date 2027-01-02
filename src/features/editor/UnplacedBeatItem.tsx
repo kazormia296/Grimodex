@@ -1,4 +1,4 @@
-import { useRef, useState, useCallback, useLayoutEffect } from "react";
+import { useId, useRef, useState, useCallback, useLayoutEffect } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import { Extension } from "@tiptap/core";
 import { Plugin, Selection, TextSelection } from "@tiptap/pm/state";
@@ -156,6 +156,8 @@ export function UnplacedBeatItem({
   const keepsOwnTextRef = useRef(false);
   // 今の変換で欄の文が変わったか。変わっていれば、確定の後は欄の文を残す。
   const typedInCompositionRef = useRef(false);
+  // 変換中の印は欄ごとに付ける。別の欄が外れても、この欄の印は付いたままになる。
+  const fieldId = useId();
   const followRef = useRef<(phase?: "end" | "idle") => void>(() => {});
   const settleTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const resumeComposition = () => {
@@ -215,7 +217,7 @@ export function UnplacedBeatItem({
       handleDOMEvents: {
         compositionstart: () => {
           if (!settleTimer.current) typedInCompositionRef.current = false;
-          setBeatComposing(sceneId, true);
+          setBeatComposing(sceneId, true, fieldId);
           return resumeComposition();
         },
         compositionupdate: resumeComposition,
@@ -225,7 +227,7 @@ export function UnplacedBeatItem({
           settleTimer.current = setTimeout(() => {
             settleTimer.current = undefined;
             followRef.current("end");
-            setBeatComposing(sceneId, false);
+            setBeatComposing(sceneId, false, fieldId);
           }, 30);
           return false;
         },
@@ -273,10 +275,10 @@ export function UnplacedBeatItem({
     return () => {
       clearTimeout(settleTimer.current);
       settleTimer.current = undefined;
-      setBeatComposing(sceneId, false);
+      setBeatComposing(sceneId, false, fieldId);
       remove();
     };
-  }, [sceneId, beat.id, editor]);
+  }, [sceneId, beat.id, editor, fieldId]);
 
   useLicenseEditableSync(editor, locked);
 

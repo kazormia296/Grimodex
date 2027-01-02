@@ -1,16 +1,83 @@
 import {
   documentIdFromKey,
   type DocumentKey,
+  type EditorInstanceId,
 } from "@/features/editor/document/documentKey";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
-import { discardBeatEdits } from "./unplacedBeatLoad";
+import { loadSceneFull } from "@/features/tree/api";
+import {
+  hasRetiringSave,
+  resolveRetiringEditorSave,
+  subscribeAutoSaveUnsavedState,
+} from "@/hooks/useAutoSave";
+import { debugLog, errorDetail } from "@/lib/debugLog";
+import { getUnplacedBeatBasis, runningBodySave } from "./unplacedBeatBasis";
+import { discardBeatEdits, loadUnplacedBeatDoc } from "./unplacedBeatLoad";
+import { allowBeatDiscard, useUnplacedBeatsStore } from "./unplacedBeatsStore";
 
 /**
  * 「保存せずに閉じる」で、その場面に未保存の画面がもう無ければ、未配置の列の編集も捨てる。置き場は場面で
- * 共有するので、別の画面が未保存の間は捨てない。
+ * 共有するので、別の画面が未保存の間は捨てない。走っている保存は止まらないので、本文と列のどちらが DB に
+ * 入ったかが決まってから捨てる。
  */
-export function discardBeatEditsOnClose(key: DocumentKey): void {
+export function discardBeatEditsOnClose(
+  key: DocumentKey,
+  instanceId: EditorInstanceId,
+): void {
   if (key.kind !== "tree") return;
-  if (useEditorSessionStore.getState().isDocumentDirty(key)) return;
-  discardBeatEdits(documentIdFromKey(key));
+  const sceneId = documentIdFromKey(key);
+  const isShared = () => useEditorSessionStore.getState().isDocumentDirty(key);
+  const running = runningSave(key, sceneId);
+  if (!isShared()) {
+    if (!running) return discardBeatEdits(sceneId);
+    allowBeatDiscard(sceneId);
+  }
+  if (!running) return;
+  discardAfterSave(key, instanceId, sceneId, isShared).catch(
+    (error: unknown) => {
+      // 次の読込みが、許しのある列を DB の列で置き換える。
+      debugLog.error("discardBeatEdits", sceneId, errorDetail(error));
+    },
+  );
+}
+
+async function discardAfterSave(
+  key: DocumentKey,
+  instanceId: EditorInstanceId,
+  sceneId: string,
+  isShared: () => boolean,
+): Promise<void> {
+  const rows = () => useUnplacedBeatsStore.getState().sceneBeats[sceneId];
+  const closed = { rows: rows(), basis: getUnplacedBeatBasis(sceneId) };
+  const isEdited = () => rows() !== closed.rows || isShared();
+  for (let save = runningSave(key, sceneId); save; ) {
+    await save;
+    save = runningSave(key, sceneId);
+  }
+  // 捨てた画面の保存が失敗していても、後で書き直さない。
+  resolveRetiringEditorSave(key, instanceId);
+  if (isEdited()) return;
+  // 書けた。書いた列が基点になっているので、その後の編集だけを捨てる。
+  if (getUnplacedBeatBasis(sceneId) !== closed.basis) {
+    return discardBeatEdits(sceneId);
+  }
+  const { version, unplacedBeatsDoc } = await loadSceneFull(sceneId);
+  if (isEdited()) return;
+  allowBeatDiscard(sceneId);
+  loadUnplacedBeatDoc(sceneId, version, unplacedBeatsDoc);
+}
+
+/** 閉じた画面の保存か、走っている本文の保存の、結果が決まるまで待つ。無ければ null。 */
+function runningSave(
+  key: DocumentKey,
+  sceneId: string,
+): Promise<unknown> | null {
+  if (!hasRetiringSave(key)) return runningBodySave(sceneId);
+  return new Promise<void>((resolve) => {
+    const stop = subscribeAutoSaveUnsavedState(() => {
+      if (hasRetiringSave(key)) return;
+      stop();
+      resolve();
+    });
+  });
 }

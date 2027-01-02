@@ -11,6 +11,7 @@ import {
 } from "@/features/editor/document/documentKey";
 import type { RetainedDraft } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { hasPendingOrFailedAutoSaveForDocument } from "@/hooks/useAutoSave";
 import {
   gridBeatMutationTail,
   isGridBeatMutationRunning,
@@ -226,25 +227,38 @@ export function beatsBeforeTyping(sceneId: string): UnplacedBeat[] {
   ];
 }
 
-// 欄が変換中の場面と、変換の終わりを待つ読み直し。
-const composing = new Map<string, Set<() => void>>();
+// 場面ごとの、変換中の欄と、変換の終わりを待つ処理。
+const composing = new Map<
+  string,
+  { fields: Set<string>; waiting: Set<() => void> }
+>();
 
-/** 欄の変換の始まりと、確定した字を置き場へ入れた後に呼ぶ。 */
-export function setBeatComposing(sceneId: string, active: boolean): void {
-  const waiting = composing.get(sceneId);
+/** 欄の変換の始まりと、確定した字を置き場へ入れた後に呼ぶ。待つ処理は、場面の変換中の欄が無くなってから進める。 */
+export function setBeatComposing(
+  sceneId: string,
+  active: boolean,
+  field = "",
+): void {
+  const current = composing.get(sceneId);
   if (active) {
-    if (!waiting) composing.set(sceneId, new Set());
+    if (current) current.fields.add(field);
+    else
+      composing.set(sceneId, {
+        fields: new Set([field]),
+        waiting: new Set(),
+      });
     return;
   }
+  if (!current?.fields.delete(field) || current.fields.size) return;
   composing.delete(sceneId);
-  waiting?.forEach((resume) => resume());
+  current.waiting.forEach((resume) => resume());
 }
 
 function waitForBeatComposition(
   sceneId: string,
   signal: AbortSignal,
 ): Promise<void> | null {
-  const waiting = composing.get(sceneId);
+  const waiting = composing.get(sceneId)?.waiting;
   if (!waiting || signal.aborted) return null;
   return new Promise((resolve) => {
     waiting.add(resolve);
@@ -399,7 +413,8 @@ export function prepareBeatCollation(
     body: readBody(),
     // 下書きを退避した後に保存が進んでいれば、下書きの本文にある行は、もう手元で扱い終えている。
     draftBody: held && held.readDoc !== basis ? null : draft?.prosemirror,
-    draftRows: draft && (held?.list ?? []),
+    draftRows: held?.list ?? [],
+    bodySettled: !!draft || !hasPendingOrFailedAutoSaveForDocument(key),
   });
 }
 
@@ -412,32 +427,35 @@ interface BeatPairing {
   body: unknown;
   /** 保存できなかった本文と、それと組の列。 */
   draftBody: unknown;
-  draftRows: UnplacedBeat[] | undefined;
+  draftRows: UnplacedBeat[];
+  /** 退いた画面の保存が、DB の本文をこの後に替えない。 */
+  bodySettled: boolean;
 }
 
 /**
  * ビートの配置と取り外しは、本文と列の両方を変える。その本文が手元から外れた（下書きにある）か、外で
  * 本文へ移された後に列だけを持ち続ける時、DB の本文と組になるように行を揃える。打った字の行は変えない。
  * - 本文にもある行は、手元の列から外す。下書きにも本文にも無い字があれば、本文のビートとは別の行にする。
- * - 下書きの本文に配置した行は、DB の本文にも手元の列にも無いので、基点の行を足す。
+ * - 下書きの本文に配置した行は、DB の本文にも手元の列にも無ければ、基点の行を足す。基点にも無ければ、外で
+ *   本文から列へ移された行を足す。
  */
 function pairBeatsWithBody(
   sceneId: string,
-  { read, stored, body, draftBody, draftRows }: BeatPairing,
+  { read, stored, body, draftBody, draftRows, bodySettled }: BeatPairing,
 ): () => void {
   const placed = placedRows(body);
   const drafted = placedRows(draftBody);
   const find = (rows: UnplacedBeat[], id: string) =>
     rows.find((row) => row.id === id);
-  /** 本文にもある行。下書きが分からない時は、基点に無い行（本文から外した行）は数えない。 */
+  /** 本文にもある行。本文の保存が走り得る間は、基点に無い行（本文から外した行）は数えない。 */
   const isPlaced = ({ id }: UnplacedBeat) =>
-    !!find(placed, id) && (!!draftRows || !!find(read, id));
+    !!find(placed, id) && (bodySettled || !!find(read, id));
   /** その中身を、外の変更・下書き・本文のどれかが持つ。 */
   const isHeld = (row: UnplacedBeat) => {
     const basis = find(read, row.id);
     const before = basis
       ? !find(stored, row.id) && basis
-      : find(draftRows ?? [], row.id);
+      : find(draftRows, row.id);
     return [before, find(placed, row.id)].some(
       (other) => other && beatText(other) === beatText(row),
     );
@@ -446,7 +464,10 @@ function pairBeatsWithBody(
     const store = useUnplacedBeatsStore.getState();
     const now = store.getBeats(sceneId);
     const kept = now.filter((row) => !isPlaced(row) || !isHeld(row));
-    const returned = read.filter(
+    const returned = [
+      ...read,
+      ...stored.filter(({ id }) => !find(read, id)),
+    ].filter(
       ({ id }) => find(drafted, id) && !find(now, id) && !find(placed, id),
     );
     if (kept.length !== now.length || returned.length) {
@@ -468,21 +489,20 @@ function pairBeatsWithBody(
     };
     // 番号を替えると欄が作り直されるので、変換中なら、確定した字が置き場に入ってから替える。
     // その時は読込みが終わっていることがあるので、編集と同じに知らせて、未保存の印を付ける。
-    const waiting = composing.get(sceneId);
+    const waiting = composing.get(sceneId)?.waiting;
     if (waiting) waiting.add(() => separate());
     else separate("load");
   };
 }
 
-/** 本文に置かれたビートを、列の行の形で返す。 */
+/** 本文に置かれたビートを、列の行の形で返す。引用などの中にあるビートも含む。 */
 function placedRows(body: unknown): UnplacedBeat[] {
   const nodes = (body as JSONContent | null | undefined)?.content ?? [];
-  return nodes
-    .filter(({ type, attrs }) => type === "sceneBeat" && attrs?.id)
-    .map(
-      ({ attrs, content }) =>
-        ({ ...attrs, content: content ?? [] }) as UnplacedBeat,
-    );
+  return nodes.flatMap((node) =>
+    node.type === "sceneBeat" && node.attrs?.id
+      ? [{ ...node.attrs, content: node.content ?? [] } as UnplacedBeat]
+      : placedRows(node),
+  );
 }
 
 /** 開閉と番号を除いた、行の中身。 */

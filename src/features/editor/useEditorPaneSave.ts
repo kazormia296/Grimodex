@@ -1436,7 +1436,7 @@ export function useEditorPaneSave({
       unregisterDiscardHandler(activeLoadedDocumentKey, instanceId, discard);
       // 捨てた後も画面が開いたまま（切り替えの失敗）なら、列は画面の本文と組で持つ。外れる時に列の編集も捨てる。
       if (discarded && !editedSince())
-        discardBeatEditsOnClose(activeLoadedDocumentKey);
+        discardBeatEditsOnClose(activeLoadedDocumentKey, instanceId);
     };
   }, [
     activeLoadedDocumentKey,

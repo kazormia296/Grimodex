@@ -11,6 +11,7 @@ import {
   beatDocFromJson,
   beatDocOf,
   recordUnplacedBeatBasis,
+  trackBodySave,
 } from "@/features/editor/beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import {
@@ -864,6 +865,7 @@ export async function persistSceneBody(
             ? { preexistingDraft: true }
             : undefined,
       );
+  trackBodySave(id, committedScene);
   const committed = await committedScene;
   if (committed === SCENE_BODY_NOT_DISPATCHED) return committed;
   const {

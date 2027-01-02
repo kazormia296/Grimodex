@@ -14,6 +14,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import {
   discardAllAutoSaves,
   flushAllAutoSaves,
+  hasPendingOrFailedAutoSaveForDocument,
   hasRetiringSave,
 } from "@/hooks/useAutoSave";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -546,6 +547,12 @@ describe("保存できなかった画面を開き直し、本文から外した�
     await act(() => userEvent.click(open));
     await waitFor(() =>
       expect(bodyEditor(view.container).isEditable).toBe(true),
+    );
+    // 読込みの間に打った字は、読込みが終わると保存の予約が入る。
+    await waitFor(() =>
+      expect(hasPendingOrFailedAutoSaveForDocument(treeDocumentKey(id))).toBe(
+        true,
+      ),
     );
     await save();
     const saved = {
