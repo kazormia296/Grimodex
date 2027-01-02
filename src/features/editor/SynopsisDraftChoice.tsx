@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 interface SynopsisDraftChoiceProps {
   field: "synopsis" | "intent";
   text: string;
-  /** `inside` は、焦点がこの画面の中にあったか。画面が無くなる前に、欄へ移すため。 */
+  /** `inside` は、焦点がこの画面の内側にあったか。画面が閉じる前に、欄へ移すため。 */
   onUse: (inside: boolean) => void;
   onKeepSaved: (inside: boolean) => void;
   onEscape: () => void;
