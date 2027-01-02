@@ -61,6 +61,7 @@ import { notifyTreePlacementFailure } from "@/application/tree/treePlacement";
 import { createTreeNode } from "@/application/tree/createTreeNode";
 import {
   deleteTreeSubtree,
+  findDeleteReadFailure,
   type DeleteTreeSubtreePorts,
   type TreeRestoredFields,
 } from "@/application/tree/deleteTreeSubtree";
@@ -73,6 +74,7 @@ import {
 import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
+  getWorkspaceBindingRevision,
 } from "@/runtime/workspaceIdentity";
 import {
   hasExternalEditConflictForCenterTab,
@@ -1647,6 +1649,27 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       const ok = await requestDeleteConfirm({ ids, projectId: startProjectId });
       // 確認の間に作品が変わっていたら、確認の結果で別の作品を消さない。
       if (!ok || get().projectId !== startProjectId) return false;
+    }
+    if (ids.length > 1) {
+      // 1 つでも本文を読めなければ、どれも消さない。1 つだけの時は deleteNode が確かめる。
+      const revision = getWorkspaceBindingRevision();
+      const failure = await findDeleteReadFailure(get().nodes, ids, {
+        checkRows: api.checkTreeNodeRestoreRows,
+        loadRestoreSnapshot: api.loadTreeNodeRestoreSnapshot,
+        loadSceneContent: api.loadSceneContent,
+      });
+      // 読む間に作品か作業場が変わっていたら、別の作品を消さず、知らせも出さない。
+      if (
+        get().projectId !== startProjectId ||
+        getWorkspaceBindingRevision() !== revision
+      )
+        return false;
+      if (failure) {
+        toast.error(i18next.t("tree.errors.deleteFailed"), {
+          description: String(failure.error),
+        });
+        return false;
+      }
     }
     let allDone = true;
     for (const id of ids) {

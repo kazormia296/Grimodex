@@ -187,6 +187,51 @@ function parentsFirst(nodes: readonly TreeNodeData[]): TreeNodeData[] {
   return result;
 }
 
+/**
+ * まとめての削除の前に、取り消しで本文まで入れ直せるかを全部の対象で確かめる。
+ * 行も本文も読めない項目が 1 つでもあれば、その失敗を返す。
+ */
+export async function findDeleteReadFailure(
+  nodes: readonly TreeNodeData[],
+  rootIds: readonly string[],
+  reads: {
+    checkRows(ids: readonly string[]): Promise<unknown>;
+    loadRestoreSnapshot(id: string): Promise<unknown>;
+    loadSceneContent(id: string): Promise<unknown>;
+  },
+): Promise<{ error: unknown } | null> {
+  const ids = new Set(rootIds.flatMap((id) => [...descendants(nodes, id)]));
+  const targets = nodes.filter(
+    (node) =>
+      ids.has(node.id) && !node.archivedAt && node.nodeType !== "folder",
+  );
+  try {
+    await reads.checkRows(targets.map((node) => node.id));
+    return null;
+  } catch (error) {
+    // どの項目かと、場面の本文だけは読めるかを、下で 1 件ずつ調べる。
+    debugLog.warn("tree", "undo snapshots unreadable", rootCause(error));
+  }
+  for (const node of targets) {
+    try {
+      await reads.loadRestoreSnapshot(node.id);
+    } catch (error) {
+      debugLog.warn(
+        "tree",
+        "undo snapshot unreadable",
+        `${node.id}: ${rootCause(error)}`,
+      );
+      if (node.nodeType !== "scene") return { error };
+      try {
+        await reads.loadSceneContent(node.id);
+      } catch (contentError) {
+        return { error: contentError };
+      }
+    }
+  }
+  return null;
+}
+
 /** 削除結果に残った項目は、直下へ移した後の配置と版だけを読み直す。 */
 async function reflectDeletion(
   ports: DeleteTreeSubtreePorts,
@@ -295,11 +340,14 @@ async function deleteTreeSubtreeWithAuthority(
   const unreadableSnapshots = new Set<string>();
 
   // Read what an Undo must put back. A failed read keeps the older snapshot
-  // (the redo path) or, on the first delete, falls back to the create fields.
+  // (the redo path). On the first delete a scene falls back to its body and the
+  // create fields; the failure is returned when the body of a scene or a note
+  // cannot be read at all, because an Undo would put it back empty.
   async function captureSnapshots(
     targets: readonly TreeNodeData[],
     keepOnFailure: boolean,
-  ): Promise<void> {
+  ): Promise<{ error: unknown } | null> {
+    let bodyFailure: { error: unknown } | null = null;
     for (const node of targets) {
       let snapshot: TreeNodeRestoreSnapshot | null = null;
       if (ports.loadRestoreSnapshot) {
@@ -307,9 +355,10 @@ async function deleteTreeSubtreeWithAuthority(
           snapshot = await ports.loadRestoreSnapshot(node.id);
         } catch (error) {
           snapshot = null;
-          // Fail open on purpose (an Undo must stay possible), but say so: this
-          // Undo restores the create fields only, so after a reload the node's
-          // other columns (including a note's context mode) are the defaults.
+          if (node.nodeType === "note") bodyFailure ??= { error };
+          // A scene or a folder stays deletable, but say so: this Undo restores
+          // the create fields only, so after a reload the node's other columns
+          // are the defaults.
           debugLog.warn(
             "tree",
             "undo snapshot unreadable",
@@ -331,14 +380,22 @@ async function deleteTreeSubtreeWithAuthority(
       if (keepOnFailure && node.id in contentSnapshots) continue;
       try {
         contentSnapshots[node.id] = await ports.loadSceneContent(node.id);
-      } catch {
+      } catch (error) {
         contentSnapshots[node.id] = "";
+        bodyFailure ??= { error };
       }
     }
+    return bodyFailure;
   }
 
-  if (trackHistory) await captureSnapshots(candidates, false);
+  const bodyFailure = trackHistory
+    ? await captureSnapshots(candidates, false)
+    : null;
   if (ports.archivedScene && !restoreSnapshots[id]) return false;
+  if (bodyFailure) {
+    ports.notifyDeleteFailure(bodyFailure.error);
+    return false;
+  }
   // 削除の直前の並び。Undo が並び値を付け直す時に、元の位置を決める。
   let orderBefore: readonly TreeNodeData[] = nodes;
 

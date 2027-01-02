@@ -9,6 +9,9 @@ vi.mock("@/features/trash-bin/restoreLinks", () => ({
 }));
 import { debugLog } from "@/lib/debugLog";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import * as workspace from "@/runtime/workspaceIdentity";
+import i18next from "@/lib/i18n";
 import * as api from "./api";
 import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
 import {
@@ -61,6 +64,7 @@ vi.mock("./api", () => ({
   })),
   loadSceneContent: vi.fn().mockResolvedValue(""),
   loadTreeNodeRestoreSnapshot: vi.fn().mockResolvedValue(null),
+  checkTreeNodeRestoreRows: vi.fn().mockResolvedValue(undefined),
   findNodeIdBySourceUri: vi.fn().mockResolvedValue(null),
   saveSceneContent: vi.fn().mockResolvedValue(undefined),
 }));
@@ -860,13 +864,14 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     });
   });
 
-  it("falls back to the create fields when the snapshot cannot be read", async () => {
+  it("falls back to the create fields when a scene's snapshot cannot be read", async () => {
     vi.mocked(api.loadTreeNodeRestoreSnapshot).mockRejectedValue(
       new Error("db unavailable"),
     );
     vi.mocked(api.loadSceneContent).mockResolvedValue("scene-body");
-    await deleteAndUndo([sceneNode, noteNode]);
+    await deleteAndUndo([sceneNode]);
     const calls = vi.mocked(api.createNode).mock.calls;
+    expect(calls).toHaveLength(1);
     for (const call of calls) {
       expect(call[1]).not.toHaveProperty("restoreState");
     }
@@ -1189,6 +1194,132 @@ describe("treeStore deleteNodes over a selection", () => {
     ).resolves.toBe(true);
     const deleted = vi.mocked(api.deleteNode).mock.calls.map((call) => call[0]);
     expect(deleted).toEqual(["F", "T"]);
+    expect(useTreeStore.getState().nodes).toEqual([]);
+  });
+
+  it.each([
+    { name: "選んだメモ", unreadable: "N", bodyToo: false },
+    { name: "選んだ章の中のメモ", unreadable: "INNER", bodyToo: false },
+    { name: "選んだ場面の行と本文", unreadable: "S", bodyToo: true },
+  ])(
+    "$name を読めない時は、どの項目も削除せずに 1 回だけ知らせる",
+    async ({ unreadable, bodyToo }) => {
+      const nodes = [
+        { ...baseNode, id: "A", nodeType: "scene" as const },
+        { ...baseNode, id: "N", nodeType: "note" as const },
+        { ...baseNode, id: "S", nodeType: "scene" as const },
+        { ...baseNode, id: "F", nodeType: "folder" as const },
+        { ...baseNode, id: "INNER", parentId: "F", nodeType: "note" as const },
+      ];
+      useTreeStore.setState({ nodes });
+      const row = vi.mocked(api.loadTreeNodeRestoreSnapshot);
+      const body = vi.mocked(api.loadSceneContent);
+      vi.mocked(api.checkTreeNodeRestoreRows).mockRejectedValueOnce(
+        new Error("read"),
+      );
+      row.mockImplementation(async (id) => {
+        if (id === unreadable) throw new Error("read");
+        return null;
+      });
+      body.mockImplementation(async (id) => {
+        if (bodyToo && id === unreadable) throw new Error("read");
+        return "";
+      });
+      try {
+        await expect(
+          useTreeStore.getState().deleteNodes(["A", "N", "S", "F"]),
+        ).resolves.toBe(false);
+      } finally {
+        row.mockReset().mockResolvedValue(null);
+        body.mockReset().mockResolvedValue("");
+      }
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(captureSceneDeletion).not.toHaveBeenCalled();
+      expect(useTreeStore.getState().nodes).toEqual(nodes);
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
+      expect(vi.mocked(toast.error).mock.calls).toEqual([
+        [i18next.t("tree.errors.deleteFailed"), { description: "Error: read" }],
+      ]);
+    },
+  );
+
+  it("まとめての削除の前に、中の項目も含めて 1 回で読む", async () => {
+    useTreeStore.setState({
+      nodes: [
+        { ...baseNode, id: "A", nodeType: "scene" as const },
+        { ...baseNode, id: "F", nodeType: "folder" as const },
+        { ...baseNode, id: "INNER", parentId: "F", nodeType: "note" as const },
+        { ...baseNode, id: "OTHER", nodeType: "scene" as const },
+      ],
+    });
+    const check = vi.mocked(api.checkTreeNodeRestoreRows);
+    check.mockImplementationOnce(async () => {
+      expect(api.loadTreeNodeRestoreSnapshot).not.toHaveBeenCalled();
+      expect(api.deleteNode).not.toHaveBeenCalled();
+    });
+    await expect(useTreeStore.getState().deleteNodes(["A", "F"])).resolves.toBe(
+      true,
+    );
+    expect(check.mock.calls).toEqual([[["A", "INNER"]]]);
+  });
+
+  it.each(["作品", "作業場"])(
+    "読む間に%sが変わったら、削除も知らせもしない",
+    async (changed) => {
+      useTreeStore.setState({
+        nodes: ["A", "B"].map((id) => ({
+          ...baseNode,
+          id,
+          nodeType: "scene" as const,
+        })),
+      });
+      const revision = vi.spyOn(workspace, "getWorkspaceBindingRevision");
+      revision.mockReturnValue(1);
+      vi.mocked(api.checkTreeNodeRestoreRows).mockImplementationOnce(
+        async () => {
+          if (changed === "作品") useTreeStore.setState({ projectId: "next" });
+          else revision.mockReturnValue(2);
+          throw new Error("read");
+        },
+      );
+      const body = vi.mocked(api.loadSceneContent);
+      vi.mocked(api.loadTreeNodeRestoreSnapshot).mockRejectedValueOnce(
+        new Error("read"),
+      );
+      body.mockRejectedValueOnce(new Error("read"));
+      try {
+        await expect(
+          useTreeStore.getState().deleteNodes(["A", "B"]),
+        ).resolves.toBe(false);
+      } finally {
+        revision.mockRestore();
+      }
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it("まとめての削除では、行を読めない場面も本文を読めれば削除する", async () => {
+    useTreeStore.setState({
+      nodes: ["A", "B"].map((id) => ({
+        ...baseNode,
+        id,
+        nodeType: "scene" as const,
+      })),
+    });
+    const row = vi.mocked(api.loadTreeNodeRestoreSnapshot);
+    row.mockRejectedValue(new Error("read"));
+    vi.mocked(api.checkTreeNodeRestoreRows).mockRejectedValueOnce(
+      new Error("read"),
+    );
+    try {
+      await expect(
+        useTreeStore.getState().deleteNodes(["A", "B"]),
+      ).resolves.toBe(true);
+    } finally {
+      row.mockReset().mockResolvedValue(null);
+    }
+    expect(toast.error).not.toHaveBeenCalled();
     expect(useTreeStore.getState().nodes).toEqual([]);
   });
 
