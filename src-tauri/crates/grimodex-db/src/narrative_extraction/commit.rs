@@ -1,6 +1,9 @@
 //! Atomic narrative apply commit engine (prepare / apply / status).
 
+mod d4_native;
 mod d4_plot;
+
+use d4_native::d4_revision_kind;
 
 use chrono::Utc;
 use grimodex_core::narrative_d4::validate_d4_foreshadow_review_payload;
@@ -74,8 +77,7 @@ use super::plot_thread_operations::{
     ensure_marker_id_available, ensure_thread_id_available, ensure_thread_version,
     parse_plot_aggregate, parse_plot_branch_create_payload, parse_plot_marker_create_payload,
     parse_plot_thread_create_payload, parse_plot_thread_patch_payload, OP_KIND_PLOT_BRANCH_CREATE,
-    OP_KIND_PLOT_MARKER_CREATE, OP_KIND_PLOT_THREAD_AGGREGATE_CREATE, OP_KIND_PLOT_THREAD_CREATE,
-    OP_KIND_PLOT_THREAD_PATCH,
+    OP_KIND_PLOT_MARKER_CREATE, OP_KIND_PLOT_THREAD_CREATE, OP_KIND_PLOT_THREAD_PATCH,
 };
 use super::reconciliation_envelope::{
     envelope_schema_version, load_read_set_rows, load_source_basis_rows,
@@ -215,9 +217,9 @@ pub fn narrative_extraction_prepare_commit_with_control(
                 control.check(GraphWorkStage::Source)?;
             }
             require_narrative_apply_allowed(conn)?;
-            d4_plot::populate_operations(conn, &mut payload)?;
+            d4_native::populate_operations(conn, &mut payload)?;
             let mut sealed_plan = sealed_plan_json(&payload)?;
-            let plan_digest = commit_plan_digest(&payload);
+            let plan_digest = commit_plan_digest(&payload, d4_native::is_native_plan(conn, &payload)?);
             sealed_plan["planDigest"] = Value::String(plan_digest.clone());
             if let Some(existing) =
                 load_commit_by_request(conn, &payload.project_id, &payload.request_id)?
@@ -341,7 +343,7 @@ pub fn narrative_extraction_prepare_commit_with_control(
     })
 }
 
-fn commit_plan_digest(payload: &PrepareCommitPayload) -> String {
+fn commit_plan_digest(payload: &PrepareCommitPayload, native: bool) -> String {
     let mut plan = json!({
         "operations": payload.operations,
         "applications": payload.applications,
@@ -349,12 +351,8 @@ fn commit_plan_digest(payload: &PrepareCommitPayload) -> String {
         "expectedTailOrdinal": payload.expected_tail_ordinal,
         "expectedCalendarVersion": payload.expected_calendar_version,
     });
-    // 既存の計画の再送判定は変えず、筋の一括作成では呼び出し面も封印する。
-    if payload
-        .operations
-        .iter()
-        .any(|op| op.kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE)
-    {
+    // 既存の計画の再送判定は変えず、Native が組み立てた D4 計画だけ呼び出し面も封印する。
+    if native {
         plan["surface"] = json!(payload.surface);
     }
     digest_plan(&plan)
@@ -723,26 +721,6 @@ fn build_source_contract(
     Ok((contract, flashback_scenes))
 }
 
-fn d4_revision_kind(
-    conn: &Connection,
-    run_id: &str,
-    proposal_id: &str,
-    revision_id: &str,
-) -> rusqlite::Result<Option<String>> {
-    conn.query_row(
-        "SELECT p.kind FROM narrative_proposals p
-            JOIN narrative_proposal_revisions v ON v.proposal_id = p.id AND v.id = ?3
-            JOIN narrative_extraction_runs r ON r.id = ?1
-           WHERE p.id = ?2 AND r.surface_path_id = 'd4.review'
-             AND ((p.kind = 'foreshadow.thread.review' AND json_extract(v.reconciliation_envelope_json, '$.proposalSchemaId') = 'narrative.foreshadow.review')
-               OR (p.kind = 'plot.thread.review' AND json_extract(v.reconciliation_envelope_json, '$.proposalSchemaId') = 'narrative.plot-thread.review'))
-             AND json_extract(v.reconciliation_envelope_json, '$.proposalSchemaVersion') = '1'
-             AND json_extract(v.reconciliation_envelope_json, '$.schemaVersion') = 1",
-        params![run_id, proposal_id, revision_id],
-        |row| row.get(0),
-    ).optional()
-}
-
 fn is_d4_foreshadow_revision(
     conn: &Connection,
     run_id: &str,
@@ -951,9 +929,10 @@ fn compensation_strategy(operation_kind: &str) -> anyhow::Result<(&'static str, 
             ("temporal_scene_story_order", "temporal.story-order.retract")
         }
         OP_KIND_PROJECTION_RECORD => ("temporal_projection", "temporal.projection.retract"),
-        OP_KIND_PLOT_THREAD_CREATE
-        | OP_KIND_PLOT_THREAD_PATCH
-        | OP_KIND_PLOT_THREAD_AGGREGATE_CREATE => ("plot_thread", "plot.thread.retract"),
+        OP_KIND_PLOT_THREAD_CREATE | OP_KIND_PLOT_THREAD_PATCH => {
+            ("plot_thread", "plot.thread.retract")
+        }
+        kind if kind == d4_native::PLOT.operation_kind => ("plot_thread", "plot.thread.retract"),
         OP_KIND_PLOT_MARKER_CREATE => ("plot_thread_marker", "plot.marker.retract"),
         OP_KIND_PLOT_BRANCH_CREATE => ("plot_thread_branch", "plot.branch.retract"),
         OP_KIND_FORESHADOW_AGGREGATE_CREATE | OP_KIND_FORESHADOW_AGGREGATE_PATCH => {
@@ -1178,7 +1157,8 @@ pub fn narrative_extraction_apply_commit_with_control(
             // Recheck live title matches under Apply's BEGIN IMMEDIATE, before plan DML.
             validate_current_chronicle_apply_review(conn, &validation_ctx)?;
             let chronicle = validate_commit_plan(conn, validation_ctx)?;
-            if sealed_plan.operations.iter().any(|op| op.kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE) {
+            let native = d4_native::is_native_plan(conn, &sealed_plan)?;
+            if native {
                 // 承認版との照合に加え、封印した組とその断片が入れ替わっていないことを確認する。
                 let mut expected = sealed_plan_json(&sealed_plan)?;
                 expected["planDigest"] = json!(existing.plan_digest);
@@ -1188,9 +1168,9 @@ pub fn narrative_extraction_apply_commit_with_control(
                         && sealed_plan.request_id == payload.request_id
                         && sealed_plan.session_id == payload.session_id
                         && existing.run_id.as_deref() == Some(sealed_run_id.as_str())
-                        && commit_plan_digest(&sealed_plan) == existing.plan_digest
+                        && commit_plan_digest(&sealed_plan, native) == existing.plan_digest
                         && expected == sealed_plan_value,
-                    "NEX_PROPOSAL_PAYLOAD_MISMATCH: sealed plot plan changed"
+                    "NEX_PROPOSAL_PAYLOAD_MISMATCH: sealed D4 plan changed"
                 );
             }
             let applications = application_pairs(&sealed_plan.applications);
@@ -1320,7 +1300,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                     &op.payload,
                     &commit_map,
                 )?;
-                let mut plot_markers = Vec::new();
+                let mut plot_markers = None;
                 let (entity_kind, entity_id, version, snapshot, before_snapshot, op_kind) = match op
                     .kind
                     .as_str()
@@ -1647,11 +1627,11 @@ pub fn narrative_extraction_apply_commit_with_control(
                         )
                     }
 
-                    OP_KIND_PLOT_THREAD_AGGREGATE_CREATE => {
+                    kind if kind == d4_native::PLOT.operation_kind => {
                         let (root, markers) = apply_plot_aggregate_in_tx(
                             conn, &payload.project_id, parse_plot_aggregate(&op.payload)?, &mut commit_map, &now,
                         )?;
-                        plot_markers = markers;
+                        plot_markers = Some(markers);
                         ("plot_thread", root.entity_id, root.version, root.after_snapshot, root.before_snapshot, root.op_kind)
                     }
                     OP_KIND_PLOT_THREAD_CREATE => {
@@ -1832,7 +1812,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                     "revisionId": op.revision_id,
                 });
                 // 適用は一版一件のまま、履歴と変更事象は通常の作成と同じく対象ごとに残す。
-                if op.kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE {
+                if let Some(plot_markers) = plot_markers {
                     for marker in plot_markers {
                         after_snapshots.push(json!({
                             "entityKind": "plot_thread_marker", "entityId": marker.entity_id,
@@ -2149,8 +2129,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                 };
                 for field in affected_fields(operation, &commit_map)? {
                     // 一つの適用が書いた複数の印を、筋や他の印の同名欄と区別する。
-                    let marker_identity = (operation.kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE
-                        && field.entity_kind == "plot-marker")
+                    let marker_identity = (native && field.entity_kind == "plot-marker")
                         .then(|| contribution_target_identity_for_authority_kind(&field.entity_kind, &field.entity_id))
                         .transpose()?;
                     record_contribution_in_tx(
@@ -2605,6 +2584,7 @@ fn validate_commit_plan(
 
     for op in ctx.operations {
         ensure_operation_kind(&op.kind)?;
+        let mut plot_aggregate = None;
         match op.kind.as_str() {
             OP_KIND_EVENT_CREATE => {
                 let payload = parse_event_create_payload(&op.payload)?;
@@ -2714,12 +2694,8 @@ fn validate_commit_plan(
             OP_KIND_PROJECTION_RECORD => {
                 let _ = parse_projection_record_payload(&op.payload)?;
             }
-            OP_KIND_PLOT_THREAD_AGGREGATE_CREATE => {
-                let payload = parse_plot_aggregate(&op.payload)?;
-                ensure_thread_id_available(conn, ctx.project_id, &payload.thread_id)?;
-                for marker in payload.markers {
-                    ensure_marker_id_available(conn, &marker.marker_id)?;
-                }
+            kind if kind == d4_native::PLOT.operation_kind => {
+                plot_aggregate = Some(parse_plot_aggregate(&op.payload)?);
             }
             OP_KIND_PLOT_THREAD_CREATE => {
                 let payload = parse_plot_thread_create_payload(&op.payload)?;
@@ -2788,6 +2764,13 @@ fn validate_commit_plan(
                 &op.payload,
             )?;
             ensure_proposal_not_applied(conn, &op.proposal_id)?;
+        }
+        // 提案から一意に決まる番号の衝突より、適用済みの理由を優先する。
+        if let Some(payload) = plot_aggregate {
+            ensure_thread_id_available(conn, ctx.project_id, &payload.thread_id)?;
+            for marker in payload.markers {
+                ensure_marker_id_available(conn, &marker.marker_id)?;
+            }
         }
     }
 
@@ -3017,6 +3000,7 @@ fn d4_review_scope(
     run_id: &str,
     envelope: &Value,
     domain: &str,
+    schema_id: &str,
 ) -> anyhow::Result<Value> {
     let run: (String, String, String) = conn.query_row(
         "SELECT surface_path_id, spec_json, scope_json FROM narrative_extraction_runs
@@ -3037,7 +3021,7 @@ fn d4_review_scope(
     anyhow::ensure!(
         run.0 == "d4.review"
             && spec["domain"] == domain
-            && envelope["proposalSchemaId"] == format!("narrative.{domain}.review")
+            && envelope["proposalSchemaId"] == schema_id
             && envelope["proposalSchemaVersion"] == "1"
             && envelope_schema_version(envelope) == Some(1)
             && task_matches,
@@ -3124,7 +3108,14 @@ fn compile_d4_foreshadow_create(
     proposal: &Value,
     envelope: &Value,
 ) -> anyhow::Result<Value> {
-    let scope = d4_review_scope(conn, project_id, run_id, envelope, "foreshadow")?;
+    let scope = d4_review_scope(
+        conn,
+        project_id,
+        run_id,
+        envelope,
+        "foreshadow",
+        "narrative.foreshadow.review",
+    )?;
     validate_d4_foreshadow_review_payload(proposal).map_err(|_| {
         anyhow::anyhow!("NEX_PROPOSAL_PAYLOAD_MISMATCH: invalid D4 foreshadow review")
     })?;
@@ -3346,8 +3337,9 @@ fn ensure_proposal_approved_and_bound(
     let proposal_kind_base = proposal_kind_base_of(proposal_kind.as_str());
     let d4_foreshadow_operation = proposal_kind_base == "foreshadow.thread.review"
         && operation_kind == OP_KIND_FORESHADOW_AGGREGATE_CREATE;
-    let allowed_kind = if operation_kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE {
-        proposal_kind == d4_plot::REVIEW
+    let native = d4_native::for_operation(operation_kind);
+    let allowed_kind = if let Some(kind) = native {
+        proposal_kind == kind.review_kind
     } else {
         proposal_kind_allows_operation(proposal_kind_base, operation_kind)
     };
@@ -3378,12 +3370,20 @@ fn ensure_proposal_approved_and_bound(
         "NEX_REVISION_LEGACY_UNBOUND: proposal '{proposal_id}' revision '{revision_id}' requires re-extract/re-review before Apply"
     );
     let revision_payload: Value = serde_json::from_str(&revision_payload_raw)?;
-    let comparable = if operation_kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE {
+    let comparable = if let Some(kind) = native {
         let envelope: Value = serde_json::from_str(envelope_json.as_deref().ok_or_else(|| {
             anyhow::anyhow!("NEX_REVISION_ENVELOPE_MISSING: D4 proposal has no Envelope")
         })?)?;
-        d4_plot::validate_sources(conn, ctx, proposal_id, revision_id, &envelope)?;
-        d4_plot::compile(proposal_id, &revision_payload, &envelope)?
+        kind.validate_sources(conn, ctx, proposal_id, revision_id, &envelope)?;
+        (kind.compile)(
+            conn,
+            ctx.project_id,
+            ctx.run_id,
+            proposal_id,
+            revision_id,
+            &revision_payload,
+            &envelope,
+        )?
     } else if d4_foreshadow_operation {
         let envelope: Value = envelope_json
             .as_deref()
