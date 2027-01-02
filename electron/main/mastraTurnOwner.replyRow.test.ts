@@ -132,6 +132,28 @@ describe("出典に使う返答の行の用意", () => {
     expect(questions).toEqual([]);
   });
 
+  it("空白だけの親の ID は行の用意も許可の照合もせずに断り、欄を外した作成は通る", async () => {
+    const good = entry("good");
+    const { h, native, asked, answer, questions } = harness([
+      { ...good, id: "bad", input: { ...good.input, parentId: " " } },
+      good,
+    ]);
+    const running = h.run();
+    const question = await asked(1);
+    expect(question.toolCallId).toBe("good");
+    expect(h.bindWriteCapability).not.toHaveBeenCalled();
+    await answer(question);
+    expect(summaries(await running)).toEqual([
+      "parentId must not be empty",
+      "create_codex_entry completed",
+    ]);
+    expect(questions).toHaveLength(1);
+    expect(h.bindWriteCapability).toHaveBeenCalledOnce();
+    expect(native).toHaveBeenCalledExactlyOnceWith(
+      expect.not.objectContaining({ parentId: expect.anything() }),
+    );
+  });
+
   it("用意に失敗したら書かず、次の作成でもう一度頼む", async () => {
     const { h, native, asked, answer, questions } = harness([
       snippet("a"),
