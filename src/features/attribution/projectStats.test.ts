@@ -34,15 +34,19 @@ type NodeCharRow = { id: string; charCount: number; content?: string };
 function setupDb(spanRows: SpanRow[], nodeRows: NodeCharRow[]): void {
   dbSelectMock.mockImplementation((fields?: unknown) => {
     const selection = fields as
-      | { charCount?: unknown; content?: unknown }
+      | { charCount?: unknown; content?: unknown; rubyContent?: unknown }
       | undefined;
-    const rows = selection?.charCount
-      ? selection?.content
-        ? nodeRows
-        : nodeRows.map(({ id, charCount }) => ({ id, charCount }))
-      : selection?.content
-        ? nodeRows.filter((node) => node.content !== undefined)
-        : spanRows;
+    const rows = selection?.rubyContent
+      ? nodeRows
+          .filter((node) => node.content?.includes('"type":"ruby"'))
+          .map(({ id, content }) => ({ id, rubyContent: content }))
+      : selection?.charCount
+        ? selection?.content
+          ? nodeRows
+          : nodeRows.map(({ id, charCount }) => ({ id, charCount }))
+        : selection?.content
+          ? nodeRows.filter((node) => node.content !== undefined)
+          : spanRows;
     return {
       from: () => ({
         where: (condition: { queryChunks?: unknown[] }) => {
@@ -327,8 +331,9 @@ describe("loadProjectAttributionStats", () => {
       }
     });
     const content = JSON.stringify(document.toJSON());
-    const counted = 3;
-    setupDb(aiSpans, [{ id: "s1", charCount: counted, content }]);
+    // a + 漢（ルビの親文字）+ b + z。保存済みの文字数は、親文字を数える前の値。
+    const counted = 4;
+    setupDb(aiSpans, [{ id: "s1", charCount: 3, content }]);
 
     const result = await loadProjectAttributionStats(["s1"]);
 
@@ -336,6 +341,43 @@ describe("loadProjectAttributionStats", () => {
     expect(sceneBeatRanges(content)).toEqual(beatRanges);
     expect(result.s1?.ai).toBe(0);
     expect(result.s1?.total).toBe(counted);
+  });
+
+  it("counts ruby base text by its kept per-character authorship", async () => {
+    const ai = { source: "ai", model: "m1" };
+    const content = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "ruby",
+              attrs: {
+                base: "霧島",
+                annotation: "きりしま",
+                baseAuthorship: [
+                  { length: 1, attrs: ai },
+                  { length: 1, attrs: null },
+                ],
+              },
+              marks: [{ type: "authorship", attrs: ai }],
+            },
+            { type: "text", text: "は" },
+          ],
+        },
+      ],
+    });
+    setupDb([], [{ id: "s1", charCount: 1, content }]);
+
+    const result = await loadProjectAttributionStats(["s1"]);
+
+    expect(result.s1).toMatchObject({
+      total: 3,
+      ai: 1,
+      human: 2,
+      modelBreakdown: { m1: 1 },
+    });
   });
 
   it("matches ProseMirror positions around empty beats and inline images", () => {

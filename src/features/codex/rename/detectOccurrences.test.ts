@@ -105,6 +105,25 @@ describe("detectRenameOccurrences", () => {
     expect(res.occurrences[0]!.ruby).toBe(true);
   });
 
+  it("旧名の全部がルビなら、今のふりがなを添えて選べるようにする", () => {
+    const res = detectRenameOccurrences({
+      entryId: "e1",
+      oldName: "太郎",
+      newName: "次郎",
+      allTargets: [target("e1", "太郎")],
+      sources: [
+        {
+          ...sceneSource("太郎は", [true, true, false]),
+          rubies: [{ from: 0, to: 2, annotation: "たろう" }],
+        },
+      ],
+    });
+    expect(res.occurrences[0]).toMatchObject({
+      ruby: false,
+      rubyReading: "たろう",
+    });
+  });
+
   it("旧名==新名 や 空名 は no-op", () => {
     const targets = [target("e1", "アキラ")];
     expect(

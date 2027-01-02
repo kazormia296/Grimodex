@@ -86,6 +86,7 @@ function makeTextFragmentItem(
     text: string;
     source: "human" | "ai" | "unknown";
     ruby?: string;
+    rubyAuthorship?: unknown[];
   }>,
 ): TrashItemData {
   const text = spans.map((s) => s.text).join("");
@@ -108,6 +109,7 @@ function makeTextFragmentItem(
         traceId: null,
         timestamp: null,
         ...(s.ruby ? { ruby: s.ruby } : {}),
+        ...(s.rubyAuthorship ? { rubyAuthorship: s.rubyAuthorship } : {}),
       })),
     },
     charCount: [...text].length,
@@ -154,8 +156,26 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
     editor.state.doc.descendants((node) => {
       if (node.type.name === "ruby") rubies.push(node.attrs);
     });
-    expect(rubies).toEqual([{ base: "山田", annotation: "やまだ" }]);
+    expect(rubies).toMatchObject([{ base: "山田", annotation: "やまだ" }]);
     expect(authorshipSources(editor)).toEqual(["human", "ai"]);
+  });
+
+  it("印の混ざるルビは、戻した後に外しても文字ごとの印に戻る", () => {
+    const item = makeTextFragmentItem([
+      {
+        text: "霧島",
+        source: "ai",
+        ruby: "きりしま",
+        rubyAuthorship: [
+          { length: 1, attrs: { source: "ai" } },
+          { length: 1, attrs: { source: "human" } },
+        ],
+      },
+    ]);
+    expect(insertTrashItemIntoEditor(editor, item)).toBeGreaterThan(0);
+    editor.commands.unsetRuby({ from: 1, to: 2 });
+    expect(editor.getText()).toBe("霧島");
+    expect(authorshipSources(editor)).toEqual(["ai", "human"]);
   });
 
   it("コードブロックの中では読みを入れず、親文字だけでブロックを割らずに入る", () => {
@@ -190,7 +210,7 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
     editor.state.doc.descendants((node) => {
       if (node.type.name === "ruby") rubies.push(node.attrs);
     });
-    expect(rubies).toEqual([{ base: "漢字", annotation: "かんじ" }]);
+    expect(rubies).toMatchObject([{ base: "漢字", annotation: "かんじ" }]);
   });
 
   it("コードブロックに入れ直す時は、読みを捨てて親文字を残す（ブロックは割らない）", () => {

@@ -272,6 +272,28 @@ describe("TrashBinCapturePlugin", () => {
     editor.destroy();
   });
 
+  it("印の混ざるルビは、文字ごとの印の控えも span に残す", () => {
+    vi.useFakeTimers();
+    const kept = [
+      { length: 1, attrs: { source: "ai", model: "m1" } },
+      { length: 1, attrs: null },
+    ];
+    const editor = createTestEditor("<p></p>", { kind: "scene", id: "s1" });
+    editor.commands.insertContent({
+      type: "ruby",
+      attrs: { base: "霧島", annotation: "きりしま", baseAuthorship: kept },
+      marks: [{ type: "authorship", attrs: { source: "ai", model: "m1" } }],
+    });
+    deleteRange(editor, 0, editor.state.doc.content.size);
+    vi.advanceTimersByTime(600);
+    expect(pendingQueue()[0]?.spans?.[0]).toMatchObject({
+      text: "霧島",
+      ruby: "きりしま",
+      rubyAuthorship: kept,
+    });
+    editor.destroy();
+  });
+
   it("複数段落の全選択削除 (Ctrl+A → Delete 相当) もキャプチャされる", () => {
     vi.useFakeTimers();
     // doc には 1 ブロック必要なので ProseMirror は空段落 1 個を含む slice を

@@ -75,7 +75,11 @@ function extractSpans(
     parts.push(slice);
     // ルビの読みは、親文字の span に 1 つだけ残す（本文の annotation と同じ文字列）。
     const reading = rubyReading(node);
-    const readingField = reading ? { ruby: reading } : {};
+    const kept: unknown = reading ? node.attrs.baseAuthorship : null;
+    const readingField = {
+      ...(reading ? { ruby: reading } : {}),
+      ...(Array.isArray(kept) ? { rubyAuthorship: kept } : {}),
+    };
     const mark = node.marks.find((m) => m.type.name === "authorship");
     if (mark) {
       const a = mark.attrs;

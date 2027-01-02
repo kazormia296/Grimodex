@@ -68,7 +68,11 @@ function spansToContent(
       if (span.ruby && allowRuby) {
         return {
           type: "ruby" as const,
-          attrs: { base: span.text, annotation: span.ruby },
+          attrs: {
+            base: span.text,
+            annotation: span.ruby,
+            baseAuthorship: span.rubyAuthorship ?? null,
+          },
           marks,
         };
       }
