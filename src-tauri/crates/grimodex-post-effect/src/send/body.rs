@@ -1,73 +1,6 @@
-use grimodex_ai::{AiProvider, AiSettings};
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
-
-use super::{PostEffectAiResolvedRoute, PostEffectReject, PostEffectReject::BodyNotAuthorized};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Message {
-    role: String,
-    content: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Request {
-    messages: [Message; 2],
-    caller_identity: Value,
-    model: Option<String>,
-    provider: Option<AiProvider>,
-    endpoint_id: Option<String>,
-    api_variant: Option<String>,
-    request_max_output_tokens: Option<u32>,
-}
-
-pub(super) struct Checked {
-    pub caller: Value,
-    pub wire: String,
-    pub prepared: grimodex_ai::PreparedPostEffectRequest,
-}
-
-pub(super) fn build(
-    args: Value,
-    settings: &AiSettings,
-    frozen: &AiSettings,
-    system: &str,
-    codex: Option<&str>,
-    scene: &str,
-) -> Result<Checked, PostEffectReject> {
-    use grimodex_ai::prepare_post_effect_request;
-    let req: Request = serde_json::from_value(args).map_err(|_| BodyNotAuthorized)?;
-    let [prompt, user] = req.messages;
-    let route = PostEffectAiResolvedRoute::from_settings(frozen);
-    let expected =
-        prepare_post_effect_request(frozen, system, codex, scene).map_err(|_| BodyNotAuthorized)?;
-    if prompt.role != "system"
-        || user.role != "user"
-        || req.provider.is_some_and(|p| p != frozen.provider)
-        || req.model.is_some_and(|m| m != frozen.model)
-        || req.endpoint_id.is_some() && req.endpoint_id != route.endpoint_id
-        || req.api_variant.is_some() && req.api_variant != route.api_variant
-        || req.request_max_output_tokens.is_some()
-            && req.request_max_output_tokens != expected.output_token_limit.value
-    {
-        return Err(BodyNotAuthorized);
-    }
-    // 送信直前に除外した Codex は Main に渡さず、両方の組み立てに使う。
-    let prepared = prepare_post_effect_request(settings, &prompt.content, codex, &user.content)
-        .map_err(|_| BodyNotAuthorized)?;
-    let wire = serde_json::to_string(&prepared.body).map_err(|_| BodyNotAuthorized)?;
-    if prepared.route != expected.route || !matches_body(&wire, expected.body) {
-        return Err(BodyNotAuthorized);
-    }
-    Ok(Checked {
-        caller: req.caller_identity,
-        wire,
-        prepared,
-    })
-}
 
 // 信頼した Native の雛形から key を一度ずつ取り除く。Value 化してからの比較では
 // 同名 key が一つにまとまり、入れ子の重複を検出できない。
@@ -128,6 +61,7 @@ impl<'de> Visitor<'de> for Expected {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grimodex_ai::{prepare_post_effect_request, AiProvider, AiSettings};
     use serde_json::json;
 
     #[test]
@@ -139,35 +73,37 @@ mod tests {
             openrouter_provider_pin: Some("pin".into()),
             ..Default::default()
         };
-        let args = json!({"callerIdentity":{}, "messages":[{"role":"system","content":"system"},{"role":"user","content":"scene"}]});
-        let check = |args, settings: &AiSettings| {
-            build(args, settings, &frozen, "system", Some("codex"), "scene")
+        let body = |settings: &AiSettings| {
+            prepare_post_effect_request(settings, "system", Some("codex"), "scene")
+                .unwrap()
+                .body
         };
-        let checked = check(args.clone(), &frozen).unwrap();
-        let expected = checked.prepared.body;
+        let expected = body(&frozen);
+        let wire = expected.to_string();
+        assert!(matches_body(&wire, expected.clone()));
         for (field, replacement) in [
             ("pin", "other"),
             ("ephemeral", "permanent"),
             ("4096", "1"),
             ("\"type\":\"text\"", "\"type\":\"file\""),
         ] {
-            let changed = checked.wire.replacen(field, replacement, 1);
+            let changed = wire.replacen(field, replacement, 1);
             assert!(!matches_body(&changed, expected.clone()));
         }
-        let mut settings = frozen.clone();
+        let mut settings = frozen;
         settings.openrouter_provider_pin = None;
-        assert!(matches!(
-            check(args.clone(), &settings),
-            Err(BodyNotAuthorized)
+        assert!(!matches_body(
+            &body(&settings).to_string(),
+            expected.clone()
         ));
         for (key, value) in [
             ("model", json!("other")),
             ("requestMaxOutputTokens", json!(1)),
             ("tools", json!([])),
         ] {
-            let mut changed = args.clone();
+            let mut changed = expected.clone();
             changed[key] = value;
-            assert!(matches!(check(changed, &frozen), Err(BodyNotAuthorized)));
+            assert!(!matches_body(&changed.to_string(), expected.clone()));
         }
     }
 
