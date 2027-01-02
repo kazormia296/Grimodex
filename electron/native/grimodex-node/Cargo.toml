@@ -15,8 +15,8 @@ description = "Grimodex native backend for the Electron shell (napi-rs bindings 
 
 [features]
 default = []
-# 1.0 release builds opt in explicitly. Development/beta builds keep the
-# methods exported but return the exact disabled contract without touching disk.
+# Paid builds opt in explicitly. Freeware and development builds keep the
+# methods exported and read saved activations only for the settings thank-you.
 licensing = ["grimodex-license/licensing"]
 # Electron v2 first-run migration only. Release builds enable this explicitly
 # so main can copy legacy Tauri keyring entries into safeStorage. The method is

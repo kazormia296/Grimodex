@@ -1438,7 +1438,6 @@
         "description": "規約ではない、開発者からの言葉"
       },
       "licensingEnabled": "ライセンス機構あり",
-      "licensingDisabled": "ライセンス機構なし（ベータ）",
       "npmPackages": "npm パッケージ",
       "rustCrates": "Rust クレート"
     },
@@ -5909,6 +5908,7 @@
   "license": {
     "writeBlocked": "ライセンスが有効でないため編集できません（閲覧・検索・エクスポートは引き続き利用できます）",
     "settings": {
+      "betaThanks": "Grimodex のベータテストにご協力いただき、ありがとうございました。",
       "statusLabel": "ライセンス状態",
       "status": {
         "trial": "試用中 — 残り {{days}} 日（使った日だけ数えます）",
