@@ -445,15 +445,13 @@ fn clear(db: &Database, project: &str, scope: Scope<'_>) -> Result<()> {
     })
 }
 
-pub(crate) fn clear_codex_context_for_entry(
-    db: &Database,
-    project: &str,
-    entry: &str,
-) -> Result<()> {
+/// 作者の操作で、指定した設定項目の送信文と指紋を作品内の全抽出から消す。
+pub fn clear_codex_context_for_entry(db: &Database, project: &str, entry: &str) -> Result<()> {
     clear(db, project, Scope::Entry(entry))
 }
 
-pub(crate) fn clear_codex_context_for_run(db: &Database, project: &str, run: &str) -> Result<()> {
+/// 作者の操作で、指定した抽出に送った全設定項目の文と指紋を消す。
+pub fn clear_codex_context_for_run(db: &Database, project: &str, run: &str) -> Result<()> {
     clear(db, project, Scope::Run(run))
 }
 

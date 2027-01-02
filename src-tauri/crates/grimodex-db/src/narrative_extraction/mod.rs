@@ -33,6 +33,11 @@ pub use codex_carryover::{
     narrative_extraction_codex_carryover_source, CodexCarryoverSourcePayload,
     CodexCarryoverSourceResult,
 };
+// 作者専用。画面から呼ぶ場合は既定で無効の旗の下に置く。
+pub use codex_context::{
+    clear_codex_context_for_entry as narrative_extraction_clear_codex_context_for_entry,
+    clear_codex_context_for_run as narrative_extraction_clear_codex_context_for_run,
+};
 mod codex_operations;
 mod codex_relation_review;
 mod codex_snapshots;
