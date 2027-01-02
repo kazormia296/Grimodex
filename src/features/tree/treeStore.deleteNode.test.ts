@@ -23,6 +23,10 @@ import {
 } from "vitest";
 import { toast } from "sonner";
 import * as pendingGuard from "@/features/editor/inlineAi/pendingGuard";
+import {
+  _resetPendingSynopsisSavesForTests,
+  schedulePendingSynopsisSave,
+} from "@/features/editor/pendingSynopsisSaves";
 import * as autoSave from "@/hooks/useAutoSave";
 import * as workspace from "@/runtime/workspaceIdentity";
 import i18next from "@/lib/i18n";
@@ -933,6 +937,9 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     } as never);
     const history = useGlobalHistoryStore.getState;
     const tree = useTreeStore.getState;
+    vi.mocked(api.updateNode).mockResolvedValueOnce({
+      title: "改題",
+    } as never);
     await tree().updateNodeTitle(sceneNode.id, "改題");
     await tree().deleteNode(sceneNode.id);
     await history().undo();
@@ -1405,6 +1412,107 @@ describe("保存待ちの入力がある項目の削除", () => {
     expect(vi.mocked(toast.error).mock.calls).toEqual([
       [i18next.t("map.history.draftFlushFailed")],
     ]);
+  });
+
+  it.each(both)(
+    "%s：あらすじと狙いも保存してから削除し、開いている欄の分を保存できない時だけ削除しない",
+    async (kind) => {
+      unsaved.clear();
+      let failing = true;
+      let onScreen = true;
+      const persist = vi.fn(async () => {
+        if (failing) throw new Error("save");
+      });
+      const type = () =>
+        schedulePendingSynopsisSave({
+          key: "tree-synopsis\u0000INNER",
+          owner: Symbol("欄"),
+          value: "あらすじ",
+          persist,
+          isOpen: () => onScreen,
+        });
+      try {
+        type();
+        await expect(remove[kind]()).resolves.toBe(false);
+        expect(api.deleteNode).not.toHaveBeenCalled();
+        expect(vi.mocked(toast.error).mock.calls).toEqual([
+          [i18next.t("tree.errors.deleteFailed")],
+        ]);
+        // 保存できるようになれば、書き終えてから削除する。
+        failing = false;
+        persist.mockClear();
+        vi.mocked(api.deleteNode).mockImplementationOnce(async () => {
+          expect(persist).toHaveBeenCalledOnce();
+          return undefined as never;
+        });
+        await expect(remove[kind]()).resolves.toBe(true);
+
+        // 閉じた欄に残る失敗では止めない。
+        useTreeStore.setState({
+          nodes: [
+            { ...baseNode, id: "A", nodeType: "scene" as const },
+            { ...baseNode, id: "F", nodeType: "folder" as const },
+            {
+              ...baseNode,
+              id: "INNER",
+              parentId: "F",
+              nodeType: "note" as const,
+            },
+          ],
+        });
+        failing = true;
+        onScreen = false;
+        type();
+        await expect(remove[kind]()).resolves.toBe(true);
+        expect(toast.error).toHaveBeenCalledOnce();
+      } finally {
+        _resetPendingSynopsisSavesForTests();
+      }
+    },
+  );
+
+  it("削除のやり直し：開いている欄のあらすじを保存できなければ、削除しない", async () => {
+    vi.mocked(api.createNode).mockImplementation(async (node) => node as never);
+    unsaved.clear();
+    await expect(remove.章()).resolves.toBe(true);
+    const history = useGlobalHistoryStore.getState;
+    await history().undo();
+    vi.mocked(api.deleteNode).mockClear();
+    schedulePendingSynopsisSave({
+      key: "tree-synopsis\u0000INNER",
+      owner: Symbol("欄"),
+      value: "あらすじ",
+      persist: () => Promise.reject(new Error("save")),
+    });
+    try {
+      await history().redo();
+      expect(api.deleteNode).not.toHaveBeenCalled();
+      expect(history().canRedo).toBe(true);
+      expect(vi.mocked(toast.error).mock.calls).toEqual([
+        [i18next.t("map.history.draftFlushFailed")],
+      ]);
+    } finally {
+      _resetPendingSynopsisSavesForTests();
+    }
+  });
+
+  it("閉じた画面の本文を保存できなくても、あらすじは保存してから削除する", async () => {
+    unsaved = new Set(["INNER"]);
+    closed.add("INNER");
+    flush.mockRejectedValue(new Error("save"));
+    const persist = vi.fn().mockResolvedValue(undefined);
+    schedulePendingSynopsisSave({
+      key: "tree-synopsis\u0000INNER",
+      owner: Symbol("欄"),
+      value: "あらすじ",
+      persist,
+    });
+    try {
+      await expect(remove.章()).resolves.toBe(true);
+      expect(persist).toHaveBeenCalledOnce();
+    } finally {
+      _resetPendingSynopsisSavesForTests();
+    }
   });
 
   it("まとめての削除の途中で木から外れた項目に入力が残っていても、残りを削除する", async () => {

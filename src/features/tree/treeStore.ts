@@ -107,6 +107,12 @@ import {
   hasUnsavedOpenEditorForEntity,
   pauseClosedDraftsForEntity,
 } from "@/hooks/useAutoSave";
+import {
+  flushPendingSynopsisSavesForNode,
+  hasPendingSynopsisSaveForNode,
+  hasUnsavedOpenSynopsisForNode,
+  supersedeClosedSynopsisFailures,
+} from "@/features/editor/pendingSynopsisSaves";
 import { acquireExclusiveDocumentMutationLease } from "@/features/editor/document/documentSaveCoordinator";
 import { flushCreateUndoTrash } from "./flushCreateUndoTrash";
 
@@ -1138,10 +1144,21 @@ async function persistChronicleDate(
   });
 }
 
+/** 削除の前に書き終える入力：本文と、あらすじ・狙い。 */
 const pendingTreeSaves = {
-  flushPendingAutoSaves: (id: string) => flushAutoSavesForEntity("tree", id),
+  async flushPendingAutoSaves(id: string) {
+    try {
+      await flushAutoSavesForEntity("tree", id);
+    } finally {
+      await flushPendingSynopsisSavesForNode(id);
+    }
+  },
   hasPendingOrFailedAutoSave: (id: string) =>
-    hasPendingOrFailedAutoSaveForEntity("tree", id),
+    hasPendingOrFailedAutoSaveForEntity("tree", id) ||
+    hasPendingSynopsisSaveForNode(id),
+  hasUnsavedOpenEditor: (id: string) =>
+    hasUnsavedOpenEditorForEntity("tree", id) ||
+    hasUnsavedOpenSynopsisForNode(id),
 };
 
 /**
@@ -1159,7 +1176,7 @@ function saveTextBeforeDelete(
     archived || get().nodes.some((node) => node.id === id);
   // 閉じた画面に残る下書きと、待つ間に木から外れた項目では止めない。
   const hasUnsavedOpenEditor = (id: string) =>
-    exists(id) && hasUnsavedOpenEditorForEntity("tree", id);
+    exists(id) && pendingTreeSaves.hasUnsavedOpenEditor(id);
   const ports = { ...pendingTreeSaves, hasUnsavedOpenEditor };
   const unsaved = pendingTextIds(nodes, ids, ports).filter(
     (id) => !closedDraftsTried || hasUnsavedOpenEditor(id),
@@ -1632,7 +1649,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       );
       return { nodes, scenes: computeScenes(nodes) };
     });
-    if (!useGlobalHistoryStore.getState().isReplaying) {
+    // 行が無ければ何も書けていないので、取り消せる操作として積まない。
+    if (persisted && !useGlobalHistoryStore.getState().isReplaying) {
       useGlobalHistoryStore.getState().push({
         kind: "scenes",
         label: i18next.t("tree.undo.renamed"),
@@ -1809,8 +1827,6 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           }));
       },
       ...pendingTreeSaves,
-      hasUnsavedOpenEditor: (nodeId) =>
-        hasUnsavedOpenEditorForEntity("tree", nodeId),
       hasChangedStickies: (nodeId) =>
         stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
       restorePersisted: async (node, content, snapshot, plannedSortOrder) => {
@@ -1996,6 +2012,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       { synopsis },
       options,
     );
+    if (persisted) supersedeClosedSynopsisFailures(id, "synopsis");
     const forwardReceipt = api.treeWriteReceipt(persisted);
     let synopsisAfterWrite =
       persisted?.synopsis === undefined ? synopsis : persisted.synopsis;
@@ -2011,7 +2028,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           : n,
       ),
     }));
-    if (!useGlobalHistoryStore.getState().isReplaying) {
+    // 行が無ければ何も書けていないので、取り消せる操作として積まない。
+    if (persisted && !useGlobalHistoryStore.getState().isReplaying) {
       useGlobalHistoryStore.getState().push({
         kind: "scenes",
         label: i18next.t("tree.undo.synopsisUpdated"),
@@ -2069,6 +2087,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
   async updateIntent(id, intent) {
     const oldIntent = get().nodes.find((n) => n.id === id)?.intent ?? null;
     const persisted = await api.updateNode(id, { intent });
+    if (persisted) supersedeClosedSynopsisFailures(id, "intent");
     const forwardReceipt = api.treeWriteReceipt(persisted);
     let intentAfterWrite =
       persisted?.intent === undefined ? intent : persisted.intent;
@@ -2084,7 +2103,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           : n,
       ),
     }));
-    if (!useGlobalHistoryStore.getState().isReplaying) {
+    // 行が無ければ何も書けていないので、取り消せる操作として積まない。
+    if (persisted && !useGlobalHistoryStore.getState().isReplaying) {
       useGlobalHistoryStore.getState().push({
         kind: "scenes",
         label: i18next.t("tree.undo.intentUpdated"),

@@ -5,6 +5,8 @@ import {
 
 const DEFAULT_SAVE_DELAY_MS = 1000;
 const MAX_DRAIN_ROUNDS = 50;
+/** 狙いの欄の待ちの鍵の頭。ほかの鍵は、どれもあらすじの欄。 */
+export const INTENT_SAVE_KEY = "custom-inline-synopsis";
 
 export type PendingSynopsisSaveOwner = symbol;
 
@@ -13,6 +15,7 @@ interface PendingSynopsisSave {
   value: string;
   persist: (value: string) => Promise<void>;
   onError?: (error: unknown) => void;
+  isOpen?: () => boolean;
   cancelled: boolean;
 }
 
@@ -50,11 +53,57 @@ function notifyChange(): void {
  * flushes nothing.
  */
 export function hasPendingSynopsisSaveForNode(nodeId: string): boolean {
-  for (const [key, slot] of slotsByKey) {
-    if (key.split("\u0000").at(-1) !== nodeId) continue;
-    if (slot.pending || slot.failed || slot.timer || slot.running) return true;
+  return slotsOfNode(nodeId).some(
+    (slot) => slot.pending || slot.failed || slot.timer || slot.running,
+  );
+}
+
+/** 上と同じ判定を、画面に開いている欄だけで行う。閉じた欄に残る失敗は数えない。 */
+export function hasUnsavedOpenSynopsisForNode(nodeId: string): boolean {
+  return slotsOfNode(nodeId).some((slot) =>
+    [slot.pending, slot.failed?.request, slot.runningRequest].some(
+      (request) => request && (request.isOpen?.() ?? true),
+    ),
+  );
+}
+
+/** 1 つの項目のあらすじと狙いを、どの欄で打った分も書き終える。 */
+export async function flushPendingSynopsisSavesForNode(
+  nodeId: string,
+): Promise<void> {
+  const results = await Promise.allSettled(
+    slotsOfNode(nodeId).map((slot) => flushPendingSynopsisSave(slot.key)),
+  );
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason;
   }
-  return false;
+}
+
+/**
+ * あらすじか狙いに新しい値を書けた時に、閉じた欄に残る前の失敗を捨てる。
+ * 後の書き終えで、その新しい値を古い入力に置き換えないため。
+ */
+export function supersedeClosedSynopsisFailures(
+  nodeId: string,
+  field: "synopsis" | "intent",
+): void {
+  for (const slot of slotsOfNode(nodeId)) {
+    const request = slot.failed?.request;
+    const isIntent = slot.key.split("\u0000")[0] === INTENT_SAVE_KEY;
+    if (!request || isIntent !== (field === "intent")) continue;
+    if (request.isOpen?.() ?? true) continue;
+    draftGeneration++;
+    request.cancelled = true;
+    slot.failed = null;
+    cleanupSlotIfIdle(slot);
+    notifyChange();
+  }
+}
+
+function slotsOfNode(nodeId: string): SynopsisSaveSlot[] {
+  return [...slotsByKey.values()].filter(
+    (slot) => slot.key.split("\u0000").at(-1) === nodeId,
+  );
 }
 
 /** Observes every change of the pending state. Returns the unsubscribe. */
@@ -163,6 +212,8 @@ export function schedulePendingSynopsisSave(options: {
   value: string;
   persist: (value: string) => Promise<void>;
   onError?: (error: unknown) => void;
+  /** 打った欄がまだ画面にあるか。渡さなければ、ある物として扱う。 */
+  isOpen?: () => boolean;
   delayMs?: number;
 }): void {
   const slot = getSlot(options.key);
@@ -176,6 +227,7 @@ export function schedulePendingSynopsisSave(options: {
     value: options.value,
     persist: options.persist,
     onError: options.onError,
+    isOpen: options.isOpen,
     cancelled: false,
   };
   slot.timer = setTimeout(() => {
