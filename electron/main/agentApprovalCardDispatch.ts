@@ -78,11 +78,16 @@ export function buildAgentApprovalCard(
 
       case "stamp_scene_event":
       case "unstamp_scene_event": {
-        const { sceneId, eventId } = modelInput;
+        const { sceneId, eventId, kind } = modelInput;
         const { linkedBefore, refLabels } = facts;
         if (
           !isId(sceneId) ||
           !isId(eventId) ||
+          (tool === "unstamp_scene_event" && kind !== undefined) ||
+          (kind !== undefined &&
+            kind !== "draw" &&
+            kind !== "touch" &&
+            kind !== "unclassified") ||
           typeof linkedBefore !== "boolean"
         )
           return unsupported;
@@ -91,6 +96,7 @@ export function buildAgentApprovalCard(
           sceneId,
           eventId,
           linkedBefore,
+          kind,
           refLabels,
         });
       }

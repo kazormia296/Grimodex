@@ -244,6 +244,9 @@ export function AgentApprovalCardBody({
         <div className="mt-1">
           {named("link.scene", card.scene)}
           {named("link.event", card.event)}
+          {card.kind && (
+            <div className="text-xs">{t(`${KEY}.link.kind.${card.kind}`)}</div>
+          )}
           <div className="mt-1">
             {t(
               `${KEY}.link.${card.toolName === "stamp_scene_event" ? "add" : "remove"}`,

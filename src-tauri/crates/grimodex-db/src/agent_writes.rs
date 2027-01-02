@@ -2013,6 +2013,7 @@ fn scene_event_request_hash(
     payload: &AgentSceneEventPayload,
     link: bool,
     kind: Option<&str>,
+    link_kind: Option<&str>,
 ) -> anyhow::Result<String> {
     let mut normalized = payload.clone();
     normalized.request_id.clear();
@@ -2021,14 +2022,16 @@ fn scene_event_request_hash(
     if let Some(kind) = kind {
         return idempotency_hash("agent_scene_event_set_kind", &(normalized, kind));
     }
-    idempotency_hash(
-        if link {
-            "agent_scene_event_link"
-        } else {
-            "agent_scene_event_unlink"
-        },
-        &normalized,
-    )
+    if link {
+        match link_kind {
+            None | Some("unclassified") => {
+                idempotency_hash("agent_scene_event_link", &normalized)
+            }
+            Some(value) => idempotency_hash("agent_scene_event_link", &(normalized, value)),
+        }
+    } else {
+        idempotency_hash("agent_scene_event_unlink", &normalized)
+    }
 }
 
 fn scene_event_link_batch_request_hash(
@@ -8267,6 +8270,15 @@ pub struct AgentSceneEventPayload {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentSceneEventLinkPayload {
+    #[serde(flatten)]
+    pub link: AgentSceneEventPayload,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentSceneEventSetKindPayload {
     #[serde(flatten)]
     link: AgentSceneEventPayload,
@@ -12568,7 +12580,24 @@ pub fn agent_scene_event_mutate_with_authority_impl(
     link: bool,
     renderer_context: Option<RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
-    write_scene_event(db, payload, link, None, renderer_context)
+    write_scene_event(db, payload, link, None, None, renderer_context)
+}
+
+pub fn agent_scene_event_link_with_authority_impl(
+    db: &Database,
+    payload: AgentSceneEventLinkPayload,
+    renderer_context: Option<RendererCanonicalWriteContext>,
+) -> anyhow::Result<Value> {
+    let link_kind =
+        scene_event_kind(payload.kind.as_deref().unwrap_or("unclassified"))?.to_string();
+    write_scene_event(
+        db,
+        payload.link,
+        true,
+        None,
+        Some(&link_kind),
+        renderer_context,
+    )
 }
 
 pub fn agent_scene_event_set_kind_impl(
@@ -12587,6 +12616,7 @@ pub fn agent_scene_event_set_kind_impl(
         payload.link,
         true,
         Some(scene_event_kind(&payload.kind)?),
+        None,
         Some(context),
     )
 }
@@ -12596,6 +12626,7 @@ fn write_scene_event(
     payload: AgentSceneEventPayload,
     link: bool,
     kind: Option<&str>,
+    link_kind: Option<&str>,
     renderer_context: Option<RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
     anyhow::ensure!(
@@ -12605,7 +12636,7 @@ fn write_scene_event(
     if let Some(context) = renderer_context.as_ref() {
         validate_renderer_chronicle_context(&payload.request_id, context)?;
     }
-    let request_hash = scene_event_request_hash(&payload, link, kind)?;
+    let request_hash = scene_event_request_hash(&payload, link, kind, link_kind)?;
     let undo_id = payload.request_id.clone();
     let event_uid = renderer_context
         .as_ref()
@@ -12613,6 +12644,8 @@ fn write_scene_event(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
     let timestamp = chrono::Utc::now().timestamp_millis();
+    let mut already_linked = false;
+    let mut result_kind = "unclassified".to_string();
 
     db.with_conn(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -12676,6 +12709,12 @@ fn write_scene_event(
                 .optional()?;
             let (existing_token, existing_kind) = existing.unzip();
             let before_kind = existing_kind.as_deref().unwrap_or("unclassified");
+            already_linked = link && existing_token.is_some();
+            result_kind = if already_linked {
+                before_kind.to_string()
+            } else {
+                link_kind.unwrap_or(before_kind).to_string()
+            };
             let before = scene_event_link_snapshot(
                 &payload.scene_id,
                 &payload.event_id,
@@ -12751,8 +12790,13 @@ fn write_scene_event(
                     let token = uuid::Uuid::new_v4().to_string();
                     let inserted = conn.execute(
                         "INSERT INTO scene_events
-                         (scene_id, event_id, incarnation_token) VALUES (?1, ?2, ?3)",
-                        rusqlite::params![payload.scene_id, payload.event_id, token],
+                         (scene_id, event_id, incarnation_token, kind) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![
+                            payload.scene_id,
+                            payload.event_id,
+                            token,
+                            link_kind.unwrap_or("unclassified")
+                        ],
                     )?;
                     anyhow::ensure!(inserted == 1, "scene-event association was not inserted");
                     Some(token)
@@ -12777,7 +12821,11 @@ fn write_scene_event(
                 &payload.event_id,
                 link,
                 after_token.as_deref(),
-                kind.unwrap_or(before_kind),
+                if already_linked && kind.is_none() {
+                    before_kind
+                } else {
+                    kind.or(link_kind).unwrap_or(before_kind)
+                },
                 kind.is_some(),
             )
             .to_string();
@@ -12862,7 +12910,13 @@ fn write_scene_event(
         match result {
             Ok(res) => {
                 grimodex_core::commit_or_rollback(conn)?;
-                Ok(serde_json::to_value(res)?)
+                let mut value = serde_json::to_value(res)?;
+                if link && link_kind.is_some() {
+                    value["alreadyLinked"] = Value::from(already_linked);
+                    value["kind"] = Value::from(result_kind);
+                    value["kindChanged"] = Value::from(false);
+                }
+                Ok(value)
             }
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK");
@@ -13150,7 +13204,7 @@ pub fn agent_scene_event_replay(
         payload.surface.as_deref(),
         &payload.request_id,
         "AGENT_SCENE_EVENT_IDEMPOTENCY_CONFLICT",
-        || scene_event_request_hash(payload, link, None),
+        || scene_event_request_hash(payload, link, None, None),
     )
 }
 
@@ -24028,6 +24082,17 @@ pub(crate) mod tests {
         .expect("scene_link_ids")
     }
 
+    fn scene_link_kind(db: &Database, event_id: &str, scene_id: &str) -> String {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT kind FROM scene_events WHERE event_id = ?1 AND scene_id = ?2",
+                rusqlite::params![event_id, scene_id],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("scene link kind")
+    }
+
     fn scene_link_token(db: &Database, event_id: &str, scene_id: &str) -> Option<String> {
         db.with_conn(|conn| {
             Ok(conn
@@ -27620,19 +27685,20 @@ pub(crate) mod tests {
         let scene_id = insert_scene(&db, &project_id);
         let (event_id, _) = create_event(&db, &project_id, "e", vec![], vec![]);
 
-        let res = agent_scene_event_mutate_impl(
-            &db,
-            scene_payload(&project_id, &scene_id, &event_id),
-            true,
-        )
-        .unwrap();
+        let link = AgentSceneEventLinkPayload {
+            link: scene_payload(&project_id, &scene_id, &event_id),
+            kind: Some("draw".to_string()),
+        };
+        let res = agent_scene_event_link_with_authority_impl(&db, link, None).unwrap();
         let link_journal = res["undoJournalId"].as_str().unwrap().to_string();
         assert_eq!(scene_link_count(&db, &event_id), 1);
+        assert_eq!(scene_link_kind(&db, &event_id, &scene_id), "draw");
 
         agent_undo_journal_impl(&db, undo_payload(&project_id, &link_journal, "undo")).unwrap();
         assert_eq!(scene_link_count(&db, &event_id), 0, "undo link removes");
         agent_undo_journal_impl(&db, undo_payload(&project_id, &link_journal, "redo")).unwrap();
         assert_eq!(scene_link_count(&db, &event_id), 1, "redo link restores");
+        assert_eq!(scene_link_kind(&db, &event_id, &scene_id), "draw");
 
         // Now unlink and round-trip the unlink.
         let res2 = agent_scene_event_mutate_impl(
@@ -27659,6 +27725,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scene_event_link_preserves_existing_kind_and_rejects_unknown_kind() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let scene_id = insert_scene(&db, &project_id);
+        let (event_id, _) = create_event(&db, &project_id, "existing-kind", vec![], vec![]);
+        agent_scene_event_link_with_authority_impl(
+            &db,
+            AgentSceneEventLinkPayload {
+                link: scene_payload(&project_id, &scene_id, &event_id),
+                kind: Some("touch".to_string()),
+            },
+            None,
+        )
+        .expect("seed touch link");
+
+        let mut relink = scene_payload(&project_id, &scene_id, &event_id);
+        relink.request_id = uuid::Uuid::new_v4().to_string();
+        let result = agent_scene_event_link_with_authority_impl(
+            &db,
+            AgentSceneEventLinkPayload {
+                link: relink.clone(),
+                kind: Some("draw".to_string()),
+            },
+            None,
+        )
+        .expect("relink existing association");
+        assert_eq!(result["alreadyLinked"], true);
+        assert_eq!(result["kind"], "touch");
+        assert_eq!(result["kindChanged"], false);
+        assert_eq!(scene_link_kind(&db, &event_id, &scene_id), "touch");
+
+        relink.request_id = uuid::Uuid::new_v4().to_string();
+        assert!(agent_scene_event_link_with_authority_impl(
+            &db,
+            AgentSceneEventLinkPayload {
+                link: relink,
+                kind: Some("unknown".to_string()),
+            },
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
     fn scene_event_stacked_link_unlink_replay_rewrites_incarnation_chain() {
         let db = test_db();
         let project_id = insert_project(&db);
@@ -27671,6 +27781,7 @@ pub(crate) mod tests {
             true,
         )
         .expect("link");
+        assert_eq!(scene_link_kind(&db, &event_id, &scene_id), "unclassified");
         let link_journal = link["undoJournalId"]
             .as_str()
             .expect("link journal")

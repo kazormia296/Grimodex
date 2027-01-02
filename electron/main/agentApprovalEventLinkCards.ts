@@ -10,6 +10,7 @@ export interface AgentApprovalSceneLinkCardFacts {
   readonly sceneId: string;
   readonly eventId: string;
   readonly linkedBefore: boolean;
+  readonly kind?: "draw" | "touch" | "unclassified";
   readonly refLabels: AgentApprovalRefLabels;
 }
 
@@ -39,10 +40,12 @@ export function buildAgentApprovalSceneLinkCard(
   const unsupported = { kind: "refused", reason: "input_unsupported" } as const;
   try {
     const { toolName, sceneId, eventId, linkedBefore, refLabels } = facts;
+    const kind = facts.kind ?? "unclassified";
     if (
       (toolName !== "stamp_scene_event" &&
         toolName !== "unstamp_scene_event") ||
-      typeof linkedBefore !== "boolean"
+      typeof linkedBefore !== "boolean" ||
+      !["draw", "touch", "unclassified"].includes(kind)
     )
       return unsupported;
 
@@ -55,7 +58,7 @@ export function buildAgentApprovalSceneLinkCard(
       return { kind: "refused", reason: "request_too_large" };
     return {
       kind: "card",
-      card: { layout: "scene_link", toolName, scene, event, linkedBefore },
+      card: { layout: "scene_link", toolName, scene, event, linkedBefore, kind },
     };
   } catch {
     return unsupported;

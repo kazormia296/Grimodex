@@ -95,7 +95,7 @@ const MODEL_TOOL_INPUT_SPECS: Readonly<Record<string, AgentToolInputSpec>> = {
     ],
   },
   delete_event: { fields: ["eventId"] },
-  stamp_scene_event: { fields: ["sceneId", "eventId"] },
+  stamp_scene_event: { fields: ["sceneId", "eventId", "kind"] },
   unstamp_scene_event: { fields: ["sceneId", "eventId"] },
   set_event_participants: { fields: ["eventId", "codexEntryIds"] },
   add_event_relation: { fields: ["causeEventId", "effectEventId"] },
@@ -213,7 +213,7 @@ const EFFECTIVE_NATIVE_MUTATION_SPECS: Readonly<
     ],
   },
   delete_event: { fields: ["eventId"] },
-  stamp_scene_event: { fields: ["sceneId", "eventId"] },
+  stamp_scene_event: { fields: ["sceneId", "eventId", "kind"] },
   unstamp_scene_event: { fields: ["sceneId", "eventId"] },
   set_event_participants: {
     fields: ["eventId", "codexEntryIds", "participantRoles"],
