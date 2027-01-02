@@ -2061,7 +2061,16 @@ it("同じ応答で出来事を書いた後の読みは、書いた出来事を�
     type: "tool_use",
     id,
     name: "create_event",
-    input: { title, startTime: 1, startGranularity: "day", kind },
+    // null と、無しの指定の空文字は、省略と同じに扱う。
+    input: {
+      title,
+      startTime: 1,
+      startGranularity: null,
+      endGranularity: null,
+      precision: null,
+      revealSceneId: "",
+      kind,
+    },
   });
   const read = (id: string) => ({
     type: "tool_use",
@@ -2347,7 +2356,11 @@ it.each([
 
 it.each([
   ["create_snippet", "snippets", { title: "断片", content: "内容" }],
-  ["create_codex_entry", "codex_entries", { name: "項目", type: "character" }],
+  [
+    "create_codex_entry",
+    "codex_entries",
+    { name: "項目", type: "character", parentId: "" },
+  ],
 ] as const)(
   "%s：記憶つきの回でも、置いた行を出典にして作り、返答の本文は 1 つの行だけに入る",
   async (name, table, input) => {

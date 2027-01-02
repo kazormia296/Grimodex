@@ -1,5 +1,8 @@
 import { expect, it, vi } from "vitest";
-import { nullInputCases } from "../shared/agentWriteNullInput.testSupport.js";
+import {
+  emptyIdCases,
+  nullInputCases,
+} from "../shared/agentWriteNullInput.testSupport.js";
 import { createMastraWriteToolDefinitions } from "../shared/mastraWriteToolDefinitions.js";
 import type { MastraAgentWriteToolName } from "../shared/mastraAgentTurnWire.js";
 import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
@@ -147,8 +150,8 @@ it("null の表は、引数を検査する道具の省ける欄を全部含む",
   ).toEqual(optional.sort());
 });
 
-it.each(nullInputCases)(
-  "$tool の $field の null の扱い（$input）",
+it.each([...nullInputCases, ...emptyIdCases])(
+  "$tool の $field の null・空文字の扱い（$input）",
   async ({ tool, input, mastra }) => {
     const h = fixture(
       [{ id: "null", name: tool as MastraAgentWriteToolName, input }],

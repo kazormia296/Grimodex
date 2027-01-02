@@ -6,7 +6,7 @@ import {
 import { deleteAuthorityRefusalText } from "@/../electron/shared/agentDeleteRefusalText";
 import {
   agentWriteInputError,
-  eventCreateNullError,
+  legacyWriteOmissionError,
 } from "@/../electron/shared/agentWriteNormalization";
 import i18next from "@/lib/i18n";
 import { countTokens } from "../contextBuilder";
@@ -182,7 +182,7 @@ export async function createEventTool(
   }
   const inputError =
     agentWriteInputError("create_event", params) ??
-    eventCreateNullError(params);
+    legacyWriteOmissionError("create_event", params);
   if (inputError) return fail("create_event", inputError);
   const title = str(params["title"]);
   const precision =

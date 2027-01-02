@@ -81,6 +81,7 @@ import {
 } from "@/../electron/shared/agentToolRequestId";
 import {
   agentWriteInputError,
+  legacyWriteOmissionError,
   normalizeMastraAgentWriteInput,
 } from "@/../electron/shared/agentWriteNormalization";
 import {
@@ -593,7 +594,9 @@ async function createCodexEntryTool(
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const type = String(params["type"] ?? "").trim();
   const name = String(params["name"] ?? "").trim();
-  const inputError = agentWriteInputError("create_codex_entry", params);
+  const inputError =
+    agentWriteInputError("create_codex_entry", params) ??
+    legacyWriteOmissionError("create_codex_entry", params);
   if (inputError) {
     return {
       name: "create_codex_entry",

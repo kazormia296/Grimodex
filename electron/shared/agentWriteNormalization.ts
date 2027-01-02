@@ -62,23 +62,22 @@ export function eventUpdateNullError(
 const EVENT_PRECISION_ERROR = `precision must be one of: ${EVENT_PRECISION_VALUES.join(", ")}`;
 
 /**
- * 従来の loop の、出来事の作成の null の検査。粒度と確度の null は書込みの欄に写らず、
+ * 従来の loop だけの検査。省略と同じ意味の null と空文字は書込みの欄に写らず、
  * 許可の照合に合わないので断る。
  */
-export function eventCreateNullError(
+export function legacyWriteOmissionError(
+  name: "create_codex_entry" | "create_event",
   input: Record<string, unknown>,
 ): string | null {
+  const field = name === "create_event" ? "revealSceneId" : "parentId";
+  if (input[field] === "") return `${field} must not be empty`;
+  if (name !== "create_event") return null;
   if (input.startGranularity === null || input.endGranularity === null)
     return CHRONICLE_EVENT_DATE_REQUIRED;
   return input.precision === null ? EVENT_PRECISION_ERROR : null;
 }
 
 const LOAD_BEARING_VALUES = ["critical", "supporting", "optional"];
-const EVENT_LINK_FIELDS = [
-  "primaryCodexId",
-  "locationCodexId",
-  "revealSceneId",
-] as const;
 const isOneOf = (values: readonly string[], value: unknown) =>
   typeof value === "string" && values.includes(value);
 
@@ -102,11 +101,14 @@ export function agentWriteInputError(
     const field = fields.find((key) => input[key] != null && isBlank(key));
     return field ? `${field} must not be empty` : null;
   };
+  // 空文字を「無し」と読む欄。空白だけの値は、「無し」とも ID とも扱わない。
+  const clearableError = (...fields: string[]) =>
+    blankError(...fields.filter((key) => input[key] !== ""));
   switch (name) {
     case "create_codex_entry":
       return isBlank("type") || isBlank("name")
         ? "type and name are required"
-        : blankError("parentId");
+        : clearableError("parentId");
     case "update_codex_entry":
       return blankError("name");
     case "create_snippet":
@@ -118,7 +120,9 @@ export function agentWriteInputError(
       return blankError("title") ?? loadBearingInputError(input.loadBearing);
     case "create_event": {
       if (isBlank("title")) return "title is required";
-      const idError = blankError(...EVENT_LINK_FIELDS);
+      const idError =
+        blankError("primaryCodexId", "locationCodexId") ??
+        clearableError("revealSceneId");
       if (idError) return idError;
       // 作成で省ける欄の null は、省略と同じに扱う。
       const units = {
@@ -139,9 +143,11 @@ export function agentWriteInputError(
       if (isBlank("eventId")) return "eventId is required";
       const titleError = blankError("title");
       if (titleError) return titleError;
-      // 空文字は結び付けを外す指定。空白だけの値は、外す指定とも ID とも扱わない。
-      const linkError = blankError(
-        ...EVENT_LINK_FIELDS.filter((field) => input[field] !== ""),
+      // 更新の空文字は、結び付けを外す指定。
+      const linkError = clearableError(
+        "primaryCodexId",
+        "locationCodexId",
+        "revealSceneId",
       );
       if (linkError) return linkError;
       const { startTime, startGranularity, endGranularity } = input;

@@ -10,6 +10,7 @@ import { executeTool } from "./toolExecutors";
 import { PROTECTED_TOOLS } from "./toolWriteAuthorization";
 import { canonicalAgentToolInputDigest } from "@/../electron/main/agentToolInputDigest";
 import {
+  emptyIdCases,
   GRANT,
   nullInputCases,
 } from "@/../electron/shared/agentWriteNullInput.testSupport";
@@ -465,8 +466,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it.each(nullInputCases)(
-  "$tool の $field の null の扱い（$input）",
+it.each([...nullInputCases, ...emptyIdCases])(
+  "$tool の $field の null・空文字の扱い（$input）",
   async ({ tool, input, legacy }) => {
     dispatch(tool, async () => {});
     const result = await executeTool(tool, "call", input, grant, context());

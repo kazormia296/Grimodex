@@ -149,6 +149,23 @@ const table: [
   ],
 ];
 
+/** 1 件を指す、省ける欄の空文字の扱い。Native が「無し」と読む欄は、Mastra の回で通す。 */
+export const emptyIdCases = (
+  [
+    ["create_codex_entry", { type: "character", name: "A" }, "parentId", true],
+    ["create_snippet", { title: "A" }, "sceneId", false],
+    ["create_event", { title: "A" }, "primaryCodexId", false],
+    ["create_event", { title: "A" }, "locationCodexId", false],
+    ["create_event", { title: "A" }, "revealSceneId", true],
+  ] as const
+).map(([tool, base, field, none]) => ({
+  tool: tool as string,
+  field: field as string,
+  input: { ...base, [field]: "" } as Record<string, unknown>,
+  mastra: none ? null : `${field} must not be empty`,
+  legacy: `${field} must not be empty` as string | null,
+}));
+
 /** 書込みの道具の、省ける欄の null の扱い。両方の経路の試験が同じ表を使う。 */
 export const nullInputCases = table.flatMap(([tool, base, fields]) =>
   Object.entries(fields).map(([field, [mastra, legacy]]) => ({

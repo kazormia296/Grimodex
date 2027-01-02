@@ -19,7 +19,7 @@ describe("agentWriteInputError", () => {
     ["create_codex_entry", { type: "person" }, "type and name are required"],
     [
       "create_codex_entry",
-      { type: "person", name: "A", parentId: "" },
+      { type: "person", name: "A", parentId: " " },
       "parentId must not be empty",
     ],
     ["update_codex_entry", { id: "c", name: " " }, "name must not be empty"],
@@ -124,6 +124,9 @@ describe("agentWriteInputError", () => {
         precision: null,
       },
     ],
+    // 作成の空文字は、無しの指定。
+    ["create_codex_entry", { type: "person", name: "A", parentId: "" }],
+    ["create_event", { ...event, revealSceneId: "" }],
     // 更新の空文字は、結び付けを外す指定。
     [
       "update_event",

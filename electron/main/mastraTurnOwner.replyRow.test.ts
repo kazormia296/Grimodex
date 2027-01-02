@@ -132,10 +132,10 @@ describe("出典に使う返答の行の用意", () => {
     expect(questions).toEqual([]);
   });
 
-  it("空の親の ID は行の用意も許可の照合もせずに断り、欄を外した作成は通る", async () => {
+  it("空白だけの親の ID は行の用意も許可の照合もせずに断り、欄を外した作成は通る", async () => {
     const good = entry("good");
     const { h, native, asked, answer, questions } = harness([
-      { ...good, id: "bad", input: { ...good.input, parentId: "" } },
+      { ...good, id: "bad", input: { ...good.input, parentId: " " } },
       good,
     ]);
     const running = h.run();
