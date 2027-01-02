@@ -20,17 +20,17 @@
 
 基点で確かめた記号と、決める形。「確か」は基点の記号で存在と役割を確かめたもの。「未了」は次の RE で読み直して確かめる。
 
-| 番号 | 継ぎ目               | 今の形（基点で確かめた記号）                                                                                                                                  | 決める形（案）                                                                         | 作る RE                                      |
-| ---- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------- |
-| S1   | 途中経過の読み       | Native の `agent_run_read_resume_state`（`electron/native/grimodex-node/src/agent_runs.rs`）。Mastra の行の扱いは未了                                         | 段の参照・未完の段・起点・台帳を返す。計数は D4 の決めた形で                           | RE-2a                                        |
-| S2   | 続けられるかの語     | `agentRunInterrupted.ts` の続けられない語。Mastra だけの語は作らない方針                                                                                      | 今の語を使う。Mastra 専用の語は作らない                                                | RE-5・RE-6                                   |
-| S3   | claim を許す値       | `agent_runs.rs` の `ResumeRoutes::allows`。製品では `Released` のみで、テスト用の `SyntheticMemoryRun` だけが Mastra を通す。製品の Mastra claim は閉じている | Main の閉じた値を、開始と claim に渡す                                                 | RE-2b                                        |
-| S4   | 引き継ぎ             | `agentRunRecorder.ts` の `adoptResume`。旗 M でない回の起点を前提にする形（計画の記述。基点で確かめ直す）                                                     | 旗 M の回の引き継ぎを別に置く                                                          | RE-6                                         |
-| S5   | 操作 ID と `turn_id` | `agentRunRecorder.ts` の `operationKey`（送信者と操作 ID の組で回を引く）                                                                                     | 新しい操作 ID から同じ回を引く。段は元の `turn_id` のまま                              | RE-6・RE-8                                   |
-| S6   | claim の時点         | Native の `agentRunClaim` を Recorder が呼ぶ（`agentRunRecorder.ts`）。画面が結果を受けてから合図する形は計画の記述                                           | 開始の通信の中で Main が claim する。画面へ本文を返さない                              | RE-6・RE-10                                  |
-| S7   | 承認待ちでの段の読み | `mastra_steps.rs` の読みの条件。承認待ちの状態も含む形に見えるが、計画の記述（実行中だけ）と合わない。RE-2a の前に読み直して確かめる                          | 持ち主は承認待ちでも読める。埋めるのは実行中へ戻った後                                 | RE-2a（読み）・RE-2b（claim の持ち主に限る） |
-| S8   | 承認の出し直しの入力 | `agentRunResumePendingApproval.ts` の `readResumeApproval`                                                                                                    | 元の応答の ID・呼び出し ID・台帳の行・承認の行                                         | RE-11                                        |
-| S9   | 版と非公開の判定     | `agentRunResumeNow.ts` の版の扱い。判定は A3 側に 1 か所                                                                                                      | 判定は 1 か所（A3）。Mastra は結果（同じ・変わった・非公開・確かめきれない）だけを使う | RE-10                                        |
+| 番号 | 継ぎ目               | 今の形（基点で確かめた記号）                                                                                                                                       | 決める形（案）                                                                         | 作る RE                                      |
+| ---- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- | -------------------------------------------- |
+| S1   | 途中経過の読み       | Native の `agent_run_read_resume_state`（`electron/native/grimodex-node/src/agent_runs.rs`）。Mastra の行の扱いは未了                                              | 段の参照・未完の段・起点・台帳を返す。計数は D4 の決めた形で                           | RE-2a                                        |
+| S2   | 続けられるかの語     | `agentRunInterrupted.ts` の続けられない語。Mastra だけの語は作らない方針                                                                                           | 今の語を使う。Mastra 専用の語は作らない                                                | RE-5・RE-6                                   |
+| S3   | claim を許す値       | `agent_runs.rs` の `ResumeRoutes::allows`。製品では `Released` のみで、テスト用の `SyntheticMemoryRun` だけが Mastra を通す。製品の Mastra claim は閉じている      | Main の閉じた値を、開始と claim に渡す                                                 | RE-2b                                        |
+| S4   | 引き継ぎ             | `agentRunRecorder.ts` の `adoptResume`。旗 M でない回の起点を前提にする形（計画の記述。基点で確かめ直す）                                                          | 旗 M の回の引き継ぎを別に置く                                                          | RE-6                                         |
+| S5   | 操作 ID と `turn_id` | `agentRunRecorder.ts` の `operationKey`（送信者と操作 ID の組で回を引く）                                                                                          | 新しい操作 ID から同じ回を引く。段は元の `turn_id` のまま                              | RE-6・RE-8                                   |
+| S6   | claim の時点         | Native の `agentRunClaim` を Recorder が呼ぶ（`agentRunRecorder.ts`）。画面が結果を受けてから合図する形は計画の記述                                                | 開始の通信の中で Main が claim する。画面へ本文を返さない                              | RE-6・RE-10                                  |
+| S7   | 承認待ちでの段の読み | `mastra_steps.rs` の読み（`require_scope`）は実行中だけ（`running`）。承認待ちを含む状態は、書き込みの記録（`record_written_message`）の条件だけ。計画の記述どおり | 持ち主は承認待ちでも読める。埋めるのは実行中へ戻った後                                 | RE-2a（読み）・RE-2b（claim の持ち主に限る） |
+| S8   | 承認の出し直しの入力 | `agentRunResumePendingApproval.ts` の `readResumeApproval`                                                                                                         | 元の応答の ID・呼び出し ID・台帳の行・承認の行                                         | RE-11                                        |
+| S9   | 版と非公開の判定     | `agentRunResumeNow.ts` の版の扱い。判定は A3 側に 1 か所                                                                                                           | 判定は 1 か所（A3）。Mastra は結果（同じ・変わった・非公開・確かめきれない）だけを使う | RE-10                                        |
 
 ## 3. 今の決まりと、RE-1 から新しく保存する物
 
@@ -89,5 +89,5 @@
 
 ## 7. 未了
 
-- S1・S2・S4・S6・S7・S9 は、記号の存在だけを確かめた。本文は RE-2a 以降で読む。S7 は計画の記述と合わないため、RE-2a の前に読む。
+- S1・S2・S4・S6・S9 は、記号の存在だけを確かめた。本文は RE-2a 以降で読む。S7 は基点の本文で確かめ、計画の記述どおりだった。
 - 行番号は基点で動いた。計画の行番号は使わない。
