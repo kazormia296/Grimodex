@@ -171,12 +171,23 @@ impl Backend {
         };
         let key = key.map(wire::key).transpose().map_err(rejection)?;
         if let Some(key) = &key {
-            self.state
+            if let Err(error) = self
+                .state
                 .post_effect_dispatch
                 .registry
                 .wait_for_failure_turn(&owner, key, phase, &message)
                 .await
-                .map_err(rejection)?;
+            {
+                // 待ちの失敗も記録の失敗と同じく回収の判定に通す。通さないと、DB の一時失敗で後ろの場面が止まる。
+                let key = key.clone();
+                return self
+                    .dispatch_task(move |state| {
+                        let result: Result<(), Reject> = Err(error);
+                        state.post_effect_dispatch.check(&owner, &key, &result);
+                        result
+                    })
+                    .await;
+            }
         }
         self.dispatch_task(move |state| {
             let supervisor = &state.post_effect_dispatch;
