@@ -4,7 +4,7 @@ import { runKouetsuIntentDrift } from "./kouetsuIntentDriftRun.js";
 import { parseKouetsuReply } from "./kouetsuSceneResult.js";
 
 describe("parseKouetsuReply: intent_drift", () => {
-  it("見出しだけの所見と本文を指す所見を入力順で残す", () => {
+  it("見出しだけの所見と本文を指す所見を入力順で保つ", () => {
     const findings = [
       { title: "動機" },
       {

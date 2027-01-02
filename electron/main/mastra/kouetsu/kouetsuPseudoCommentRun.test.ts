@@ -15,7 +15,7 @@ describe("parseKouetsuReply: pseudo_comment", () => {
     expect(parseKouetsuReply("pseudo_comment", raw)).toEqual({ comments });
   });
 
-  it("本文の位置を示す欄の型が違ってもコメントは残し、欠けた内容は空文字にする", () => {
+  it("本文の位置を示す欄の型が違ってもコメントは保ち、欠けた内容は空文字にする", () => {
     const comments = [{ content: "次は？", found_text: 1 }, { content: null }];
     expect(
       parseKouetsuReply("pseudo_comment", JSON.stringify({ comments })),
