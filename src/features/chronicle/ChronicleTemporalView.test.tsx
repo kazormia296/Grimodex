@@ -9,6 +9,8 @@ import { buildSceneEventRow } from "./sceneEventAdapter";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { ChronicleTemporalInputsV1 } from "@/lib/chronicleTemporalInputs";
 import { MAIN_LINE_REFS, scopeDefaultAxes } from "@/lib/sceneScopeDefault";
+import jaLocale from "@/locales/ja.json";
+import enLocale from "@/locales/en.json";
 
 function event(
   id: string,
@@ -41,6 +43,8 @@ function event(
   };
 }
 
+const calendar = { daysPerYear: 365, startYear: 1, seasonBoundaries: [] };
+
 const events = [
   event("before", "前の出来事", "c1"),
   event("after", "後の出来事", "c1"),
@@ -72,6 +76,19 @@ const layout: ChronicleTemporalLayoutResult = {
 };
 
 describe("ChronicleTemporalView", () => {
+  it("keeps the new temporal labels aligned across locales", () => {
+    const keys = [
+      "temporalBorrowed",
+      "temporalConflict",
+      "temporalConflictMark",
+      "temporalDrawGroup",
+    ] as const;
+    for (const key of keys) {
+      expect(jaLocale.chronicle[key]).toBeTruthy();
+      expect(enLocale.chronicle[key]).toBeTruthy();
+    }
+  });
+
   it("labels only app-provisional dates in the temporal event", () => {
     const { getByText, getByTestId } = render(
       <ChronicleTemporalView
@@ -90,6 +107,110 @@ describe("ChronicleTemporalView", () => {
     expect(getByTestId("temporal-node-after").textContent).not.toContain(
       "アプリが仮に入れた日付",
     );
+  });
+
+  it("shows borrowed spans with calendar dates without changing inputs", () => {
+    const row = event("borrowed", "借り手", null);
+    const span = { start: 1440, end: 4320 };
+    const source = {
+      ...layout,
+      sections: [
+        {
+          ...layout.sections[0],
+          id: "borrowed",
+          borrowedSpan: span,
+        },
+      ],
+      storageEventIds: [],
+    };
+    const snapshot = structuredClone({ row, source });
+    const { getByTestId } = render(
+      <ChronicleTemporalView
+        events={[row]}
+        layout={source}
+        calendar={calendar}
+        lanes={[]}
+        selectedEventId={null}
+        onSelectEvent={vi.fn()}
+      />,
+    );
+    expect(getByTestId("temporal-node-borrowed").textContent).toContain(
+      "借りた期間 1年第2日–1年第3日",
+    );
+    expect(getByTestId("temporal-node-borrowed").textContent).not.toContain(
+      "1440",
+    );
+    expect({ row, source }).toEqual(snapshot);
+  });
+
+  it("shows both titled sides of a draw-time conflict", () => {
+    const scene = { ...event("scene:scene-a", "場面の題名", null) };
+    const conflictLayout: ChronicleTemporalLayoutResult = {
+      sections: [
+        { ...layout.sections[0], id: "event:before" },
+        { ...layout.sections[0], id: "scene:scene-a", kind: "scene" },
+      ],
+      storageEventIds: [],
+      disagreements: [],
+      drawConflicts: [
+        {
+          eventId: "before",
+          left: { id: "event:before", span: { start: 1440, end: 2880 } },
+          right: { id: "scene:scene-a", span: { start: 4320, end: 5760 } },
+        },
+      ],
+    };
+    const { getByTestId } = render(
+      <ChronicleTemporalView
+        events={[events[0], scene]}
+        layout={conflictLayout}
+        calendar={calendar}
+        lanes={[]}
+        selectedEventId={null}
+        onSelectEvent={vi.fn()}
+      />,
+    );
+    expect(
+      getByTestId("temporal-conflict-0-event:before").textContent,
+    ).toContain("前の出来事");
+    expect(
+      getByTestId("temporal-conflict-0-scene:scene-a").textContent,
+    ).toContain("場面：場面の題名");
+    expect(
+      getByTestId("temporal-conflict-0-event:before").textContent,
+    ).toContain("1年第2日–1年第2日");
+    expect(
+      getByTestId("temporal-conflict-0-scene:scene-a").textContent,
+    ).toContain("1年第4日–1年第4日");
+  });
+
+  it("marks only sections with draw containment reasons as one group", () => {
+    const { getByTestId } = render(
+      <ChronicleTemporalView
+        events={events}
+        layout={{
+          ...layout,
+          sections: [
+            {
+              ...layout.sections[0],
+              reasons: [
+                { kind: "間に起きる", id: "during:event:before:scene:s" },
+              ],
+            },
+            { ...layout.sections[1], reasons: [] },
+          ],
+        }}
+        lanes={[]}
+        selectedEventId={null}
+        onSelectEvent={vi.fn()}
+      />,
+    );
+    expect(
+      getByTestId("temporal-node-before").getAttribute("data-draw-group"),
+    ).toBeTruthy();
+    expect(
+      getByTestId("temporal-node-after").hasAttribute("data-draw-group"),
+    ).toBe(false);
   });
 
   it("stacks events sharing a stage within their existing character lane", () => {
