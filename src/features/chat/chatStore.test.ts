@@ -108,6 +108,20 @@ import {
 } from "@/features/timelapse/genesisBarrier";
 
 const agentRun = vi.hoisted(() => ({ enabled: false }));
+// Mastra の回を作るのは、各試験が明示的に有効にした時だけにする。既定では従来の経路で送る
+// （製品の門は閉じていて、Main の拒否は従来の経路へ回る）。
+const mastraTurnEngine = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@/application/chat/chatTurnMastraEngine", async (original) => {
+  const actual =
+    await original<typeof import("@/application/chat/chatTurnMastraEngine")>();
+  return {
+    ...actual,
+    createMastraTurnAttempt: (
+      ...args: Parameters<typeof actual.createMastraTurnAttempt>
+    ) =>
+      mastraTurnEngine.enabled ? actual.createMastraTurnAttempt(...args) : null,
+  };
+});
 vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
   get AGENT_RUN_NOTIFY_ENABLED() {
     return agentRun.enabled;
@@ -5273,6 +5287,10 @@ describe("useChatStore", () => {
 
   describe("sendMessage", () => {
     it("keeps legacy authority while the first Mastra turn waits for scene writes", async () => {
+      mastraTurnEngine.enabled = true;
+      onTestFinished(() => {
+        mastraTurnEngine.enabled = false;
+      });
       let releaseSceneWrite!: () => void;
       let resolveWaitStarted!: () => void;
       let catchCalls = 0;
@@ -5321,6 +5339,10 @@ describe("useChatStore", () => {
     });
 
     it("releases a Mastra attempt stopped after the scene flush but before engine start", async () => {
+      mastraTurnEngine.enabled = true;
+      onTestFinished(() => {
+        mastraTurnEngine.enabled = false;
+      });
       const sceneWrites = await import("@/features/tree/pendingSceneWrites");
       const flush = vi.spyOn(sceneWrites, "awaitPendingSceneContentWrite");
       const getProject = () =>
@@ -5375,6 +5397,10 @@ describe("useChatStore", () => {
     ] as const)(
       "handles %s for an accepted Mastra turn after view and model changes",
       async (cause) => {
+        mastraTurnEngine.enabled = true;
+        onTestFinished(() => {
+          mastraTurnEngine.enabled = false;
+        });
         const transport = await import("@/lib/mastraAgentTurn");
         const { useLicenseStore } = await import("@/features/license/store");
         const previousLicense = useLicenseStore.getState();
