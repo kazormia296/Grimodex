@@ -295,7 +295,9 @@
     "done": "完了",
     "more": "他 {{count}} 件",
     "unitScenes": "シーン",
-    "unitCodex": "Codex"
+    "unitCodex": "Codex",
+    "unreadableScenes": "本文を読み取れないため、次の場面は確認していません：{{scenes}}",
+    "unreadableScene": "この場面の本文を読み取れないため、確認できません"
   },
   "mobileWorkspace": {
     "navigation": {

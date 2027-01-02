@@ -192,6 +192,84 @@ describe("本文中のビート", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(useForeshadowStore.getState().auditResults.chapter).toEqual([]);
   });
+
+  describe("旧形式の HTML の本文", () => {
+    const broken = '<div data-type="scene-beat">構成メモ<p>壊れた本文</p>';
+    const scene = (id: string, title: string, sortOrder: string) => ({
+      id,
+      parentId: "chapter",
+      nodeType: "scene" as const,
+      title,
+      sortOrder,
+    });
+    const unreadable = () =>
+      useForeshadowStore.getState().auditUnreadableScenes.chapter;
+
+    beforeEach(() => {
+      useTreeStore.setState({
+        nodes: [
+          scene("scene", "場面名", "a"),
+          scene("broken", "壊れた場面名", "b"),
+        ] as never,
+      });
+    });
+
+    it("ビートを渡さず、本文だけを渡す", async () => {
+      h.bodies.mockResolvedValue(
+        new Map([
+          [
+            "scene",
+            '<p>前の文</p><div class="scene-beat" data-type="scene-beat">構成メモ</div><p>後の文</p>',
+          ],
+        ]),
+      );
+      await audit();
+      expect(prompt()).toContain("前の文\n後の文");
+      expect(prompt()).not.toContain("構成メモ");
+      expect(h.mentioned.mock.calls[0][0]).not.toContain("構成メモ");
+      expect(unreadable()).toEqual([]);
+    });
+
+    it("読み取れない場面だけを渡さず、0 件でも名前を残し、直した後の監査で消す", async () => {
+      h.bodies.mockResolvedValue(
+        new Map([
+          ["scene", "<p>読める本文</p>"],
+          ["broken", broken],
+        ]),
+      );
+      await audit();
+      expect(prompt()).toContain("読める本文");
+      for (const text of ["構成メモ", "壊れた本文", "壊れた場面名", "broken"])
+        expect(prompt()).not.toContain(text);
+      expect(unreadable()).toEqual(["壊れた場面名"]);
+      expect(toast.error).not.toHaveBeenCalled();
+
+      h.bodies.mockResolvedValue(new Map([["broken", "<p>直した本文</p>"]]));
+      await audit();
+      expect(unreadable()).toEqual([]);
+    });
+
+    it("全部の場面を読み取れなければ送らず、名前だけを残す", async () => {
+      h.bodies.mockResolvedValue(
+        new Map([
+          ["scene", broken],
+          ["broken", broken],
+        ]),
+      );
+      await audit();
+      expect(h.send).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(unreadable()).toEqual(["場面名", "壊れた場面名"]);
+    });
+
+    it("本文の読み込みの失敗は、読み取れない場面にしない", async () => {
+      h.bodies.mockRejectedValue(new Error("read failed"));
+      await audit();
+      expect(h.send).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledOnce();
+      expect(unreadable()).toBeUndefined();
+    });
+  });
 });
 
 it("判定を読めなければ送らず、監査の失敗を通知して実行中の印を外す", async () => {

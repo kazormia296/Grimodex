@@ -13,7 +13,7 @@ interface ParsedTag {
   loose: boolean;
 }
 
-function readTag(html: string, at: number): ParsedTag | null {
+export function readTag(html: string, at: number): ParsedTag | null {
   if (html[at] !== "<") return null;
   let i = at + 1;
   const closing = html[i] === "/";
