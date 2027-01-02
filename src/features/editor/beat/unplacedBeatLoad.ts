@@ -395,7 +395,7 @@ export function prepareBeatCollation(
   if (!hasUnsavedBeatEdits(sceneId) || isBeatDiscardAllowed(sceneId)) {
     return stale ? () => {} : null;
   }
-  // 同じ場面の別の画面が未保存なら、手元の列はその画面の本文と組になっている。
+  // 同じ場面を別の画面が未保存で持つなら、手元の列はそちらの本文と同じ組である。
   if (useEditorSessionStore.getState().isDocumentDirty(key)) return () => {};
   const held = draft?.base.beats;
   if (
@@ -487,8 +487,8 @@ function pairBeatsWithBody(
         source,
       );
     };
-    // 番号を替えると欄が作り直されるので、変換中なら、確定した字が置き場に入ってから替える。
-    // その時は読込みが終わっていることがあるので、編集と同じに知らせて、未保存の印を付ける。
+    // 番号を替えると欄が作り直される。変換の途中なら、確定した字を置き場へ入れてから替える。
+    // 読込みが先に終わっている場合があるため、編集と同じく知らせ、未保存の印を付ける。
     const waiting = composing.get(sceneId)?.waiting;
     if (waiting) waiting.add(() => separate());
     else separate("load");

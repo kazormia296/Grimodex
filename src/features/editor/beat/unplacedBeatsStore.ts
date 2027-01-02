@@ -127,7 +127,7 @@ export function allowBeatDiscard(sceneId: string): void {
   });
 }
 
-/** 全部の画面を保存せずに閉じる時。画面が開いたままになることがあるので、列は次の読込みで置き換える。 */
+/** すべての画面を保存せずに閉じる時の扱い。閉じたまま残る画面があり、列は次の読込みで差し替える。 */
 export function allowAllBeatDiscards(): void {
   const { sceneBeats } = useUnplacedBeatsStore.getState();
   for (const sceneId of Object.keys(sceneBeats)) allowBeatDiscard(sceneId);

@@ -2668,7 +2668,7 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
   );
 
   it.each(["成功", "失敗"] as const)(
-    "保存の途中に閉じ、同じ場面を開き直して列を動かしても、本文へ置いた字を列へ戻す（保存の%s）",
+    "保存の途中に閉じ、列を動かしてから同じ場面を開き直しても、本文へ置いた字を列へ戻す（保存の%s）",
     async (result) => {
       const change = edit("打ったビート");
       const view = render(pane(mode));
@@ -2705,6 +2705,9 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
       await flush().catch(() => undefined);
       expect(placedInDb().map(([id]) => id)).not.toContain(target.id);
       expect(current().map(({ id }) => id)).toContain(target.id);
+      expect(
+        textOf(current().find(({ id }) => id === kept.id) as UnplacedBeat),
+      ).toBe("changed");
       expect(beatsInDb()).toEqual(current());
     },
   );

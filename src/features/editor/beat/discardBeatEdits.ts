@@ -81,7 +81,7 @@ async function discardAfterSave(
   resolveRetiringEditorSave(key, instanceId);
   // 別の画面が未保存の間は捨てない。
   if (isShared()) return;
-  if (!onlyAdded()) return restoreMissingBeats(sceneId, closed.rows);
+  if (!onlyAdded()) return restoreMissingBeats(sceneId, closed.rows, isShared);
   // 結果が決まった後に列を読み直す。書けた時は書いた列（基点）に、失敗した時は DB の列に揃える。
   // 閉じた後に足した行は残し、捨てる編集（閉じた画面の本文から列へ戻すはずの字）だけを外す。
   if (getUnplacedBeatBasis(sceneId) !== closed.basis) {
@@ -102,8 +102,11 @@ async function discardAfterSave(
 async function restoreMissingBeats(
   sceneId: string,
   closedRows: readonly { id: string }[],
+  isShared: () => boolean,
 ): Promise<void> {
   const { unplacedBeatsDoc } = await loadSceneFull(sceneId);
+  // 読んでいる間に別の画面が未保存になったら、戻さない。
+  if (isShared()) return;
   const saved = JSON.parse(unplacedBeatsDoc) as unknown;
   if (!Array.isArray(saved)) return;
   const current = useUnplacedBeatsStore.getState().sceneBeats[sceneId] ?? [];
