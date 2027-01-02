@@ -658,7 +658,8 @@ describe("Mastra turn wiring", () => {
   );
 
   it.each([
-    ["length", true, false],
+    ["length", true, true],
+    ["content_filter", false, false],
     ["max_tokens", true, true],
     ["end_turn", false, false],
     [undefined, false, false],

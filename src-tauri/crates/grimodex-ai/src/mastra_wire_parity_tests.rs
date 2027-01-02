@@ -734,7 +734,9 @@ async fn responses_replays_all_reasoning_in_parallel_call_order() -> anyhow::Res
                 } => {
                     thinking.push(json!({"thinking":content, "signature":signature}));
                 }
-                ResponseBlock::ToolUse { id, name, input } => {
+                ResponseBlock::ToolUse {
+                    id, name, input, ..
+                } => {
                     tools.push(json!({"id":id, "name":name, "input":input}));
                 }
                 _ => panic!("unexpected block"),

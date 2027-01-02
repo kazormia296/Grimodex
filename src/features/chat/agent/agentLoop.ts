@@ -3,6 +3,7 @@ import {
   createFigureTurn,
   createPageTurn,
 } from "../../../../electron/shared/chatDisplayTurn";
+import { TOOL_INPUT_NOT_OBJECT_MESSAGE } from "../../../../electron/shared/agentToolFailure";
 import { SHOW_FIGURE } from "../../../../electron/shared/chatFigureTool";
 import { SHOW_PAGE } from "../../../../electron/shared/chatPageTool";
 import { classifyStreamEnd } from "../../../../electron/shared/chatStreamEnd";
@@ -148,22 +149,8 @@ function extractThinkingBlocks(blocks: ResponseBlock[]): ThinkingBlock[] {
     .map((b) => ({ thinking: b.content, signature: b.signature }));
 }
 
-function extractToolUses(blocks: ResponseBlock[]): Array<{
-  type: "tool_use";
-  id: string;
-  name: string;
-  input: Record<string, unknown>;
-}> {
-  return blocks.filter(
-    (
-      b,
-    ): b is {
-      type: "tool_use";
-      id: string;
-      name: string;
-      input: Record<string, unknown>;
-    } => b.type === "tool_use",
-  );
+function extractToolUses(blocks: ResponseBlock[]) {
+  return blocks.filter((b) => b.type === "tool_use");
 }
 
 export async function runAgentLoop(
@@ -336,8 +323,12 @@ export async function runAgentLoop(
       // 宣言ゲート: このターンで宣言していないツールは実行しない。skip すると
       // tool_use に対応する tool_result が欠落し次ターンの API が壊れるため、
       // error tool_result を返してペアリングを保つ（security review F-2）。
-      if (!declaredToolNames.has(tu.name)) {
-        const msg = `Tool not available this turn: ${tu.name}`;
+      // 引数を読めなかった呼び出しも、空の引数では実行せずに同じ形で断る。
+      const declared = declaredToolNames.has(tu.name);
+      if (!declared || tu.inputUnreadable) {
+        const msg = declared
+          ? TOOL_INPUT_NOT_OBJECT_MESSAGE
+          : `Tool not available this turn: ${tu.name}`;
         const rejected: ToolResult = {
           toolCallId: tu.id,
           name: tu.name,

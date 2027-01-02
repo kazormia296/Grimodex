@@ -827,9 +827,7 @@ export function createMastraTurnAttempt(
           result,
           memorySaved: outcome.memorySaved,
           response: outcome.response,
-          // Preserve the existing eligibility for the Continue action.
-          outputTruncatedForContinuation:
-            outcome.response.stopReason === "max_tokens",
+          outputTruncatedForContinuation: result.outputTruncated,
         };
       } catch (error) {
         if (!startInvoked) {

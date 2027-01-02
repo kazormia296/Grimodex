@@ -588,16 +588,17 @@ function parseBlock(
     case "tool_use": {
       if (typeof value.id !== "string" || typeof value.name !== "string")
         throw invalidResponse("malformed tool_use block");
-      const input = isRecord(value.input) ? value.input : {};
+      const unreadable = value.inputUnreadable === true;
+      const input = isRecord(value.input) && !unreadable ? value.input : {};
       // 図の形式エラーは道具の検査で返し、会話を続ける。
       if (
         input !== value.input &&
         value.name !== SHOW_FIGURE &&
         value.name !== SHOW_PAGE
       ) {
-        if (!onMalformedInput)
-          throw invalidResponse("malformed tool_use block");
-        onMalformedInput();
+        if (onMalformedInput) onMalformedInput();
+        // 渡さない呼び手は道具を実行しない。1 往復の枠は元の応答を返し、画面の loop が印を見て断る。
+        else if (!unreadable) throw invalidResponse("malformed tool_use block");
       }
       return {
         type: "tool_use",
@@ -668,6 +669,7 @@ function parseGrant(value: unknown): AgentWireCapabilityGrant {
 /**
  * 注入された send の戻り値を検証して、既知の field だけを持つ値にする。
  * `onMalformedToolInput` を渡した呼び手だけ、object でない道具の引数を `{}` で受ける。
+ * Native が読めなかった印を付けた引数は、どの呼び手でも `{}` で受ける。
  */
 export function parseWireResponse(
   value: unknown,
@@ -930,7 +932,7 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   /** turn 内で tool adapter・段照合・記憶の保存と共有する SDK ID → 元 ID。 */
   readonly providerIdsBySdkId?: Map<string, string>;
   /**
-   * 今の応答のうち、引数が object でない呼出しの SDK ID。渡した回は、その呼出しを `{}` で受けて続ける。
+   * 今の応答のうち、引数が object でない・読めなかった呼出しの SDK ID。渡した回は、その呼出しを `{}` で受けて続ける。
    * 道具の側は、この集合にある呼出しを実行しない。
    */
   readonly malformedToolCalls?: Set<string>;

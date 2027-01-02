@@ -684,19 +684,23 @@ function hasReadableBlocks(response: AgentWireResponse | null): boolean {
 }
 
 /**
- * 解釈の前の応答の道具の呼出し。引数が object でない物は、adapter と同じく `{}` で記録し、実行しない。
+ * 解釈の前の応答の道具の呼出し。引数が object でない・読めなかった物は、adapter と同じく `{}` で記録し、実行しない。
  */
 function responseToolUses(response: AgentWireResponse) {
   return response.blocks.flatMap((block) => {
     if (block.type !== "tool_use") return [];
     const input: unknown = block.input;
     const valid =
-      typeof input === "object" && input !== null && !Array.isArray(input);
+      !block.inputUnreadable &&
+      typeof input === "object" &&
+      input !== null &&
+      !Array.isArray(input);
     return [
       {
         id: block.id,
         name: block.name,
         input: valid ? block.input : {},
+        inputUnreadable: block.inputUnreadable,
         valid,
       },
     ];
@@ -1805,10 +1809,11 @@ export function createMastraTurnOwner(
             executionId: args.auditContext.executionId,
             chatMessageId: turn.chatMessageId,
             model: args.model ?? turn.recordingStarted.modelId,
-            toolUses: toolUses.map(({ id, name, input }) => ({
+            toolUses: toolUses.map(({ id, name, input, inputUnreadable }) => ({
               id,
               name,
               input,
+              inputUnreadable,
             })),
           });
           if (result !== "recorded") turn.recordingRefused = true;

@@ -427,6 +427,40 @@ it("宣言外の登録済み道具は実行せず、次の送信に断りを載�
   expect(result.status).toBe("completed");
 });
 
+it("引数を読めない呼び出しの道具は実行せず、断りを載せて続ける", async () => {
+  const f = fixture();
+  const unreadable = response("", "get_scene", "get_scene");
+  Object.assign(unreadable.blocks[0]!, { inputUnreadable: true });
+  f.send.mockResolvedValueOnce(unreadable);
+
+  const result = await f.run();
+
+  expect(f.execute).toHaveBeenCalledTimes(1);
+  expect(
+    f.send.mock.calls[1]![0].messages.filter(
+      ({ role }) => role === "tool_result",
+    ),
+  ).toMatchObject([{ isError: true }, { isError: false }]);
+  expect(result).toMatchObject({ status: "completed", findings: "done" });
+});
+
+it("途中で切れた応答の道具は実行せず、届いた文を返す", async () => {
+  const f = fixture();
+  f.send.mockResolvedValueOnce({
+    ...response("途中までの文", "get_scene"),
+    stopReason: "length",
+  });
+
+  const result = await f.run();
+
+  expect(f.execute).not.toHaveBeenCalled();
+  expect(f.send).toHaveBeenCalledTimes(1);
+  expect(result).toMatchObject({
+    status: "completed",
+    findings: "途中までの文",
+  });
+});
+
 it("外部検索の指定は監査も送信も始めずに断る", async () => {
   const f = fixture();
   await expect(

@@ -235,7 +235,9 @@ export type AgentV4UnifiedFinishReason =
 /**
  * wire の stopReason → V4 の finishReason。raw は wire の値のまま保持する。
  * - tool_use → tool-calls、end_turn／stop_sequence → stop、max_tokens／length／model_context_window_exceeded → length、
- *   refusal → content-filter、既定は other（pause_turn ほか）。
+ *   refusal／content_filter → content-filter、既定は other（pause_turn ほか）。
+ * - error（提供元が途中で失敗した）も、途中で切れた応答として length にする。SDK は error で回ごと失敗にして
+ *   途中の本文を捨て、other では記憶の要約を送り直す。
  */
 export function wireStopReasonToFinishReason(stopReason: string): {
   unified: AgentV4UnifiedFinishReason;
@@ -251,8 +253,10 @@ export function wireStopReasonToFinishReason(stopReason: string): {
     case "max_tokens":
     case "length":
     case "model_context_window_exceeded":
+    case "error":
       return { unified: "length", raw: stopReason };
     case "refusal":
+    case "content_filter":
       return { unified: "content-filter", raw: stopReason };
     default:
       return { unified: "other", raw: stopReason };

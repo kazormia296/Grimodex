@@ -215,6 +215,27 @@ describe("chat and Agent audit contracts", () => {
     );
   });
 
+  it("引数を読めなかった印は、道具の入口にだけ渡し、監査に残さない", async () => {
+    const call = { type: "tool_use", id: "bad", name: "search", input: {} };
+    invokeMock.mockResolvedValueOnce({
+      blocks: [{ ...call, inputUnreadable: true }, call],
+      stopReason: "tool_use",
+      inputTokens: 1,
+      outputTokens: 1,
+    } as never);
+    const response = await sendAgentMessage([], [], {
+      projectId: "project",
+      pathId: "chat_agent_main",
+    });
+    expect(response.blocks).toEqual([{ ...call, inputUnreadable: true }, call]);
+    expect(completeMock).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        response: expect.objectContaining({ blocks: [call, call] }),
+      }),
+    );
+  });
+
   it("aborts an in-flight agent send and cancels its audit execution", async () => {
     let rejectSend: ((error: Error) => void) | undefined;
     invokeMock

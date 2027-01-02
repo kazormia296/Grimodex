@@ -1536,7 +1536,12 @@ export async function recordLegacyAgentResponse(
         !Object.hasOwn(block, "input")
       )
         return false;
-      toolUses.push({ id: block.id, name: block.name, input: block.input });
+      toolUses.push({
+        id: block.id,
+        name: block.name,
+        input: block.input,
+        ...(block.inputUnreadable === true && { inputUnreadable: true }),
+      });
     }
     return (
       (await recorder.recordResponse({
@@ -1593,7 +1598,8 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       ? mastraOwners.get(backend)?.readHooks(turnId)
       : undefined;
   for (const block of responseBlocks(response)) {
-    if (block.type !== "tool_use") continue;
+    // 引数を読めなかった呼び出しは実行しないので、許可も出さない。
+    if (block.type !== "tool_use" || block.inputUnreadable === true) continue;
     const toolCallId = block.id;
     const toolName = block.name;
     const definition =

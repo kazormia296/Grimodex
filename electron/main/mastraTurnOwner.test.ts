@@ -2521,6 +2521,20 @@ describe("Mastra の回の記録", () => {
     ).toEqual(["read", registry.MASTRA_WRITE_REFUSED_SUMMARY]);
   });
 
+  it("引数を読めなかった事を、台帳の記録に伝える", async () => {
+    const { runRecording, recorder } = recording();
+    const reply = tools(readName, readName);
+    Object.assign(reply.blocks[0]!, { input: {}, inputUnreadable: true });
+    const h = writes(runRecording, { responses: [reply] });
+    completed(await h.owner.start(h.newContext().context, h.request));
+    const { toolUses } = recorder.recordResponse.mock.calls[0]![0];
+    expect(toolUses).toMatchObject([
+      { id: "call-0", input: {}, inputUnreadable: true },
+      { id: "call-1", input: { title: "fixture-1" } },
+    ]);
+    expect(toolUses[1]!.inputUnreadable).toBeUndefined();
+  });
+
   it("応答の記録が失敗した後は発行済みの札も照会・消費しない", async () => {
     const { runRecording, recorder } = recording();
     recorder.recordResponse
