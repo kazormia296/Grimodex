@@ -81,12 +81,12 @@ function splitSetup(node: JSONContent, setupId: string): SetupPart[] {
   return parts;
 }
 
-function setupExcerpt(
+async function setupExcerpt(
   req: EvaluateStrengthRequest,
   names: ReadonlyMap<string, string>,
   lang: string,
 ) {
-  const doc: JSONContent = JSON.parse(withoutSceneBeats(req.content));
+  const doc: JSONContent = JSON.parse(await withoutSceneBeats(req.content));
   if (doc.type !== "doc") throw new Error("invalid-setup-document");
   const parts = splitSetup(doc, req.setupId);
   // 改行だけの部分は空とみなす。文のある部分は、変換が終端に補った改行だけを外す。
@@ -147,7 +147,7 @@ export async function strengthInput(
   );
   return {
     foreshadowIntent: intentForAi(req.foreshadowIntent, names),
-    setupExcerpt: setupExcerpt(req, names, lang),
+    setupExcerpt: await setupExcerpt(req, names, lang),
     customInstruction: getForeshadowCustomInstruction(),
   };
 }

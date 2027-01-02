@@ -39,7 +39,10 @@ import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
 import { markRangeIn } from "@/features/editor/anchorLoads";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
-import { withoutSceneBeats } from "@/lib/withoutSceneBeats";
+import {
+  UnreadableSceneBodyError,
+  withoutSceneBeats,
+} from "@/lib/withoutSceneBeats";
 import {
   findQuotedRange,
   insertForeshadowText,
@@ -154,6 +157,8 @@ interface ForeshadowState {
   /** Phase 3: chapter audit */
   auditingChapterIds: Set<string>;
   auditResults: Record<string, AuditCandidate[]>;
+  /** 直近の監査で、本文を読み取れずに渡さなかった場面の名前。 */
+  auditUnreadableScenes: Record<string, string[]>;
   auditChapter: (chapterId: string) => Promise<void>;
 }
 
@@ -295,6 +300,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   proposingForForeshadowIds: new Set<string>(),
   auditingChapterIds: new Set<string>(),
   auditResults: {},
+  auditUnreadableScenes: {},
 
   resetForProject: () => {
     foreshadowLoadGeneration++;
@@ -313,6 +319,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       proposingForForeshadowIds: new Set<string>(),
       auditingChapterIds: new Set<string>(),
       auditResults: {},
+      auditUnreadableScenes: {},
     });
   },
 
@@ -1464,15 +1471,26 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       const sceneContents = await loadSceneContents(
         sceneNodes.map((scene) => scene.id),
       );
-      const scenes = sceneNodes.map((scene, orderIndex) => ({
-        sceneId: scene.id,
-        title: scene.title,
-        // 監査は読者の読む本文だけを見る。ビートの構成メモは外す。
-        bodyText: prosemirrorToSceneText(
-          withoutSceneBeats(sceneContents.get(scene.id) ?? ""),
-        ),
-        orderIndex,
-      }));
+      const scenes: Parameters<typeof auditChapterApi>[0]["scenes"] = [];
+      const unreadable: string[] = [];
+      for (const [orderIndex, scene] of sceneNodes.entries()) {
+        // 読み取れない場面は本文を空にする。空の場面は題名も ID も AI に渡らず、
+        // 名前を見せてよいかの判定には章の全部の場面が残る。
+        let content = "";
+        try {
+          // 監査は読者の読む本文だけを見る。ビートの構成メモは外す。
+          content = await withoutSceneBeats(sceneContents.get(scene.id) ?? "");
+        } catch (error) {
+          if (!(error instanceof UnreadableSceneBodyError)) throw error;
+          unreadable.push(scene.title);
+        }
+        scenes.push({
+          sceneId: scene.id,
+          title: scene.title,
+          bodyText: prosemirrorToSceneText(content),
+          orderIndex,
+        });
+      }
 
       // 章の中のどれかの場面で hidden（Phase 解決後）なら落とす（作者の印を守る側に倒す）。
       const relatedCodex = await detectRelatedCodex(
@@ -1493,6 +1511,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
       set((s) => ({
         auditResults: { ...s.auditResults, [chapterId]: candidates },
+        auditUnreadableScenes: {
+          ...s.auditUnreadableScenes,
+          [chapterId]: unreadable,
+        },
       }));
     } catch (e) {
       // 作品や作業場を切り替えた後の画面には、前の監査の失敗を出さない。

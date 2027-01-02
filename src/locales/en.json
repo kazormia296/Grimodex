@@ -295,7 +295,9 @@
     "done": "Done",
     "more": "+{{count}} more",
     "unitScenes": "scenes",
-    "unitCodex": "codex"
+    "unitCodex": "codex",
+    "unreadableScenes": "These scenes weren't checked because their text couldn't be read: {{scenes}}",
+    "unreadableScene": "This scene can't be checked because its text couldn't be read."
   },
   "mobileWorkspace": {
     "navigation": {
