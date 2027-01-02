@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useWorkspaceStore } from "@/features/workspace/store";
 
 const mockSend = vi.hoisted(() => vi.fn());
 const mockBlock = vi.hoisted(() => vi.fn(() => false));
@@ -120,8 +121,21 @@ describe("parseYomiResponse", () => {
 
 describe("inferReadings failure reporting", () => {
   beforeEach(() => {
+    useWorkspaceStore.setState({
+      activeWorkspacePath: "/workspace",
+      workspaceSwitchInProgress: false,
+    });
     mockSend.mockReset();
     mockBlock.mockReturnValue(false);
+  });
+
+  it("作業場がなくても policy off なら送信せず空の結果を返す", async () => {
+    useWorkspaceStore.setState({ activeWorkspacePath: null });
+    mockBlock.mockReturnValue(true);
+    expect(
+      await inferReadings([{ id: "e1", category: "人物", surfaces: ["刹那"] }]),
+    ).toEqual(new Map());
+    expect(mockSend).not.toHaveBeenCalled();
   });
 
   it("propagates a transport failure instead of returning an empty result", async () => {

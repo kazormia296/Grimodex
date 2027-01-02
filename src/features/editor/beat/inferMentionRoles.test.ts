@@ -1,12 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { inferMentionRoles } from "./inferMentionRoles";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
 
 vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageWithThinking: vi.fn(),
 }));
 
+const tree = vi.hoisted(() => ({ projectId: "p1" }));
 vi.mock("@/features/tree/treeStore", () => ({
-  useTreeStore: { getState: () => ({ projectId: "p1" }) },
+  useTreeStore: { getState: () => tree },
 }));
 
 vi.mock("@/features/workspace/store", () => ({
@@ -26,6 +32,7 @@ function makeResult(text: string) {
 }
 
 beforeEach(() => {
+  tree.projectId = "p1";
   vi.clearAllMocks();
 });
 
@@ -35,6 +42,21 @@ const BASE_MENTIONS = [
 ];
 
 describe("inferMentionRoles", () => {
+  it("応答待ちに作品が切り替わっても使用量は開始時の作品に付く", async () => {
+    mockSend.mockImplementationOnce(async () => {
+      tree.projectId = "p2";
+      return makeResult('{"results":[]}');
+    });
+    await inferMentionRoles({
+      beatInstructions: "指示",
+      generatedProse: "本文",
+      mentions: BASE_MENTIONS,
+    });
+    expect(recordAiUsage).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "p1" }),
+    );
+  });
+
   it("mentions が空なら API を呼ばず空配列を返す", async () => {
     const result = await inferMentionRoles({
       beatInstructions: "何かが起きる",

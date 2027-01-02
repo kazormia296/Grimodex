@@ -167,6 +167,11 @@ import { runGridBeatMutation } from "./gridBeatMutationQueue";
 import { useUnplacedBeatsStore } from "./unplacedBeatsStore";
 import { useBeatGeneration } from "./useBeatGeneration";
 import { seedWritableProject } from "@/test-utils/writableProject";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
 
 function emit(event: string, payload: unknown) {
   listeners.get(event)?.({
@@ -1064,6 +1069,43 @@ describe("useBeatGeneration", () => {
       await waitFor(() => expect(isBeatStreaming(editor)).toBe(false));
       expect(editor.state.doc.textContent).not.toContain("late chunk");
       editor.destroy();
+    },
+  );
+
+  it.each(["generateBeatOnce", "useBeatGeneration"])(
+    "%s: 応答待ちに作品が切り替わっても使用量は開始時の作品に付く",
+    async (entry) => {
+      vi.mocked(recordAiUsage).mockClear();
+      const editor = createEditorWithBeat("b1");
+      const { result, unmount } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      try {
+        await act(async () => {
+          if (entry === "generateBeatOnce")
+            await generateBeatOnce(editor, "b1", "scene-1");
+          else await result.current.generate();
+        });
+        expect(invokeMock).toHaveBeenCalledWith(
+          "send_inline_ai_stream",
+          expect.anything(),
+        );
+        await act(async () => {
+          useTreeStore.setState({ projectId: "p2" });
+          emit("inline-ai:stream-done", {
+            stop_reason: "end_turn",
+            input_tokens: 1,
+            output_tokens: 2,
+          });
+        });
+        await waitFor(() => expect(isBeatStreaming(editor)).toBe(false));
+        expect(recordAiUsage).toHaveBeenCalledWith(
+          expect.objectContaining({ projectId: "p1", surface: "beat" }),
+        );
+      } finally {
+        unmount();
+        editor.destroy();
+      }
     },
   );
 
