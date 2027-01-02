@@ -62,7 +62,11 @@ export type MastraAgentTurnStartOutcome =
       readonly usage: MastraAgentTurnProgressUsage;
       readonly overflowTokens: number;
     }
-  | { readonly kind: "refused"; readonly reason: MastraAgentTurnRefusalReason }
+  | {
+      readonly kind: "refused";
+      readonly reason: MastraAgentTurnRefusalReason;
+      readonly waitedForSlot?: true;
+    }
   /** Main's answer is not an answer of this route. */
   | { readonly kind: "invalid-response" };
 
@@ -195,7 +199,11 @@ export async function startMastraAgentTurn(
   const answer = parseMastraAgentTurnStartResult(raw);
   if (answer === null) return { kind: "invalid-response" };
   if (answer.status === "refused") {
-    return { kind: "refused", reason: answer.reason };
+    return {
+      kind: "refused",
+      reason: answer.reason,
+      ...(answer.waitedForSlot ? { waitedForSlot: true } : {}),
+    };
   }
   if (answer.status === "context-window-exceeded") {
     return {

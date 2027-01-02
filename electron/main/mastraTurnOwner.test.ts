@@ -2869,12 +2869,17 @@ describe("Mastra の回の記録", () => {
     h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
     expect(registered()).toBe(true);
     recorder.start.mockClear();
-    const next = h.owner.start(
-      h.newContext(38).context,
-      startRequest(uuid(), {
-        chatSessionId: startRequest(TURN_A).chatSessionId,
-      }),
-    );
+    const { context } = h.newContext(38);
+    const request = startRequest(uuid(), {
+      chatSessionId: startRequest(TURN_A).chatSessionId,
+    });
+    await expect(h.owner.start(context, request)).resolves.toMatchObject({
+      status: "refused",
+      reason: "busy",
+      waitedForSlot: true,
+    });
+    expect(recorder.start).not.toHaveBeenCalled();
+    const next = h.owner.start(context, request);
     await vi.waitFor(() => expect(h.nativeSends).toHaveLength(2));
     h.nativeSends[1]!.resolve(JSON.stringify(RESPONSE));
     completed(await next);
@@ -13521,12 +13526,22 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
     async (limit) => {
       const { h, context, next, finish, sends } =
         await stopWithLinkPending(limit);
-      const started = h.owner.start(context, next);
+      const audits = h.appended.length;
+      const waiting = h.owner.start(context, next);
       await vi.advanceTimersByTimeAsync(49);
-      expect(await Promise.race([started, "pending"])).toBe("pending");
+      expect(await Promise.race([waiting, "pending"])).toBe("pending");
       expect(h.owner.activeTurnCount()).toBe(0);
       expect(sends()).toBe(0);
       finish.resolve();
+      expect(parseMastraAgentTurnStartResult(await waiting)).toEqual({
+        status: "refused",
+        command: "start",
+        reason: "busy",
+        waitedForSlot: true,
+      });
+      expect(sends()).toBe(0);
+      expect(h.appended).toHaveLength(audits);
+      const started = h.owner.start(context, next);
       completed(await started);
       expect(sends()).toBe(1);
       expect(h.owner.slotsInUse()).toBe(0);

@@ -2704,7 +2704,7 @@ export function createMastraTurnOwner(
       ))
     )
       throw new Error("MASTRA_AGENT_TURN_FAILED");
-    let busy = busyRefusal(context, request);
+    const busy = busyRefusal(context, request);
     if (busy?.status === "refused" && busy.reason !== "capacity") return busy;
     const previous = [...slots].find(
       (turn) => turn.finished && turn.chatSessionId === request.chatSessionId,
@@ -2732,7 +2732,13 @@ export function createMastraTurnOwner(
         detach();
         slotWaiters.delete(request.turnId);
       }
-      busy = admissionRefusal(context) ?? busyRefusal(context, request);
+      // 待つ間に公開条件や送信先が変わり得るため、画面で確かめ直す。
+      return {
+        status: "refused",
+        command: "start",
+        reason: "busy",
+        waitedForSlot: true,
+      };
     }
     if (busy !== null) return busy;
     const uiTools = request.tools.some((name) =>

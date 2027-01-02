@@ -2248,6 +2248,24 @@ describe("Mastra の道具だけの返答の保存", () => {
       },
     );
 
+    it.each([{ provider: "anthropic" }, { model: "other" }] as const)(
+      "枠を待つ間に設定が変わったら、前の設定で再送しない（%j）",
+      async (change) => {
+        mastraMocks.start.mockImplementationOnce(async (_, dispatch) => {
+          expect(dispatch()).toBe(true);
+          useAiSettingsStore.setState({
+            settings: { ...useAiSettingsStore.getState().settings!, ...change },
+          });
+          return { kind: "refused", reason: "busy", waitedForSlot: true };
+        });
+        await chat().sendMessage("質問");
+        expect(mastraMocks.start).toHaveBeenCalledOnce();
+        expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+        expect(chat().isStreaming).toBe(false);
+        expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
+      },
+    );
+
     it("手動で上限に達したら再送も旧経路への移行もせずに失敗する", async () => {
       mastraMocks.start.mockResolvedValueOnce({
         kind: "refused",

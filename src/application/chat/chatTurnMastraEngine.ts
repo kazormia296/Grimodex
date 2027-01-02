@@ -807,7 +807,7 @@ export function createMastraTurnAttempt(
             if (
               outcome.kind !== "refused" ||
               shownText ||
-              !context.automatic ||
+              (!context.automatic && !outcome.waitedForSlot) ||
               (outcome.reason !== "capacity" && outcome.reason !== "busy")
             )
               break;

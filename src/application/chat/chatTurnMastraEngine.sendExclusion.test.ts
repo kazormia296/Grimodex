@@ -408,6 +408,38 @@ it("列で待つ間に除外以外で公開の条件が狭まれば、組み直�
   expect(without).not.toHaveBeenCalled();
 });
 
+it.each([false, true])(
+  "枠を待った後は 1 秒後に権限を確かめ、非公開にした項目を外して一度だけ送る（automatic: %s）",
+  async (automatic) => {
+    vi.useFakeTimers();
+    mocks.start.mockImplementationOnce(async (_, dispatch) => {
+      expect(dispatch()).toBe(true);
+      excludeNext({ codex: "person" });
+      return { kind: "refused", reason: "busy", waitedForSlot: true };
+    });
+    mocks.start.mockImplementationOnce(async (_, dispatch) => {
+      expect(dispatch()).toBe(true);
+      mocks.listen.mock.lastCall![1]({
+        event: { kind: "send-accepted", sendIndex: 1, usage: {} },
+      });
+      return completed;
+    });
+    const { context, outcome } = run({ automatic });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(mocks.start).toHaveBeenCalledOnce();
+    expect(context.onSendAccepted).not.toHaveBeenCalled();
+    vi.mocked(context.assertAuthority).mockClear();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(outcome).resolves.toMatchObject({ kind: "completed" });
+    expect(context.assertAuthority).toHaveBeenCalledOnce();
+    expect(mocks.start).toHaveBeenCalledTimes(2);
+    expect(sent()[1].fullyInjectedIds).toEqual(["friend"]);
+    expect(JSON.stringify(sent()[1])).not.toContain("リノカ");
+    expect(context.onSendAccepted).toHaveBeenCalledOnce();
+    expect(context.onLegacyFallback).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["capacity", "busy"])(
   "%s の空きを待った後の要求も、送る前に照合する",
   async (reason) => {
