@@ -120,10 +120,14 @@ function checkFollows(rows: readonly AiEvalRoute[]) {
     if (row.followsProduct === "switch-with-baseline")
       expect(row.sourceRef).toBe(baseline);
     // Rust で直接のままにできるのは提供元の通信の試験だけ。校閲は製品に追随する。
-    if (row.route === "rust-direct-http")
+    if (row.route === "rust-direct-http") {
+      const review = row.pathIds.some((id) => id.startsWith("post_effect_"));
       expect(row.followsProduct, row.sourceRef).toBe(
-        row.sourceRef === providerWire ? "stays-direct" : "must-switch",
+        row.sourceRef === providerWire && !review
+          ? "stays-direct"
+          : "must-switch",
       );
+    }
     expect(row.followsProduct === "retired", row.sourceRef).toBe(
       row.route === "browser-mock",
     );
@@ -190,7 +194,7 @@ function inspect(ref: string, source: string) {
 
   // 名前を追えない取り込みは、送信経路を見落とすので拒む。
   function rejectIndirect(from: ts.Node) {
-    if (/\/(?:aiLiveHarness|agentLoop)$/u.test(text(from)))
+    if (/\/(?:aiLiveHarness|agentLoop)(?:\.[jt]s)?$/u.test(text(from)))
       throw new Error(`${ref}: 送信の helper は名前を指定して import する`);
   }
 
@@ -278,11 +282,11 @@ function inspect(ref: string, source: string) {
       calls.add(callee);
       if (binding) {
         const { name, from } = binding;
-        if (/\/aiLiveHarness$/u.test(from)) {
+        if (/\/aiLiveHarness(?:\.[jt]s)?$/u.test(from)) {
           if (name === "runLiveAgent") routes.add("legacy-agent-loop");
           if (name === "runLiveSingleShot") routes.add("direct-http");
         }
-        if (name === "runAgentLoop" && /\/agentLoop$/u.test(from))
+        if (name === "runAgentLoop" && /\/agentLoop(?:\.[jt]s)?$/u.test(from))
           routes.add("legacy-agent-loop");
         if (name === "sendAnthropicMessages")
           helper = posix.join(posix.dirname(ref), `${from}.ts`);
@@ -396,26 +400,56 @@ const rust = {
   },
 };
 
+// Rust の文字列とコメント（入れ子を含む）を除く。
+function rustCode(source: string) {
+  const literal =
+    /r(#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[^\n']+|\\'|[^'\\\n])'|\/\/[^\n]*/uy;
+  let code = "";
+  let depth = 0;
+  for (let i = 0; i < source.length; ) {
+    const pair = source.slice(i, i + 2);
+    if (pair === "/*" || (depth && pair === "*/")) {
+      depth += pair === "/*" ? 1 : -1;
+      i += 2;
+      continue;
+    }
+    literal.lastIndex = i;
+    const skipped = depth ? null : literal.exec(source);
+    if (skipped) i += skipped[0].length;
+    else {
+      if (!depth) code += source[i];
+      i++;
+    }
+  }
+  return code;
+}
+
 function checkRust(
   source: string,
   { tests, sends }: { tests: string[]; sends: string[] },
 ) {
-  const code = source
-    .replace(/\/\*[\s\S]*?\*\//gu, "")
-    .replace(/^\s*\/\/.*$/gmu, "");
+  const code = rustCode(source);
   for (const name of tests)
     expect(code).toMatch(new RegExp(`#\\[test\\]\\s+fn ${name}\\(`, "u"));
   for (const send of sends) expect(code).toContain(`.block_on(${send}(`);
 }
 
-it("Rust の送信はコメントにすると通らない", () => {
+it("Rust の送信はコメントや文字列では通らない", () => {
   const spec = { tests: ["sample_live"], sends: ["send"] };
   const test = "#[test]\nfn sample_live() {\n";
   checkRust(`${test}  rt.block_on(send(x));\n}`, spec);
+  checkRust(
+    `${test}  let (a, b) = ("/*", '"'); rt.block_on(send(x)); // */\n}`,
+    spec,
+  );
   for (const body of [
     "  // rt.block_on(send(x));",
     "  /* rt.block_on(send(x)); */",
     "  rt.block_on(other(x));",
+    "  rt.block_on(other(x)); // rt.block_on(send(x));",
+    '  eprintln!("rt.block_on(send(x))");',
+    '  eprintln!(r#"" rt.block_on(send(x))"#);',
+    "  /* /* a */ rt.block_on(send(x)); */",
   ])
     expect(() => checkRust(`${test}${body}\n}`, spec)).toThrow();
 });
@@ -492,6 +526,9 @@ it("送信の helper を名前空間や動的な import で隠せない", () => 
   for (const hidden of [
     'import * as h from "./aiLiveHarness"; h.runLiveAgent();',
     'const h = await import("./aiLiveHarness"); h.runLiveAgent();',
+    'import * as h from "./aiLiveHarness.js"; h.runLiveAgent();',
+    'const h = await import("./agentLoop.ts"); h.runAgentLoop();',
+    'import { runLiveAgent } from "./aiLiveHarness.ts"; runLiveAgent();',
   ])
     expect(() => checkScript(row, hidden + direct)).toThrow();
 });
