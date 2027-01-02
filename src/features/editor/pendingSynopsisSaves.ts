@@ -520,12 +520,15 @@ export function cancelPendingSynopsisSave(
     slot.failed.request.cancelled = true;
     slot.failed = null;
   }
-  if (slot.runningRequest?.owner === owner && !slot.runningRequest.cancelled) {
-    draftGeneration++;
-    slot.runningRequest.cancelled = true;
+  const running = slot.runningRequest;
+  if (running?.owner === owner) {
+    if (!running.cancelled) draftGeneration++;
+    running.cancelled = true;
+    // 替えた入力は、同じ欄の保存の途中なら、その結果が出てから決める。
+    running.replaced ??= replaced;
+  } else {
+    putBack(slot, replaced);
   }
-  // 同じ欄の保存の途中なら、その結果が出てから決める。
-  if (slot.runningRequest?.owner !== owner) putBack(slot, replaced);
   cleanupSlotIfIdle(slot);
   notifyChange();
 }
