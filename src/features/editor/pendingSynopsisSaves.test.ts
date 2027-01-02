@@ -585,6 +585,41 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
       expect(kept()).toEqual([entry(KEY, "前の入力")]);
     });
 
+    it.each(["成功", "失敗"])(
+      "保存の途中にさらに打って取り消し、その保存が%sした時も、見せた入力を持つ",
+      async (end) => {
+        const [first, left, right] = [openField(), openField(), openField()];
+        first.persist.mockRejectedValue(disk);
+        first.type("前の入力");
+        await settle();
+        first.close();
+        // 見せた文をそのまま保存する途中に、別の欄で続きを打つ。
+        let failLeft!: (error: Error) => void;
+        left.persist.mockImplementationOnce(
+          () => new Promise<void>((_resolve, reject) => (failLeft = reject)),
+        );
+        left.type("前の入力", "前の入力");
+        const flushed = flushPendingSynopsisSaves().catch(() => {});
+        right.type("続き", "前の入力");
+        left.cancel();
+        let endRight!: () => void;
+        right.persist.mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              endRight = () => (end === "成功" ? resolve() : reject(disk));
+            }),
+        );
+        failLeft(disk);
+        await vi.waitFor(() => expect(right.persist).toHaveBeenCalledOnce());
+        right.type("続きの続き", "前の入力");
+        right.cancel();
+        endRight();
+        await flushed;
+        await settle();
+        expect(kept()).toEqual([entry(KEY, "前の入力")]);
+      },
+    );
+
     it("同じ入力を見せた 2 つの欄で交互に打っても、それぞれの最後の入力を持つ", async () => {
       const [first, left, right] = [openField(), openField(), openField()];
       first.persist.mockRejectedValueOnce(disk);

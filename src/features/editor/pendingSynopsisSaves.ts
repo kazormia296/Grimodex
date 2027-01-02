@@ -30,6 +30,14 @@ export type SaveSynopsis = (
   options?: { expected: string | null },
 ) => Promise<boolean | void>;
 
+/** 場面の行が無く、何も書けなかった。画面の値が同じ文でも、保存済みではない。 */
+export class SynopsisRowMissingError extends Error {
+  constructor() {
+    super("There is no row to save");
+    this.name = "SynopsisRowMissingError";
+  }
+}
+
 type PersistSynopsis = (...args: Parameters<SaveSynopsis>) => Promise<void>;
 
 interface PendingSynopsisSave {
@@ -46,6 +54,8 @@ interface PendingSynopsisSave {
   shown?: string;
   /** この入力が替えた、別の欄でまだ書けていない入力。取り消せば元の待ちに入る。 */
   replaced?: PendingSynopsisSave;
+  /** 一度、自動では書かない入力として持った。取り消しの後もそのまま持つ。 */
+  held?: boolean;
   /** 最初の保存から、項目の値が `base` の時だけ書く。 */
   compare?: boolean;
   /** この入力か、同じ文の前の入力を書けた時に呼ぶ。 */
@@ -53,6 +63,10 @@ interface PendingSynopsisSave {
   cancelled: boolean;
   failedBefore?: boolean;
   reported?: boolean;
+  /** 一度選ばせた入力。項目の値が打つ前と同じになっても、欄へそのまま入れない。 */
+  offered?: boolean;
+  /** 行が無くて書けなかった。 */
+  rowMissing?: boolean;
 }
 
 interface HeldSynopsisDraft {
@@ -158,6 +172,7 @@ function isOpen(request: PendingSynopsisSave): boolean {
 
 function hold(slot: SynopsisSaveSlot, request: PendingSynopsisSave): void {
   draftGeneration++;
+  request.held = true;
   heldDrafts = [...heldDrafts, { key: slot.key, request }];
   notifyChange();
 }
@@ -198,6 +213,31 @@ function slotsOfNode(nodeId: string): SynopsisSaveSlot[] {
   );
 }
 
+/** 閉じた欄の、自動では書かない入力。新しい順。 */
+function closedHeld(key: string): PendingSynopsisSave[] {
+  return heldDrafts
+    .filter((draft) => draft.key === key && !isOpen(draft.request))
+    .map((draft) => draft.request)
+    .reverse();
+}
+
+function draftToShow(
+  key: string,
+  current: string | null,
+): PendingSynopsisSave | undefined {
+  const slot = slotsByKey.get(key);
+  const waiting =
+    slot?.pending ?? slot?.failed?.request ?? slot?.runningRequest;
+  const held = closedHeld(key).filter((request) => !request.offered);
+  return [waiting, ...held].find(
+    (request): request is PendingSynopsisSave =>
+      !!request &&
+      !request.cancelled &&
+      !isOpen(request) &&
+      request.base === current,
+  );
+}
+
 /**
  * 閉じた欄でまだ書けていない入力。次に開いた欄に見せる。項目の値が打つ前と
  * 違う時は返さない。
@@ -206,15 +246,46 @@ export function unsavedSynopsisOf(
   key: string,
   current: string | null,
 ): string | undefined {
+  return draftToShow(key, current)?.value;
+}
+
+export type HeldSynopsis = Readonly<Pick<PendingSynopsisSave, "value">>;
+
+/**
+ * まだ書けていない入力を見せていない欄で、その上に選ばせる入力。新しい物から
+ * 1 つずつ。項目の値が打つ前と違う失敗は、自動では書けないので、ここで持つ。今の値と
+ * 同じ文は、書けているので外す。描画の途中では呼ばない。
+ */
+export function offerHeldSynopsis(
+  key: string,
+  current: string | null,
+): HeldSynopsis | undefined {
   const slot = slotsByKey.get(key);
-  const request =
-    slot?.pending ?? slot?.failed?.request ?? slot?.runningRequest;
-  return request &&
-    !request.cancelled &&
-    !isOpen(request) &&
-    request.base === current
-    ? request.value
-    : undefined;
+  const failedBase = slot?.failed?.request.base;
+  if (slot && failedBase !== undefined && failedBase !== current)
+    holdClosedFailure(slot);
+  const closed = closedHeld(key);
+  const same = closed.filter(({ value }) => value === (current ?? ""));
+  if (same.some(({ rowMissing }) => !rowMissing))
+    releaseHeld(({ request }) => same.includes(request) && !request.rowMissing);
+  const offered = closed.filter((request) => !same.includes(request));
+  for (const request of offered) request.offered = true;
+  return offered[0];
+}
+
+/** まだ持っているか。同じ文を書けた時と、捨てた時は持っていない。 */
+export function isSynopsisHeld(held: HeldSynopsis): boolean {
+  return heldDrafts.some(({ request }) => request === held);
+}
+
+/** 保存済みの値のままにすると選んだ時に、持っている入力を捨てる。 */
+export function discardHeldSynopsis(held: HeldSynopsis): void {
+  releaseHeld(({ request }) => request === held);
+}
+
+/** 欄が開いているかは登録の外で変わるので、欄が閉じた時に見直しを知らせる。 */
+export function refreshHeldSynopses(): void {
+  if (heldDrafts.length > 0) notifyChange();
 }
 
 /** 閉じる欄で打った分だけを書き終える。見せただけの入力は、欄を閉じても書かない。 */
@@ -224,6 +295,7 @@ export async function flushSynopsisOnClose(
 ): Promise<void> {
   const slot = slotsByKey.get(key);
   const request = slot?.pending ?? slot?.failed?.request;
+  refreshHeldSynopses();
   if (request?.owner === owner) await flushPendingSynopsisSave(key);
 }
 
@@ -256,12 +328,12 @@ function putBack(slot: SynopsisSaveSlot, request?: PendingSynopsisSave): void {
   if (!request) return;
   // 替わっている間に、ほかの欄で書いた値があれば置き換えない。
   request.compare = true;
-  if (!request.failedBefore && !slot.pending && !slot.failed) {
+  if (!request.failedBefore && !request.held && !slot.pending && !slot.failed) {
     slot.pending = request;
     if (!slot.running) void startSlot(slot).catch(() => {});
     return;
   }
-  if (slot.pending || slot.failed || slot.runningRequest)
+  if (slot.pending || slot.failed || slot.runningRequest || request.held)
     return holdReplaced(slot, request);
   const error = new Error("Replaced before it was saved");
   slot.failed = { request, error };
@@ -379,6 +451,7 @@ function startSlot(slot: SynopsisSaveSlot): Promise<void> {
       // older failed attempt must neither veto nor overwrite that latest edit.
       // An edit typed in another field did not show this value, so keep it.
       request.failedBefore = true;
+      request.rowMissing = error instanceof SynopsisRowMissingError;
       if (request.cancelled) {
         slot.runningRequest = null;
         putBack(slot, request.replaced);
@@ -520,12 +593,15 @@ export function cancelPendingSynopsisSave(
     slot.failed.request.cancelled = true;
     slot.failed = null;
   }
-  if (slot.runningRequest?.owner === owner && !slot.runningRequest.cancelled) {
-    draftGeneration++;
-    slot.runningRequest.cancelled = true;
+  const running = slot.runningRequest;
+  if (running?.owner === owner) {
+    if (!running.cancelled) draftGeneration++;
+    running.cancelled = true;
+    // 替えた入力は、同じ欄の保存の途中なら、その結果が出てから決める。
+    running.replaced ??= replaced;
+  } else {
+    putBack(slot, replaced);
   }
-  // 同じ欄の保存の途中なら、その結果が出てから決める。
-  if (slot.runningRequest?.owner !== owner) putBack(slot, replaced);
   cleanupSlotIfIdle(slot);
   notifyChange();
 }

@@ -4500,6 +4500,19 @@
       "title": "Synopsis",
       "intentLabel": "Intent (What you want to achieve in this scene)",
       "intentSaveFailed": "Failed to save intent",
+      "unsaved": {
+        "quoted": "“{{text}}”",
+        "synopsis": {
+          "choose": "You have an unsaved synopsis. Choose which version to use.",
+          "use": "Use unsaved synopsis",
+          "keepSaved": "Keep saved synopsis"
+        },
+        "intent": {
+          "choose": "You have an unsaved intent. Choose which version to use.",
+          "use": "Use unsaved intent",
+          "keepSaved": "Keep saved intent"
+        }
+      },
       "intentPlaceholder": "What you want to convey to readers / effect you want to achieve in this scene",
       "povLabel": "POV",
       "generateFromBeats": "Generate synopsis from beats",
