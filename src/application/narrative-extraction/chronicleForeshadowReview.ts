@@ -12,6 +12,16 @@ import { readForeshadowListWithLabelsWire } from "@/features/foreshadow/api";
 import { digestStableJson } from "@/features/narrative-extraction/source/digest";
 import type { NarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/types";
 import { listAllNodes } from "@/features/tree/api";
+import { useCodexStore } from "@/features/codex/codexStore";
+import {
+  intentForAi,
+  mentionIdsInHtml,
+  visibleMentionNames,
+} from "@/features/codex/context/codexMentionAi";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { listTreeNodes } from "@/features/tree/treeProjection";
+import type { TreeNodeData } from "@/features/tree/treeStore";
+import { isNoteExclusionPending } from "@/features/tree/noteAiVisibility";
 import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
@@ -28,6 +38,46 @@ import type { ExistingForeshadowCatalogRecord } from "@/features/foreshadow/extr
 export type ChronicleForeshadowResult = ForeshadowReviewResult & {
   readonly catalog?: readonly ExistingForeshadowCatalogRecord[];
 };
+
+/** 既存の伏線の意図を、AI に渡す形にする（公開していない名前は空にする。章の監査と同じ部品）。 */
+export async function foreshadowIntentForAi(intent: string): Promise<string> {
+  const names = await visibleMentionNames(
+    mentionIdsInHtml(intent),
+    useCodexStore.getState().entries,
+    useTreeStore.getState().projectId,
+    [],
+  );
+  return intentForAi(intent, names);
+}
+
+/** 読んだ時点で AI から隠していたノート（と更新時刻）。 */
+export function hiddenNotesOf(
+  nodes: readonly TreeNodeData[],
+): Map<string, unknown> {
+  return new Map(
+    nodes
+      .filter((n) => n.nodeType === "note" && isNoteHiddenFromAi(n))
+      .map((n) => [n.id, n.updatedAt]),
+  );
+}
+
+/**
+ * 読んだ後に、ノートの隠し方が変わったか。除外の保留中、読んだ後に隠された、
+ * 読んだ後に更新された隠しノートのどれかなら真（送らない側に倒す）。
+ */
+export function noteExposureChangedSince(
+  hiddenAtRead: ReadonlyMap<string, unknown>,
+  nodes: readonly TreeNodeData[],
+  isPending: (id: string) => boolean,
+): boolean {
+  return nodes.some(
+    (n) =>
+      n.nodeType === "note" &&
+      (isPending(n.id) ||
+        (isNoteHiddenFromAi(n) &&
+          (!hiddenAtRead.has(n.id) || hiddenAtRead.get(n.id) !== n.updatedAt))),
+  );
+}
 
 async function readReviewPlan({
   projectId,
@@ -109,12 +159,21 @@ async function readReviewPlan({
     excluded.set(id, (excluded.get(id) ?? true) && hidden);
   }
   // 仕掛けが一つもない行は、公開を確認できた行に含めない。
-  const existingForeshadows = rows
-    .filter((row) => !row.abandoned)
-    .map((row) => ({
-      ...readForeshadowReviewFields(row),
-      excludedFromAi: archived.has(row.id) || excluded.get(row.id),
-    }));
+  const existingForeshadows = await Promise.all(
+    rows
+      .filter((row) => !row.abandoned)
+      .map(async (row) => {
+        const fields = readForeshadowReviewFields(row);
+        return {
+          ...fields,
+          intent:
+            typeof fields.intent === "string"
+              ? await foreshadowIntentForAi(fields.intent)
+              : fields.intent,
+          excludedFromAi: archived.has(row.id) || excluded.get(row.id),
+        };
+      }),
+  );
   const planDigest = await digestStableJson({
     activeSessionId,
     exclusions,
@@ -130,7 +189,20 @@ async function readReviewPlan({
       exclusions.every((id, i) => chat.excludedAutoEntryIds[i] === id)
     );
   };
-  return { existingForeshadows, setupScenes, planDigest, chatIsCurrent };
+  const hiddenAtRead = hiddenNotesOf(listTreeNodes());
+  const noteExposureChanged = () =>
+    noteExposureChangedSince(
+      hiddenAtRead,
+      listTreeNodes(),
+      isNoteExclusionPending,
+    );
+  return {
+    existingForeshadows,
+    setupScenes,
+    planDigest,
+    chatIsCurrent,
+    noteExposureChanged,
+  };
 }
 
 export async function reviewChronicleForeshadows(
@@ -214,6 +286,7 @@ export async function reviewChronicleForeshadows(
               ipcDispatchGuard: {
                 allow: () => {
                   if (!current() || !plan.chatIsCurrent()) stopped = "changed";
+                  else if (plan.noteExposureChanged()) stopped = "changed";
                   else if (blockNarrativeAiTask()) stopped = "blocked";
                   return !stopped;
                 },
