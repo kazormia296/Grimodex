@@ -157,6 +157,7 @@ import {
   noteEventWrite,
   writesReadEvent,
 } from "./mastraEventWriteReads.js";
+import { fieldAuthorityRefusalText } from "../shared/agentFieldAuthorityRefusalText.js";
 import { runMastraWriteForAgent } from "./mastraWriteRefusal.js";
 import {
   resolveStaleApprovalLinks,
@@ -3199,6 +3200,7 @@ export function createMastraTurnOwner(
         tokensUsed: number,
         outcome: ApprovalLinkOutcome,
         result: Parameters<typeof mastraApprovalText>[1],
+        fieldRefusal: string | null,
       ) => {
         const write = writeToolResults.get(key);
         writeToolResults.delete(key);
@@ -3218,7 +3220,8 @@ export function createMastraTurnOwner(
             ? `${call.name} completed`
             : outcome === "unknown"
               ? "MASTRA_AGENT_WRITE_RESULT_INVALID"
-              : mastraApprovalText(request.loop.language, result),
+              : (fieldRefusal ??
+                mastraApprovalText(request.loop.language, result)),
         };
       };
       const executeWrite = async (
@@ -3243,6 +3246,7 @@ export function createMastraTurnOwner(
         const approval = turn.approval;
         let exchange: DetachedSettlement | undefined;
         let nativeFailure: ReturnType<typeof detachedNativeFailure> | undefined;
+        let fieldRefusal: string | null = null;
         let settlement:
           | ((outcome: ApprovalLinkOutcome) => Promise<void>)
           | undefined;
@@ -3587,6 +3591,14 @@ export function createMastraTurnOwner(
                 // AI 向けの固定文に変換される前に、Native 自身の断りを識別する。
                 return write.catch((error: unknown) => {
                   nativeFailure = detachedNativeFailure(command, error);
+                  if (
+                    name === "remove_event_relation" &&
+                    error instanceof Error
+                  )
+                    fieldRefusal = fieldAuthorityRefusalText(
+                      error.message,
+                      request.loop.language,
+                    );
                   throw error;
                 });
               },
@@ -3702,6 +3714,7 @@ export function createMastraTurnOwner(
                       nativeFailure === "failed"
                         ? { kind: "executionFailed" }
                         : exchange?.result,
+                      fieldRefusal,
                     );
                     await record(outcome).catch(linkFailed);
                   };
@@ -4265,13 +4278,18 @@ export function createMastraTurnOwner(
           if (recordIndex !== undefined) {
             const record = toolCallRecords[recordIndex];
             if (record && record.name === toolName) {
+              const row = uiResult?.summary ?? summary;
+              const refusal =
+                !writeResult && writeToolNames.some((name) => name === toolName)
+                  ? fieldAuthorityRefusalText(row, request.loop.language)
+                  : null;
               toolCallRecords[recordIndex] = {
                 ...record,
                 params: refusedApprovalArgs.get(toolCallId) ?? record.params,
                 resultSummary:
                   turn.recordingRefused && summary === MASTRA_WRITE_REFUSED
                     ? MASTRA_WRITE_REFUSED_SUMMARY
-                    : (uiResult?.summary ?? summary),
+                    : (refusal ?? row),
                 tokensUsed: uiResult?.tokensUsed ?? tokens,
                 ...(uiResult?.undoId ? { undoId: uiResult.undoId } : {}),
                 ...(writeResult ? { content: writeResult.content } : {}),
