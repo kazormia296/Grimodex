@@ -261,6 +261,9 @@ interface RendererModules {
       >,
     ): void;
   };
+  "@/application/project/projectRuntime": {
+    registerProjectRuntime(port: { applyMetadata: () => void }): void;
+  };
   "@/features/project/projectStore": {
     useProjectStore: {
       getState(): {
@@ -1115,6 +1118,10 @@ describe("tree text history against the current Native row", () => {
       resetPhaseStateForProject: () => {},
       resetUnplacedBeatsForProject: () => {},
     });
+    const { registerProjectRuntime } = await renderer(
+      "@/application/project/projectRuntime",
+    );
+    registerProjectRuntime({ applyMetadata: () => {} });
     const create = () =>
       useProjectStore.getState().createNewProject({ title: "二つ目" });
     const key = `tree-synopsis\u0000${id}`;
