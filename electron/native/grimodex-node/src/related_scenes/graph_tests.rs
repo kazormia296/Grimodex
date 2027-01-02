@@ -1955,6 +1955,8 @@ thread_local! {
 async fn begin_blocking_enters_automatic_selection_only_for_the_extended_form() {
     let fixture = Fixture::with(true, false);
     let state = &fixture.state;
+    // 製品は作業場を開く時に世代を進める。世代 0 のままでは開始が断られる。
+    state.semantic.rotate_workspace_epoch();
     let path = fixture.root.to_string_lossy();
     grimodex_db::state::active_database(&state.ws)
         .unwrap()
