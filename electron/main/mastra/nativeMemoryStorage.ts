@@ -98,6 +98,23 @@ function encodeObservationalFields(fields: Record<string, unknown>) {
   return JSON.parse(JSON.stringify(stored)) as Record<string, unknown>;
 }
 
+type MessageFilter = NonNullable<
+  Parameters<MemoryStorage["listMessages"]>[0]["filter"]
+>;
+
+/** N-API は Date を空の object として渡すので、期間の両端を文字列にする。 */
+function nativeDateRange({
+  start,
+  end,
+  ...bounds
+}: NonNullable<MessageFilter["dateRange"]>) {
+  return {
+    ...bounds,
+    ...(start === undefined ? {} : { start: isoDate(start) }),
+    ...(end === undefined ? {} : { end: isoDate(end) }),
+  };
+}
+
 function nativeOrderBy(orderBy: StorageOrderBy) {
   switch (orderBy.direction) {
     case undefined:
@@ -293,7 +310,8 @@ export class NativeMemoryStorage extends MemoryStorage {
     private readonly assertMessagesCanBeSaved?: () => void,
     private readonly turnHistory?: {
       readonly threadId: string;
-      readonly onUnavailable: () => void;
+      /** `null` の回は、昔の行を読まない（履歴は画面が渡す）。 */
+      readonly onUnavailable: (() => void) | null;
     },
     private readonly providerIdsBySdkId?: Map<string, string>,
     private readonly getSaveRun?: () =>
@@ -408,6 +426,15 @@ export class NativeMemoryStorage extends MemoryStorage {
       orderBy?.direction === "DESC" &&
       typeof perPage === "number"
     ) {
+      const { onUnavailable } = this.turnHistory;
+      if (!onUnavailable)
+        return {
+          messages: [],
+          total: 0,
+          page: page ?? 0,
+          perPage,
+          hasMore: false,
+        };
       const { historyUnavailable, ...result } = this.decodeMessages<
         Page & { historyUnavailable?: true }
       >(
@@ -420,7 +447,7 @@ export class NativeMemoryStorage extends MemoryStorage {
           perPage,
         }),
       );
-      if (historyUnavailable === true) this.turnHistory.onUnavailable();
+      if (historyUnavailable === true) onUnavailable();
       return result;
     }
     return this.decodeMessages<
@@ -435,7 +462,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         ...(orderBy === undefined ? {} : { orderBy: nativeOrderBy(orderBy) }),
         ...(filter?.dateRange === undefined
           ? {}
-          : { dateRange: filter.dateRange }),
+          : { dateRange: nativeDateRange(filter.dateRange) }),
         ...(filter?.metadata === undefined
           ? {}
           : { metadata: filter.metadata }),

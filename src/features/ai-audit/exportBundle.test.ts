@@ -912,6 +912,33 @@ describe("AI audit bundle export", () => {
     };
   }
 
+  it.each([
+    ["execution.cancelled", "cancelled_after_dispatch_outcome_unknown"],
+    ["execution.failed", "deadline_after_dispatch_outcome_unknown"],
+  ] as const)(
+    "exports the post-effect %s phase unchanged",
+    async (eventType, phase) => {
+      const terminal: AiAuditStoredEvent = {
+        ...event(1),
+        eventType,
+        pathId: "review",
+        payload: {
+          ...event(1).payload,
+          phase,
+          clientDispatchAttempted: true,
+          modelDispatched: null,
+          providerReceiptObserved: null,
+        },
+      };
+      const result = await buildAiAuditBundle("project-1", {
+        generatedAt,
+        dependencies: singleEventDependencies(terminal),
+      });
+      const ledger = unzipSync(result.bytes)["ledger/project-events.jsonl"];
+      expect(parseAiAuditJsonl(strFromU8(ledger))).toEqual([terminal]);
+    },
+  );
+
   it("保存時の省略より前の回も書き出す写しだけを省略し、後続のハッシュをつなぐ", async () => {
     const signature = JSON.stringify({ id: "rs", ec: "old-opaque" });
     const visible = { signature: '{"id":"example","ec":"visible"}' };

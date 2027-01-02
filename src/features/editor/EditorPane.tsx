@@ -71,7 +71,7 @@ import { useImeDiagnostics } from "@/features/editor/useImeDiagnostics";
 import { useCharacterFade } from "@/features/editor/useCharacterFade";
 import { useTateChuYoko } from "@/features/editor/useTateChuYoko";
 import { useShowInvisibles } from "@/features/editor/useShowInvisibles";
-import { useCodexCompletion } from "@/features/editor/codexCompletion/useCodexCompletion";
+import { useCodexTypingAids } from "@/features/editor/useCodexTypingAids";
 import { useEditorViewReady } from "@/features/editor/useEditorViewReady";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { isInlineAiSaveBlocked } from "@/features/editor/editorEventPolicy";
@@ -106,7 +106,7 @@ import type { InlineAiCommand } from "@/features/editor/inlineAi/inlineAiTypes";
 import { resolvePhoneEditorGroup } from "@/features/editor/phoneEditorGroup";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useRequestedEditorFocus } from "@/features/editor/useRequestedEditorFocus";
-import { revealJumpTarget } from "./revealJumpTarget";
+import { revealJumpTarget, selectAndReveal } from "./revealJumpTarget";
 import { createSplitLineage } from "./document/splitLineage";
 import { shouldPromptSynopsis } from "@/features/editor/synopsisSuggestion";
 import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestionStore";
@@ -947,16 +947,7 @@ export function EditorPane({
         .consumeJump(navigationSceneId);
       if (!consumed) return;
       pendingCursorRestoreRef.current = null;
-      const docSize = editor.state.doc.content.size;
-      if (consumed.toPos > docSize) {
-        revealJumpTarget(editor);
-        return;
-      }
-      editor
-        .chain()
-        .setTextSelection({ from: consumed.fromPos, to: consumed.toPos })
-        .run();
-      revealJumpTarget(editor);
+      selectAndReveal(editor, consumed);
     };
     consumePendingJump();
     const unsubscribe = useForeshadowNavStore.subscribe((state, prev) => {
@@ -1330,7 +1321,7 @@ export function EditorPane({
   useCharacterFade(mountedEditor);
   useTateChuYoko(mountedEditor);
   useShowInvisibles(mountedEditor);
-  useCodexCompletion(mountedEditor, !isEntryMode && !readOnly);
+  useCodexTypingAids(mountedEditor, activeNode, !isEntryMode && !readOnly);
   useAttribution(dbNativeEditor);
 
   // インライン AI コマンドの起動を1箇所に集約する。slash メニュー(下の

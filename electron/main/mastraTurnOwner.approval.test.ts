@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
+import { TOOL_INPUT_NOT_OBJECT_MESSAGE } from "../shared/agentToolFailure.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
 import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
 import { consumeAndBindAgentAuthorityCapability } from "./ipc.js";
@@ -13,6 +14,15 @@ vi.mock("./shellCommands.js", () => ({
   buildShellCommandHandlers: () => ({}),
   registerShellBridgeHandlers: vi.fn(),
 }));
+
+/** e1 の詳細を AI が読んだ後の回にする。 */
+const readEvents = vi.hoisted(() => new Map([["e1", 1]]));
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
 
 afterEach(() => vi.useRealTimers());
 const tools = [
@@ -81,6 +91,25 @@ it("6件目の上限拒否を、他の拒否と同じ形で AI に返す", async
       },
     ]),
   });
+});
+
+it("引数を読めなかった呼び出しは、承認の用意をせずに断る", async () => {
+  const { approval } = approvalFixture(false);
+  const resolveRun = vi.spyOn(approval.recorder, "resolveRun");
+  const unreadable = {
+    id: "call",
+    name: "apply_ai_tree_plan" as const,
+    input: {},
+    inputUnreadable: true,
+  };
+  const h = fixture([unreadable], "", { approval });
+  const result = await h.run();
+  expect(result.toolCallRecords.map((r) => r.resultSummary)).toEqual([
+    TOOL_INPUT_NOT_OBJECT_MESSAGE,
+  ]);
+  expect(resolveRun).not.toHaveBeenCalled();
+  expect(approval.recorder.openApproval).not.toHaveBeenCalled();
+  expect(h.writer).not.toHaveBeenCalled();
 });
 
 it("承認が表示されている間は同じ窓の UI 道具を待たせる", async () => {

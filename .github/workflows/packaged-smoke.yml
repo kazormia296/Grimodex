@@ -176,7 +176,7 @@ jobs:
         run: node scripts/ensure-electron-binary.mjs
 
       # release と同じ native の段（seam なしの worker の build と検査を含む）。build の env を足さない
-      - name: Build licensed native runtime, MCP sidecar, and seam-free graph worker
+      - name: Build freeware native runtime, MCP sidecar, and seam-free graph worker
         run: pnpm electron:native:release
 
       - name: Build Electron main, preload, and renderer

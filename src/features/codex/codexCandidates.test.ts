@@ -13,6 +13,7 @@ function cand(surface: string, count = 2): CodexCandidate {
     count,
     firstSceneId: "s1",
     context: "",
+    forAi: { surface, lemma: surface, count, context: "" },
   };
 }
 

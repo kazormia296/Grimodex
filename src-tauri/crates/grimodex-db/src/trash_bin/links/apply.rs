@@ -73,6 +73,16 @@ fn shape(row: &Value, n: usize) -> bool {
     row.as_object().is_some_and(|r| r.len() == n)
 }
 
+pub(super) enum Mode {
+    Undo {
+        after: Option<i64>,
+        recreated_scene: bool,
+    },
+    Copy {
+        withhold_sessions: bool,
+    },
+}
+
 pub(super) fn write(
     conn: &Connection,
     project: &str,
@@ -80,34 +90,34 @@ pub(super) fn write(
     original: &str,
     id: &str,
     (receipt, raw): (&str, &str),
-    withhold_sessions: bool,
+    mode: Mode,
 ) -> anyhow::Result<Outcome> {
     let mut outcome = Outcome::default();
     let Ok(mut snapshot) = serde_json::from_str::<Snapshot>(raw) else {
         outcome.skip("unknown", UNREADABLE, 1);
         return Ok(outcome);
     };
-    if id == original {
-        for &name in NEW_LINKS {
-            snapshot.rows.remove(name);
-            snapshot.mismatch.remove(name);
-            snapshot.unreadable.remove(name);
-        }
-    }
+    let (after, recreated_scene, withhold_sessions) = match mode {
+        Mode::Undo {
+            after,
+            recreated_scene,
+        } => (after, recreated_scene, false),
+        Mode::Copy { withhold_sessions } => (None, false, withhold_sessions),
+    };
     if kind == "scene" {
         for name in SCENE_DIRECT {
-            if id == original {
-                // 元の番号への取り消しでは、場面のラベルとピンの控えは使わない。
+            if id == original && !recreated_scene {
                 snapshot.rows.remove(name);
                 snapshot.mismatch.remove(name);
                 snapshot.unreadable.remove(name);
-            } else if let Some(counts) = &mut snapshot.unsaved {
+            } else if let Some(count) = snapshot.unsaved.as_mut().and_then(|c| c.get_mut(name)) {
                 // 予約件数のうち、控えに行も判定結果もない分だけを旧形式の未保存として扱う。
-                if let Some(count) = counts.get_mut(name) {
-                    let saved = snapshot.rows.get(name).map_or(0, Vec::len)
-                        + snapshot.mismatch.get(name).copied().unwrap_or_default()
-                        + snapshot.unreadable.get(name).copied().unwrap_or_default();
-                    *count = count.saturating_sub(saved);
+                let saved = snapshot.rows.get(name).map_or(0, Vec::len)
+                    + snapshot.mismatch.get(name).copied().unwrap_or_default()
+                    + snapshot.unreadable.get(name).copied().unwrap_or_default();
+                *count = count.saturating_sub(saved);
+                if recreated_scene && *count > 0 {
+                    outcome.skip(name, NOT_SAVED, *count);
                 }
             }
         }
@@ -128,7 +138,6 @@ pub(super) fn write(
     if kind == "codex-entry" && id == original {
         owner.undo_phase_values(&snapshot.phase_values, &mut outcome)?;
     }
-    // 「元に戻す」は元の番号で戻すので、控えない分の件数はゴミ箱の復元でだけ知らせる。
     if id != original {
         for link in &snapshot.discarded {
             outcome.skip(&link.kind, &link.reason, link.count);
@@ -163,7 +172,7 @@ pub(super) fn write(
     for (name, rows) in groups {
         for (index, row) in rows.iter().enumerate() {
             // 作者が外した固定は、コンテキストの設定より先に理由にする。
-            if owner.released(name, row)? {
+            if owner.released(name, row, after)? {
                 outcome.skip(name, NOT_RESTORED, 1);
                 continue;
             }
@@ -216,12 +225,14 @@ impl Outcome {
     // 通常の復元と保留の再開のどちらも、番号を解決してから最初の書込みの前に一度だけ控える。
     fn collect_before(&mut self, owner: &Owner<'_>, row: &Value) -> anyhow::Result<Skip> {
         for field in ["event_id", "foreshadow_id"] {
-            let Some(mut peer) = key(row, field) else {
-                continue;
+            let peer = match (owner.kind, field) {
+                ("foreshadow", "foreshadow_id") => owner.id,
+                ("foreshadow", _) => continue,
+                _ => match key(row, field) {
+                    Some(peer) => peer,
+                    None => continue,
+                },
             };
-            if field == "foreshadow_id" && owner.kind == "foreshadow" {
-                peer = owner.id;
-            }
             let before = match self.before.entry((field, peer.to_owned())) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
@@ -383,8 +394,30 @@ impl Owner<'_> {
         )
     }
 
-    /// 作者が削除後に外した・付け替えた回収先や、外した固定を復元しない。
-    fn released(&self, name: &str, row: &Value) -> anyhow::Result<bool> {
+    /// 削除後に作者が付け替えた欄や、外した回収先・固定は、付け替え先が消えていても書かない。
+    fn released(&self, name: &str, row: &Value, after: Option<i64>) -> anyhow::Result<bool> {
+        if let Some(after) = after {
+            let reference = match name {
+                "reveal" => Some(("event", "event_id", "/revealSceneId")),
+                "authorReveal" => Some(("event", "event_id", "/authorRevealSceneId")),
+                "eventPrimary" => Some(("event", "event_id", "/primaryCodexId")),
+                "eventLocation" => Some(("event", "event_id", "/locationCodexId")),
+                "povCharacter" => Some(("scene", "scene_id", "/povCharacterId")),
+                "location" => Some(("scene", "scene_id", "/locationId")),
+                "phaseAnchor" => Some(("codex_phase", "phase_id", "/anchorNodeId")),
+                "snippetScene" => Some(("snippet", "snippet_id", "/sceneId")),
+                "plotStart" => Some(("plot_thread", "thread_id", "/startNodeId")),
+                "plotEnd" => Some(("plot_thread", "thread_id", "/endNodeId")),
+                _ => None,
+            };
+            if let Some((kind, field, path)) = reference {
+                if let Some(target) = key(row, field) {
+                    return Ok(history::reassigned(
+                        self.conn, self.project, after, kind, target, path,
+                    )?);
+                }
+            }
+        }
         if self.kind == "scene"
             && (name == "payoffScene" || (name == "payoffs" && row["is_primary"] == 1))
         {
@@ -555,7 +588,7 @@ impl Owner<'_> {
         let invalid = Ok(Some(UNREADABLE));
         let changed = match name {
             "childEntry" | "povCharacter" | "location" | "phaseAnchor" | "snippetScene"
-                if !undo && self.target(name, row).is_some() =>
+                if self.target(name, row).is_some() =>
             {
                 return self.reference(name, row, outcome);
             }
@@ -645,6 +678,50 @@ impl Owner<'_> {
                 crate::foreshadow::restore_payoff_scene_in_tx(
                     conn, project, foreshadow, scene, from, to,
                 )?
+            }
+            "setups" | "payoffs" | "payoffSupport" if self.kind == "foreshadow" => {
+                let Some(scene) = key(row, "sceneId") else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("tree_nodes", scene)? {
+                    return Ok(Some(reason));
+                }
+                if name == "payoffs"
+                    && row["isPrimary"] == 1
+                    && history::payoff_released(conn, project, id, None)?
+                {
+                    return Ok(Some(NOT_RESTORED));
+                }
+                let mut child = row.clone();
+                let now = Utc::now().timestamp_millis();
+                child["foreshadowId"] = json!(id);
+                child["createdAt"] = json!(now);
+                child["updatedAt"] = json!(now);
+                return crate::narrative_extraction::restore_foreshadow_scene_link(
+                    conn, name, child, scene,
+                );
+            }
+            "codexLink" if self.kind == "foreshadow" => {
+                let Some(entry) = key(row, "codexEntryId") else {
+                    return invalid;
+                };
+                if let Some(reason) = self.peer("codex_entries", entry)? {
+                    return Ok(Some(reason));
+                }
+                // 項目の結びには固有の番号がないので、元の伏線と先に戻した写しを調べる。
+                let occupied: bool = conn.query_row(
+                    &format!("{RESTORED_IDS}
+                        SELECT EXISTS(SELECT 1 FROM foreshadows f
+                        WHERE f.project_id=?1 AND f.id IN copies AND (f.id=?3 OR EXISTS(
+                            SELECT 1 FROM foreshadow_codex_links l
+                            WHERE l.foreshadow_id=f.id AND l.codex_entry_id=?4)))"),
+                    [project, "foreshadow", self.original, entry],
+                    |r| r.get(0),
+                )?;
+                if occupied {
+                    return Ok(Some(OCCUPIED));
+                }
+                usize::from(crate::foreshadow::restore_codex_link_in_tx(conn, id, entry)?)
             }
             "setups" | "payoffs" | "payoffSupport" if self.kind == "scene" => {
                 let Some(foreshadow) = key(row, "foreshadow_id") else {
@@ -1068,9 +1145,9 @@ impl Owner<'_> {
             }
             _ => return invalid,
         };
-        // ゴミ箱専用の行は「元に戻す」の知らせに含めない。
-        if !(NEW_LINKS.contains(&name)
-            || (self.kind == "scene" && matches!(name, "label" | "scenePin")))
+        // 写しを先に戻した際の通知用の印は、従来と同じ種類だけに付ける。
+        if !(matches!(name, "sceneEvent" | "eventPrimary" | "eventLocation")
+            || (self.kind == "scene" && SCENE_DIRECT.contains(&name)))
         {
             outcome.wrote_links |= changed > 0;
         }
@@ -1105,6 +1182,7 @@ pub(in crate::trash_bin) fn finish(
     payload: &Value,
     restored: &mut super::super::RestoredStructure,
     outcome: &mut Outcome,
+    deleted_foreshadow: Option<unsaved::DeletedForeshadow>,
 ) -> anyhow::Result<()> {
     let Some(original) = key(payload, "originalId") else {
         return Ok(());
@@ -1179,6 +1257,9 @@ pub(in crate::trash_bin) fn finish(
         if let Some(reason) = owner.connect(name, &row, 0, outcome)? {
             outcome.skip(name, reason, 1);
         }
+    }
+    if let Some(before) = deleted_foreshadow {
+        owner.restore_children(before, outcome)?;
     }
     pending::resume(&owner, outcome)?;
     outcome.append_changes(conn, project)

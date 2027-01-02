@@ -1,3 +1,4 @@
+import type { SendVisibilityGuard } from "@/features/ai-context/sendVisibilityGuard";
 import type { SendSources } from "@/features/ai-context/sendExclusion";
 import type { AiAuditTransportContext } from "@/features/ai-audit/transportContext";
 
@@ -37,7 +38,13 @@ export function chatSourcesForSend(prepared: object) {
 
 export interface ChatSendContext extends AiAuditTransportContext {
   sendSources?: ChatSendSources;
-  onRebuilt?: (system: ChatSystem, executionId: string) => void;
+  /** 照合を通った送信の IPC 直前に同期で呼ぶ。組み直さなければ system は未指定。 */
+  onSendAccepted?: (
+    system: ChatSystem | undefined,
+    executionId: string,
+  ) => void;
+  /** 同じ回の送信で共有する、作品の見せ方の版の控え。省けば送信ごとに作る。 */
+  visibilityGuard?: SendVisibilityGuard;
 }
 
 export function replaceChatSystem(

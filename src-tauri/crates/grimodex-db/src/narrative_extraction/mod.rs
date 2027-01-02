@@ -318,6 +318,7 @@ mod scope_authority_runtime;
 mod semantic_bindings;
 mod semantic_epoch;
 mod semantic_index_diagnostics;
+mod sent_mentions;
 mod source_revision;
 #[cfg(test)]
 mod reprepare_cost_tests;

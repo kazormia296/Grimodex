@@ -345,7 +345,6 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
     let mut citations: Vec<Citation> = Vec::new();
     let mut native_tool_uses = 0usize;
     let mut last_call_id: Option<String> = None;
-    let mut saw_function_call = false;
 
     if let Some(output) = result["output"].as_array() {
         for item in output {
@@ -439,7 +438,6 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
                     }
                 }
                 Some("function_call") => {
-                    saw_function_call = true;
                     let call_id = item["call_id"].as_str().unwrap_or("").to_string();
                     let name = item["name"].as_str().unwrap_or("").to_string();
                     // 低信頼 provider では mutating ツールを silent drop(Chat 経路と対称)。
@@ -448,14 +446,13 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
                     {
                         continue;
                     }
-                    let args_str = item["arguments"].as_str().unwrap_or("{}");
-                    let input: Value =
-                        serde_json::from_str(args_str).unwrap_or(Value::Object(Default::default()));
+                    let (input, input_unreadable) = crate::read_tool_args(&item["arguments"]);
                     last_call_id = Some(call_id.clone()).filter(|id| !id.is_empty());
                     blocks.push(ResponseBlock::ToolUse {
                         id: call_id,
                         name,
                         input,
+                        input_unreadable,
                     });
                     native_tool_uses += 1;
                 }
@@ -469,14 +466,13 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
     let status = result["status"].as_str().unwrap_or("completed");
     let incomplete = status == "incomplete";
 
-    // ツール呼び出しが(drop 後も)残れば tool_use。全て drop されたら通常終了に戻す。
-    let stop_reason = if native_tool_uses > 0 {
-        "tool_use"
-    } else if saw_function_call {
-        // 全 function_call が mutating で drop された → 通常終了扱い。
-        "end_turn"
-    } else if incomplete {
+    // 打ち切りを先に見る：途中で切れた応答のツールは 1 つも実行しない(引数がどこまで
+    // 届いたか分からない)。続いて、ツール呼び出しが(drop 後も)残れば tool_use、
+    // 無い・全て drop されたなら通常終了。
+    let stop_reason = if incomplete {
         "length"
+    } else if native_tool_uses > 0 {
+        "tool_use"
     } else {
         "end_turn"
     }
@@ -501,7 +497,7 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
 /// 非ストリーミング/単発の最初の出力テキストを取り出す(校閲 post-effect 用)。
 /// `output_text`(集約フィールド、互換 gateway では欠落しうる) → `output[].message.
 /// output_text` の順で探す。
-fn extract_first_output_text(result: &Value) -> anyhow::Result<String> {
+pub(crate) fn extract_first_output_text(result: &Value) -> anyhow::Result<String> {
     if let Some(s) = result["output_text"].as_str() {
         if !s.is_empty() {
             return Ok(s.to_string());
@@ -1562,7 +1558,9 @@ mod tests {
         assert_eq!(resp.stop_reason, "tool_use");
         assert_eq!(resp.blocks.len(), 1);
         match &resp.blocks[0] {
-            ResponseBlock::ToolUse { id, name, input } => {
+            ResponseBlock::ToolUse {
+                id, name, input, ..
+            } => {
                 assert_eq!(id, "call_42");
                 assert_eq!(name, "search_codex");
                 assert_eq!(input["q"], "鍵");
@@ -1624,6 +1622,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resp.stop_reason, "length");
+    }
+
+    #[test]
+    fn parse_output_incomplete_never_asks_to_run_tools() {
+        for block_mutating_on_native in [false, true] {
+            for (name, arguments) in [
+                ("search_codex", "{\"query\":\"a\"}"),
+                ("search_codex", "{\"query\":\"a"),
+                ("create_event", "{}"),
+            ] {
+                let result = json!({
+                    "status": "incomplete",
+                    "incomplete_details": { "reason": "max_output_tokens" },
+                    "output": [
+                        { "type": "function_call", "call_id": "c1",
+                          "name": name, "arguments": arguments }
+                    ]
+                });
+                let resp = parse_output(
+                    &result,
+                    &ParseResponsesOptions {
+                        block_mutating_on_native,
+                    },
+                )
+                .unwrap();
+                assert_eq!(resp.stop_reason, "length", "{name} {arguments}");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_output_tool_arguments_separate_empty_from_unreadable() {
+        for (arguments, input, unreadable) in [
+            (json!("{\"query\":\"a\"}"), json!({ "query": "a" }), false),
+            (json!({ "query": "a" }), json!({ "query": "a" }), false),
+            (json!("{}"), json!({}), false),
+            (json!(""), json!({}), false),
+            (json!("{\"query\":\"a"), json!({}), true),
+            (json!("[1]"), json!({}), true),
+        ] {
+            let result = json!({
+                "status": "completed",
+                "output": [
+                    { "type": "function_call", "call_id": "c1",
+                      "name": "search_codex", "arguments": arguments }
+                ]
+            });
+            let resp = parse_output(
+                &result,
+                &ParseResponsesOptions {
+                    block_mutating_on_native: false,
+                },
+            )
+            .unwrap();
+            let resp = serde_json::to_value(&resp).unwrap();
+            let call = &resp["blocks"][0];
+            assert_eq!(resp["stopReason"], "tool_use", "{arguments}");
+            assert_eq!(call["input"], input, "{arguments}");
+            let mark = unreadable.then_some(json!(true));
+            assert_eq!(call.get("inputUnreadable"), mark.as_ref(), "{arguments}");
+        }
     }
 
     #[test]
@@ -2257,7 +2316,9 @@ mod responses_live_tests {
         for b in &r1.blocks {
             match b {
                 ResponseBlock::Text { content: c } => content.push_str(c),
-                ResponseBlock::ToolUse { id, name, input } => {
+                ResponseBlock::ToolUse {
+                    id, name, input, ..
+                } => {
                     if first_call_id.is_empty() {
                         first_call_id = id.clone();
                     }

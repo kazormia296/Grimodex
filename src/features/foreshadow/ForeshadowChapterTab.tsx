@@ -9,10 +9,14 @@ import { getChapterForeshadowStats } from "./api";
 import type { AuditCandidate, ChapterForeshadowStats } from "./types";
 
 export function ForeshadowChapterTab() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { nodes } = useSceneStore();
-  const { auditingChapterIds, auditResults, auditChapter } =
-    useForeshadowStore();
+  const {
+    auditingChapterIds,
+    auditResults,
+    auditUnreadableScenes,
+    auditChapter,
+  } = useForeshadowStore();
 
   const chapters = nodes.filter((n) => n.nodeType === "folder" && !n.parentId);
 
@@ -63,6 +67,7 @@ export function ForeshadowChapterTab() {
         const chapterStats = stats[chapter.id];
         const isAuditing = auditingChapterIds.has(chapter.id);
         const results = auditResults[chapter.id] ?? [];
+        const unreadable = auditUnreadableScenes[chapter.id] ?? [];
 
         return (
           <div key={chapter.id} className="border-b border-border/50">
@@ -106,6 +111,22 @@ export function ForeshadowChapterTab() {
                 {t("foreshadow.chapter.audit", "AI 監査")}
               </button>
             </div>
+
+            {/* 章を畳んでいても、確認していない場面を見せる */}
+            {unreadable.length > 0 && (
+              <p
+                role="status"
+                className="break-words pb-1.5 pl-6 pr-3 text-[10px] text-muted-foreground"
+              >
+                {t("common.unreadableScenes", {
+                  scenes: new Intl.ListFormat(i18n.language, {
+                    style: "narrow",
+                  }).format(
+                    unreadable.map((title) => title || t("common.untitled")),
+                  ),
+                })}
+              </p>
+            )}
 
             {/* Expanded: audit results */}
             {isExpanded && results.length > 0 && (

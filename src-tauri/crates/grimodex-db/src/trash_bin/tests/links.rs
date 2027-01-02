@@ -1,6 +1,8 @@
 use super::*;
 
+mod foreshadow_restore;
 mod payoff;
+mod undo;
 
 fn count(db: &Database, sql: &str) -> anyhow::Result<i64> {
     db.with_conn(|conn| Ok(conn.query_row(sql, [], |r| r.get(0))?))

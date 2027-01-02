@@ -13,6 +13,7 @@ import { IpcInvokeError, isD2aEgressDenied } from "@/lib/tauri";
 import type { ProjectContext } from "@/features/chat/contextBuilder";
 import { isCodexContextReadError } from "@/features/chat/context/codexContextReadError";
 import { isTruncatedStopReason } from "@/features/chat/agent/agentTypes";
+import type { AgentLoopResult } from "@/features/chat/agent/agentLoop";
 import type { CodexAppItem } from "@/features/chat/codexAppApi";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { fetchProjectContext as fetchProjectContextAtom } from "@/features/project/contextAtoms";
@@ -47,7 +48,8 @@ function hasMastraFailureCode(message: string): boolean {
 }
 
 /**
- * 入力の全体が AI の上限を超えたと明言する文だけを当てる。単独の「too long」
+ * 入力の全体が AI の上限を超えたと明言する文と、必ず入れる焦点の文だけで入力の枠を超えた時の
+ * 文（`RequiredFocusBudgetError`）だけを当てる。単独の「too long」
  * や出力の上限、道具の引数の長さ、429・401 の判定（再試行に使う分類）は当てない。
  * 分類（classifyError）は変えず、表示の文だけをこの関数で決める。
  */
@@ -55,7 +57,8 @@ export function isContextWindowOverflow(message: string): boolean {
   return (
     /\bAI_CONTEXT_WINDOW_EXCEEDED\b/.test(message) ||
     /\bcontext_length_exceeded\b/i.test(message) ||
-    /\bcontext window exceeded\b/i.test(message)
+    /\bcontext window exceeded\b/i.test(message) ||
+    message.includes("required focus context exceeds the available budget")
   );
 }
 
@@ -219,13 +222,17 @@ export {
   createAssistantReplacement,
   createAssistantRowReservation,
   replacesOriginalReply,
+  historyToSend,
   sendableHistory,
   parseMetadataRecord,
 } from "./chatAssistantRowReservation";
+export { readSentSummaries } from "./chatSummaryRestore";
 
 export { isTruncatedStopReason };
 export {
   createDraftStream,
+  rebuiltSystemRecorder,
+  untilStoppedBeforeSend,
   runMastraChatStream,
   shouldUseMastraChatStream,
   normalTurnLoopOptions,
@@ -236,7 +243,7 @@ export {
   removeTurnRows,
   markFailedReply,
   mentionedScenesMetadata,
-  replaceReplyRow,
+  replaceReplyInView,
   retryOptions,
   settleReplyRow,
   userRowApi,
@@ -272,6 +279,7 @@ export function continuationReasonAfterTurn(
     !replacesOriginalReply({
       reserved: turn.reserved,
       normalEnd: turn.completedNormally,
+      // 普通に終わって続行できるのは上限に達した回で、道具の記録がある。本文の有無は区別しない。
       hasBody: true,
     });
   return keepsOriginal
@@ -279,12 +287,33 @@ export function continuationReasonAfterTurn(
     : agentContinuationReason(result, outputContinuable);
 }
 
-/** 上限の後に普通に答え終わった回も含め、最後まで普通に答え終わったか。 */
+/**
+ * 上限の後に普通に答え終わった回も含め、最後まで普通に答え終わったか。
+ * 断り・内容の制限・途中の中断で終わった回と、上限の後も道具を呼ぶ回は含まない。
+ */
 export function endedNormallyAfterTurn(
-  result: Parameters<typeof terminalWordForAgentLoop>[0],
+  result: Pick<
+    AgentLoopResult,
+    "stoppedReason" | "outputTruncated" | "endedEarly"
+  >,
   control: Parameters<typeof terminalWordForAgentLoop>[1],
 ): boolean {
-  return isNormalEndWord(terminalWordForAgentLoop(result, control));
+  return (
+    !result.endedEarly &&
+    isNormalEndWord(terminalWordForAgentLoop(result, control))
+  );
+}
+
+/**
+ * Agent の返答の終わり方の印。作り直しで元の返答と並ぶ行は、通常の経路
+ * （streamAssistantMetadata）と同じ印で見分け、次の送信から除く。
+ */
+export function agentEndMetadata(
+  result: Pick<AgentLoopResult, "outputTruncated" | "endedEarly">,
+  regenerating: boolean,
+): { output_truncated?: true; stop_reason?: "other" } {
+  if (result.outputTruncated) return { output_truncated: true };
+  return regenerating && result.endedEarly ? { stop_reason: "other" } : {};
 }
 
 export { classifyStreamEnd };

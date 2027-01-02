@@ -1,5 +1,6 @@
+import { Schema } from "@tiptap/pm/model";
 import { describe, it, expect } from "vitest";
-import { clampMarkRange, resolveAnchorLoads } from "./anchorLoads";
+import { markRangeIn, resolveAnchorLoads } from "./anchorLoads";
 
 // resolveAnchorLoads は 3 並列リード(allSettled) の結果を畳み込む純関数。
 // 検証対象の invariant は「部分適用」: 1 件が rejected でも残り 2 件は適用され、
@@ -95,30 +96,28 @@ describe("resolveAnchorLoads", () => {
   });
 });
 
-describe("clampMarkRange", () => {
-  it("returns the range unchanged when within doc size", () => {
-    expect(clampMarkRange(2, 5, 10)).toEqual({ from: 2, to: 5 });
+describe("markRangeIn", () => {
+  const schema = new Schema({
+    nodes: {
+      doc: { content: "paragraph+" },
+      paragraph: { content: "text*" },
+      text: {},
+    },
   });
+  // 「𠮷」は 2〜4、「野」は 4〜5。本文の長さは 6。
+  const doc = schema.node("doc", null, [
+    schema.node("paragraph", null, [schema.text("a𠮷野")]),
+  ]);
 
-  it("clamps both ends to doc size (stale anchor past doc end)", () => {
-    // from/to are beyond a now-shorter doc → both clamp to docSize, collapsing
-    // to an empty range → null (the addMark is skipped, no stale apply).
-    expect(clampMarkRange(8, 20, 6)).toBeNull();
-  });
-
-  it("clamps only the end when it overruns but start is still in range", () => {
-    expect(clampMarkRange(3, 20, 6)).toEqual({ from: 3, to: 6 });
-  });
-
-  it("returns null for an empty range (from === to)", () => {
-    expect(clampMarkRange(4, 4, 10)).toBeNull();
-  });
-
-  it("returns null for an inverted range (from > to)", () => {
-    expect(clampMarkRange(7, 2, 10)).toBeNull();
-  });
-
-  it("returns null when the whole range is at/after doc end", () => {
-    expect(clampMarkRange(6, 9, 6)).toBeNull();
+  it.each([
+    ["字の境目ならそのまま", 2, 4, { from: 2, to: 4 }],
+    ["終わりが字の途中なら後ろへ広げる", 1, 3, { from: 1, to: 4 }],
+    ["始まりが字の途中なら前へ広げる", 3, 5, { from: 2, to: 5 }],
+    ["本文の外は長さで切り詰める", 3, 99, { from: 2, to: 6 }],
+    ["本文の外だけの範囲は null", 6, 99, null],
+    ["空の範囲は null", 4, 4, null],
+    ["逆向きの範囲は null", 5, 2, null],
+  ])("%s", (_, from, to, expected) => {
+    expect(markRangeIn(doc, from, to)).toEqual(expected);
   });
 });

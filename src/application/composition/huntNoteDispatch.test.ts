@@ -1,9 +1,12 @@
 // @vitest-environment happy-dom
 import { readFileSync } from "node:fs";
+import type { SQL } from "drizzle-orm";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
+import { excludedHtml, htmlMention } from "@/lib/__fixtures__/sceneBodies";
 import i18next from "@/lib/i18n";
 import { ensureTokenizer } from "@/features/chat/contextBuilder";
 import { codexPhaseRead } from "@/features/chat/context/sources/codexPhaseRead.testSupport";
@@ -28,7 +31,11 @@ import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import { getSceneForeshadowContext } from "@/features/foreshadow/api";
-import { listNodes, loadSceneContent } from "@/features/tree/api";
+import {
+  listNodes,
+  loadSceneContent,
+  loadSceneContents,
+} from "@/features/tree/api";
 import { useTabStore } from "@/features/editor/tabStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useCodexStore } from "@/features/codex/codexStore";
@@ -69,7 +76,7 @@ vi.mock("@/features/tree/api", async (original) => ({
   loadSceneContent: vi.fn(async (id: string) =>
     id === "note" ? saved.content : doc("場面の文章"),
   ),
-  loadSceneContents: async () => new Map([["note", saved.content]]),
+  loadSceneContents: vi.fn(async () => new Map([["note", saved.content]])),
   updateNode: async (_id: string, patch: object) =>
     (saved = { ...saved, ...patch }),
 }));
@@ -145,7 +152,20 @@ let relations: {
   relationType: string;
 }[] = [];
 vi.mock("@/db/client", () => ({
-  db: { select: () => ({ from: () => ({ where: async () => people }) }) },
+  db: {
+    select: () => ({
+      from: () => ({
+        // id を指定した読み取りでは、実際の DB と同じく、ほかの項目を返さない。
+        where: async (condition: SQL) => {
+          const { params } = new SQLiteSyncDialect().sqlToQuery(condition);
+          const ids = params.filter((param) => param !== projectId);
+          return ids.length
+            ? people.filter(({ id }) => ids.includes(id))
+            : people;
+        },
+      }),
+    }),
+  },
 }));
 vi.mock("@/features/ai-context/sendExclusion", { spy: true });
 import { checkSendExclusions } from "@/features/ai-context/sendExclusion";
@@ -294,7 +314,7 @@ beforeAll(async () => {
             message: "fixture-stop",
           });
       }
-      return { ok: true, value: {} };
+      return { ok: true, value: { blocks: [] } };
     },
   });
 });
@@ -656,6 +676,548 @@ const codexRequest = (): ChatContextPreparationInput => ({
   chatScope: "codex",
   scopeAnchorId: "person",
 });
+
+const mentionBody = (text: string, prefix = "") =>
+  JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: prefix },
+          { type: "mention", attrs: { id: "person", label: "保存した旧名" } },
+          { type: "text", text },
+        ],
+      },
+    ],
+  });
+
+const bodySources = [
+  "今の場面",
+  "常時のノート",
+  "選んだノート",
+  "開いたノート",
+  "指定場面",
+  "場面なしの指定場面",
+  "場面なしのノート",
+  "章の集約",
+  "作品の集約",
+];
+it.each(
+  bodySources.flatMap((source) => [
+    [source, "doc"],
+    [source, "HTML"],
+  ]),
+)(
+  "本文の言及：%s（%s）で準備した後に除外した名前を system 全体と設定欄から外す",
+  async (source, format) => {
+    const closed = { ...person("hidden"), id: "closed", name: "隠した名前" };
+    people = [person("always"), closed];
+    const content =
+      format === "HTML"
+        ? `<p>${excludedHtml}${htmlMention("person")}が出航する。</p>`
+        : mentionBody("が出航する。");
+    const folder = makeNodeData({
+      id: "folder",
+      projectId,
+      nodeType: "folder",
+    });
+    const other = makeNodeData({
+      id: "other",
+      projectId,
+      nodeType: "scene",
+      parentId: folder.id,
+    });
+    const input = request(source === "開いたノート" ? "note" : "scene");
+    if (source.includes("ノート")) {
+      saved = {
+        ...note(source === "常時のノート" ? "always" : "mentioned"),
+        content,
+      };
+      if (source !== "常時のノート" && source !== "開いたノート")
+        input.mentionedSceneIds = ["note"];
+    } else if (source === "今の場面") {
+      vi.mocked(loadSceneContent).mockResolvedValueOnce(content);
+    } else {
+      vi.mocked(loadSceneContents).mockResolvedValueOnce(
+        new Map([[other.id, content]]),
+      );
+      if (source.includes("指定場面")) input.mentionedSceneIds = [other.id];
+    }
+    if (source.startsWith("場面なし") || source.includes("集約")) {
+      input.effectiveSceneId = null;
+      input.chatScope = source === "章の集約" ? "folder" : "project";
+      input.scopeAnchorId = input.chatScope === "folder" ? folder.id : null;
+      input.includeBodies = source.includes("集約");
+    }
+    useTreeStore.setState({ nodes: [folder, scene, other, saved] });
+    const prepared = await dispatch(input, undefined, () => {
+      people = [person("hidden")];
+      saved = { ...saved, content: doc(fresh) };
+    });
+    expect(prepared.prompt).toContain("@リノカが出航する。");
+    expect(prepared.prompt).not.toMatch(
+      /保存した旧名|隠した名前|closed|deleted|foreign|data-id/,
+    );
+    expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+    expect(prepared.prompt).toContain(summary);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text).toContain("が出航する。");
+    expect(sent[0].text).not.toMatch(
+      /リノカ|保存した旧名|CODEX_ONLY|NOTE_REPLACEMENT/,
+    );
+    expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("chat.context.decisionSummary", { count: 1 }),
+      expect.anything(),
+    );
+  },
+);
+
+it("本文の言及：設定欄のない名前も照合し、同じ表記の手入力と別の項目は残す", async () => {
+  const friend = { ...person("suppress"), id: "friend", name: "仲間" };
+  people = [person("suppress"), friend];
+  const content = JSON.parse(mentionBody("が出航する。", "手入力@リノカ／"));
+  content.content[0].content.push({ type: "mention", attrs: { id: "friend" } });
+  vi.mocked(loadSceneContent).mockResolvedValueOnce(JSON.stringify(content));
+  const prepared = await dispatch(request(), undefined, () => {
+    people = [person("hidden"), { ...friend, name: "変更後の名前" }];
+  });
+  expect(prepared.prompt).toContain("手入力@リノカ／@リノカが出航する。@仲間");
+  expect(sent[0].text).toContain("手入力@リノカ／が出航する。@仲間");
+  expect(sent[0].text).not.toMatch(/／@リノカ|変更後の名前/);
+  expect(loadSceneContent).toHaveBeenCalledOnce();
+});
+
+it("本文の言及：手動のみへの変更では設定欄だけを消し、1 件として知らせる", async () => {
+  people = [person("always")];
+  vi.mocked(loadSceneContent).mockResolvedValueOnce(mentionBody("の航路"));
+  const prepared = await dispatch(request(), undefined, () => {
+    people = [person("suppress")];
+  });
+  expect(prepared.prompt).toContain(summary);
+  expect(sent[0].text).not.toContain(summary);
+  expect(sent[0].text).toContain("@リノカの航路");
+  expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+    i18next.t("chat.context.decisionSummary", { count: 1 }),
+    expect.anything(),
+  );
+});
+
+it.each(["mentioned", "suppress"])(
+  "本文の言及：本文だけの %s が手動のみなら組み直しも知らせもない",
+  async (mode) => {
+    people = [person(mode)];
+    saved = { ...note("always"), content: mentionBody("の航路") };
+    useTreeStore.setState({ nodes: [scene, saved] });
+    useCodexStore.setState({ completionTargets: people });
+    vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+      people = [person("suppress")];
+      useCodexStore.setState({ completionTargets: people });
+    });
+    const prepared = await dispatch(request());
+    expect(prepared.sendSources?.codexIds).toContain("person");
+    expect(prepared.prompt).not.toContain(summary);
+    expect(sent[0].text).toContain("@リノカの航路");
+    expect(beginAiAuditExecution).toHaveBeenCalledOnce();
+    expect(cancelAiAuditExecution).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalled();
+  },
+);
+
+it("本文の言及：手動のみで組み直した後に除外へ変われば、名前も消して送る", async () => {
+  people = [person("always")];
+  vi.mocked(loadSceneContent).mockResolvedValueOnce(mentionBody("の航路"));
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    people = [person("hidden")];
+  });
+  await dispatch(request(), undefined, () => {
+    people = [person("suppress")];
+  });
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).toContain("の航路");
+  expect(sent[0].text).not.toMatch(/リノカ|CODEX_ONLY/);
+  expect(beginAiAuditExecution).toHaveBeenCalledTimes(2);
+  expect(cancelAiAuditExecution).toHaveBeenCalledOnce();
+  expect(toast.warning).toHaveBeenCalledExactlyOnceWith(
+    i18next.t("chat.context.decisionSummary", { count: 1 }),
+    expect.anything(),
+  );
+});
+
+it("本文の言及：別の項目への言及があっても、監査の前と途中の除外を合わせて送る", async () => {
+  load("always");
+  const friend = { ...person("suppress"), id: "friend", name: "仲間" };
+  people = [person("always"), friend];
+  vi.mocked(loadSceneContent).mockResolvedValueOnce(
+    mentionBody("と歩く。").replace('"person"', '"friend"'),
+  );
+  vi.mocked(markAiAuditDispatched).mockImplementationOnce(async () => {
+    people = [person("hidden"), friend];
+  });
+  await dispatch(request(), undefined, () => {
+    saved = note("hidden");
+  });
+  expect(sent).toHaveLength(1);
+  expect(sent[0].text).toContain("@仲間と歩く。");
+  expect(sent[0].text).not.toMatch(/リノカ|CODEX_ONLY/);
+  expect(sent[0].text).not.toContain(old);
+});
+
+it.each(["場面の会話", "項目の会話"])(
+  "本文の言及：本文の見出しと同じ行が指定場面にあっても、予算で残った名前を照合する（%s）",
+  async (kind) => {
+    const focus = { ...person("mentioned"), id: "focus", name: "主題" };
+    people = [focus, person("suppress")];
+    const other = makeNodeData({ id: "other", nodeType: "scene", projectId });
+    useTreeStore.setState({ nodes: [scene, other] });
+    const body = JSON.parse(mentionBody("が前置き。"));
+    for (const text of ["### シーン本文", "海へ出た。".repeat(3000)])
+      body.content.push({
+        type: "paragraph",
+        content: [{ type: "text", text }],
+      });
+    vi.mocked(loadSceneContents).mockResolvedValueOnce(
+      new Map([[other.id, JSON.stringify(body)]]),
+    );
+    const prepared = await dispatch(
+      {
+        ...(kind === "項目の会話" ? codexRequest() : request()),
+        ...(kind === "項目の会話" && { scopeAnchorId: focus.id }),
+        includeBodies: false,
+        mentionedSceneIds: [other.id],
+        budget: { contextWindow: 4096, deliveryMode: "cache" },
+      },
+      undefined,
+      () => {
+        people = [focus, person("hidden")];
+      },
+    );
+    expect(prepared.prompt).toContain("@リノカが前置き。");
+    expect(prepared.sendSources?.codexIds).toContain("person");
+    expect(sent[0].text).toContain("が前置き。");
+    expect(sent[0].text).not.toContain("リノカ");
+  },
+);
+
+it.each([16384, 4096])(
+  "本文の言及：糸の主題の本文も照合し、除外した名前を消す（窓 %i）",
+  async (contextWindow) => {
+    people = [person("suppress")];
+    usePlotThreadStore.setState({
+      threads: [{ id: "thread", projectId, title: "糸" }] as never,
+      links: [
+        { id: "link", threadId: "thread", sceneId: scene.id, nodeId: scene.id },
+      ] as never,
+    });
+    const tail = contextWindow === 4096 ? "海へ出た。".repeat(3000) : "";
+    vi.mocked(loadSceneContents).mockResolvedValueOnce(
+      new Map([[scene.id, mentionBody("が糸の主題。" + tail)]]),
+    );
+    const prepared = await dispatch(
+      {
+        ...request(),
+        effectiveSceneId: null,
+        chatScope: "project",
+        threadFocus: { threadId: "thread", title: "糸" } as never,
+        budget: { contextWindow, deliveryMode: "cache" },
+      },
+      undefined,
+      () => {
+        people = [person("hidden")];
+      },
+    );
+    expect(prepared.prompt).toContain("@リノカが糸の主題。");
+    expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+    // 組み直しでも、準備した範囲より後の本文は足さない。
+    const [kept] = sent[0].text.match(/が糸の主題。(海へ出た。)*/)!;
+    expect(prepared.prompt).toContain(`@リノカ${kept}`);
+    expect(sent[0].text).not.toContain("リノカ");
+  },
+);
+
+it("本文の言及：開いている常時のノートは、場面の欄とノートの欄の両方から名前を消す", async () => {
+  people = [person("suppress")];
+  saved = { ...note("always"), content: mentionBody("が出航する。") };
+  useTreeStore.setState({ nodes: [scene, saved] });
+  const prepared = await dispatch(request("note"), undefined, () => {
+    people = [person("hidden")];
+  });
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  expect(count(prepared.prompt, "@リノカが出航する。")).toBe(2);
+  expect(sent[0].text).toContain("が出航する。");
+  expect(sent[0].text).not.toContain("リノカ");
+});
+
+it("本文の言及：最初の監査中に手動のみ、次の監査中に除外へ移ったら再送しない", async () => {
+  people = [person("always")];
+  vi.mocked(loadSceneContent).mockResolvedValueOnce(mentionBody("の航路"));
+  vi.mocked(markAiAuditDispatched)
+    .mockImplementationOnce(async () => {
+      people = [person("suppress")];
+    })
+    .mockImplementationOnce(async () => {
+      people = [person("hidden")];
+    });
+  await expect(dispatch(request())).rejects.toMatchObject({
+    aiVisibilityUnconfirmed: true,
+  });
+  expect(sent).toHaveLength(0);
+  expect(beginAiAuditExecution).toHaveBeenCalledTimes(2);
+  expect(cancelAiAuditExecution).toHaveBeenCalledTimes(2);
+  expect(toast.warning).not.toHaveBeenCalled();
+});
+
+it.each(["公開のまま", "基本を除外", "最新だけ除外"])(
+  "本文の言及：項目の会話でも今の場面の公開条件を照合する（%s）",
+  async (change) => {
+    const early = makeNodeData({ id: "early", projectId, sortOrder: "Zz" });
+    useTreeStore.setState({ nodes: [early, scene] });
+    usePhaseStore.getState().recomputeSceneOrder([early, scene]);
+    const focus = { ...person("mentioned"), id: "focus", name: "主題" };
+    people = [focus, person("mentioned")];
+    const { phase } = codexPhaseRead(projectId, scene.id);
+    phases = [
+      {
+        ...phase,
+        entryId: "person",
+        contextModeOverride: change === "最新だけ除外" ? "hidden" : "mentioned",
+      },
+    ];
+    vi.mocked(loadSceneContents).mockResolvedValueOnce(
+      new Map([[scene.id, mentionBody("の航路")]]),
+    );
+    const prepared = await dispatch(
+      {
+        ...codexRequest(),
+        scopeAnchorId: focus.id,
+        activeSceneId: early.id,
+        mentionedSceneIds: [scene.id],
+      },
+      undefined,
+      () => {
+        if (change === "基本を除外") people = [focus, person("hidden")];
+      },
+    );
+    expect(prepared.prompt).toContain("@リノカの航路");
+    expect(prepared.sendSources?.codexIds).toContain("person");
+    expect(sent).toHaveLength(1);
+    expect(sent[0].text.includes("リノカ")).toBe(change !== "基本を除外");
+    expect(toast.warning).toHaveBeenCalledTimes(
+      change === "基本を除外" ? 1 : 0,
+    );
+  },
+);
+
+it("本文の言及：本文なしの場面は照合にもノート除外後の再描画にも含めない", async () => {
+  load("always");
+  people = [person("suppress")];
+  vi.mocked(loadSceneContent).mockResolvedValueOnce(mentionBody("の航路"));
+  const prepared = await dispatch(
+    { ...request(), includeBodies: false },
+    undefined,
+    () => {
+      saved = note("hidden");
+    },
+  );
+  expect(prepared.sendSources?.codexIds).toEqual([]);
+  expect(prepared.prompt).toContain(old);
+  expect(sent[0].text).not.toContain(old);
+  expect(sent[0].text).not.toMatch(/リノカ|の航路/);
+});
+
+it("HTML のノートの予算が名前の途中で切れても、送信前に対象の言及だけを取り除く", async () => {
+  const pilot = { ...person("suppress"), name: "海<空>&波" };
+  const friend = { ...person("suppress"), id: "friend", name: "友" };
+  people = [pilot, friend];
+  const prefix = `前&@友@${pilot.name}`;
+  const pad = "あ".repeat(1497 - prefix.length);
+  const content = `<p><b>前&amp;</b>${htmlMention("friend")}${htmlMention("person")}${pad}${htmlMention("person")}境界外</p>`;
+  saved = { ...note("always"), content };
+  useTreeStore.setState({ nodes: [scene, saved] });
+  const prepared = await dispatch(request(), undefined, () => {
+    people = [{ ...pilot, contextMode: "hidden" }, friend];
+  });
+  expect(prepared.prompt).toContain(`${prefix}${pad}@海<…`);
+  expect(prepared.sendSources?.codexIds.slice().sort()).toEqual([
+    "friend",
+    "person",
+  ]);
+  expect(sent[0].text).toContain(`前&@友${pad}…`);
+  expect(sent[0].text).not.toMatch(/@海|空>|境界外|保存した旧名/);
+});
+
+it.each([
+  ["今の場面", 5],
+  ["常時のノート", 5],
+  ["今の場面", ["ab", "cd"]],
+])(
+  "本文の言及：%sで文字列でない text の後ろにある名前も照合して消す（%j）",
+  async (source, text) => {
+    people = [person("suppress")];
+    const body = JSON.parse(mentionBody("が出航する。"));
+    body.content[0].content.unshift({ type: "text", text });
+    const content = JSON.stringify(body);
+    if (source === "今の場面")
+      vi.mocked(loadSceneContent).mockResolvedValueOnce(content);
+    else {
+      saved = { ...note("always"), content };
+      useTreeStore.setState({ nodes: [scene, saved] });
+    }
+    const prepared = await dispatch(request(), undefined, () => {
+      people = [person("hidden")];
+    });
+    expect(prepared.prompt).toContain(`${text}@リノカが出航する。`);
+    expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+    expect(sent[0].text).toContain(`${text}が出航する。`);
+    expect(sent[0].text).not.toContain("リノカ");
+  },
+);
+
+it("本文の言及：途中で読めない場面が先にあっても、次の場面の除外した名前だけを消す", async () => {
+  people = [person("suppress")];
+  const broken = JSON.parse(mentionBody("", "あ".repeat(16)));
+  broken.content[0].content.push(null);
+  const first = makeNodeData({
+    id: "first",
+    projectId,
+    nodeType: "scene",
+    title: "壱",
+    sortOrder: "a0",
+  });
+  const second = makeNodeData({
+    id: "second",
+    projectId,
+    nodeType: "scene",
+    title: "弐",
+    sortOrder: "a1",
+  });
+  useTreeStore.setState({ nodes: [first, second] });
+  vi.mocked(loadSceneContents).mockResolvedValueOnce(
+    new Map([
+      [first.id, JSON.stringify(broken)],
+      [second.id, mentionBody("が出航する。続きの文。")],
+    ]),
+  );
+  const prepared = await dispatch(
+    { ...request(), effectiveSceneId: null, chatScope: "project" },
+    undefined,
+    () => {
+      people = [person("hidden")];
+    },
+  );
+  expect(prepared.prompt).toContain("@リノカが出航する。続きの文。");
+  expect(sent[0].text).toContain(prepared.prompt.replace("@リノカ", ""));
+  expect(sent[0].text).not.toContain("リノカ");
+});
+
+it.each([
+  ["段落", "p"],
+  ["箇条書き", "li"],
+])(
+  "HTML のノートで言及だけの%sを除外しても、予算の外の名前と本文を足さない",
+  async (_, tag) => {
+    const friend = { ...person("suppress"), id: "friend", name: "友人の名" };
+    people = [person("suppress"), friend];
+    const block = `<${tag}>${htmlMention("person")}</${tag}>`;
+    const head = "@リノカ\n".repeat(8);
+    const pad = "あ".repeat(1500 - head.length);
+    const content = `${tag === "li" ? "<ul>" : ""}${block.repeat(8)}<p>${pad}${htmlMention("friend")}が来る。</p>`;
+    saved = { ...note("always"), content };
+    useTreeStore.setState({ nodes: [scene, saved] });
+    const prepared = await dispatch(request(), undefined, () => {
+      people = people.map((entry) => ({ ...entry, contextMode: "hidden" }));
+    });
+    expect(prepared.prompt).toContain(`${head}${pad}…`);
+    expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+    expect(sent[0].text).toContain(`${pad}…`);
+    expect(sent[0].text).not.toMatch(/リノカ|友人|が来る/);
+  },
+);
+
+it("本文の言及：ノートの文字数制限より後の名前を照合せず、組み直しでも本文を広げない", async () => {
+  const outside = { ...person("suppress"), id: "outside", name: "欄外" };
+  people = [person("suppress"), outside];
+  const content = JSON.parse(mentionBody("あ".repeat(1496) + "境界外"));
+  content.content[0].content.push({
+    type: "mention",
+    attrs: { id: outside.id },
+  });
+  saved = { ...note("always"), content: JSON.stringify(content) };
+  useTreeStore.setState({ nodes: [scene, saved] });
+  const prepared = await dispatch(request(), undefined, () => {
+    people = [person("hidden"), outside];
+  });
+  expect(prepared.prompt).toContain("@リノカあ");
+  expect(prepared.prompt).not.toContain("境界外");
+  expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+  expect(sent[0].text).not.toMatch(/リノカ|境界外|欄外/);
+});
+
+it("本文の言及：指定場面の途中が予算の切れ目でも、組み直しで末尾を落とさない", async () => {
+  people = [person("suppress")];
+  const other = makeNodeData({ id: "other", nodeType: "scene", projectId });
+  useTreeStore.setState({ nodes: [scene, other] });
+  vi.mocked(loadSceneContents).mockResolvedValueOnce(
+    new Map([
+      [other.id, mentionBody("指定場面の末尾", "海へ出た。".repeat(3000))],
+    ]),
+  );
+  const prepared = await dispatch(
+    {
+      ...request(),
+      mentionedSceneIds: [other.id],
+      budget: { contextWindow: 4096, deliveryMode: "cache" },
+    },
+    undefined,
+    () => {
+      people = [person("hidden")];
+    },
+  );
+  expect(prepared.prompt).toContain("@リノカ指定場面の末尾");
+  expect(prepared.prompt).not.toContain("場面の文章");
+  expect(sent[0].text).toContain(prepared.prompt.replace("@リノカ", ""));
+  expect(sent[0].text).not.toContain("リノカ");
+});
+
+it.each(["通常", "著者情報の中"])(
+  "本文の言及：集約の予算で落とした先頭の名前を照合せず、組み直し後も同じ末尾を使う（%s）",
+  async (kind) => {
+    const outside = { ...person("suppress"), id: "outside", name: "欄外" };
+    people = [person("suppress"), outside];
+    const inside = kind === "著者情報の中";
+    const prefix = inside ? '<span data-authorship="human">' : "";
+    const body = JSON.parse(
+      mentionBody(
+        inside ? "末尾</span>" : "末尾",
+        prefix + "海へ出た。".repeat(3000),
+      ),
+    );
+    body.content[0].content.unshift({
+      type: "mention",
+      attrs: { id: outside.id },
+    });
+    vi.mocked(loadSceneContents).mockResolvedValueOnce(
+      new Map([[scene.id, JSON.stringify(body)]]),
+    );
+    const prepared = await dispatch(
+      {
+        ...request(),
+        effectiveSceneId: null,
+        chatScope: "project",
+        budget: { contextWindow: 4096, deliveryMode: "cache" },
+      },
+      undefined,
+      () => {
+        people = [person("hidden"), outside];
+      },
+    );
+    expect(prepared.prompt).toContain("@リノカ末尾");
+    expect(prepared.prompt).not.toContain("欄外");
+    expect(prepared.sendSources?.codexIds).toEqual(["person"]);
+    expect(sent[0].text).toContain(prepared.prompt.replace("@リノカ", ""));
+    expect(sent[0].text).not.toMatch(/リノカ|<\/span>/);
+  },
+);
 
 for (const mode of ["suppress", "hidden"] as const) {
   it.each([

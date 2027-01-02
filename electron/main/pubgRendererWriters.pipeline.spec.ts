@@ -182,6 +182,11 @@ function refusedBy(envelope: Envelope): string {
  * `tsc -p electron/tsconfig.json` (Node types, no DOM, no alias) does not
  * type-check the renderer tree; the renderer's own `tsc` does.
  */
+type ImportDestination = {
+  projectId: string;
+  language: string;
+  workspace: Parameters<typeof setCurrentWorkspaceIdentity>[0];
+};
 type ImportResult = { imported: number; errors: string[] };
 type TreeImportResult = ImportResult & { sceneIds: string[] };
 type ImportProgress = { total: number; done: number; currentName: string };
@@ -204,6 +209,7 @@ interface ImportedCodexEntry {
   content: string;
   contextMode: "always" | "mentioned" | "hidden";
   tagsCache: string;
+  fields?: Record<string, string>;
 }
 
 interface ImportedSnippet {
@@ -220,7 +226,67 @@ interface RendererModules {
   "@/application/project/currentProjectAuthority": {
     publishCurrentProjectId: typeof publishCurrentProjectId;
   };
+  "@/features/codex/typeApi": {
+    createCodexType(data: {
+      projectId: string;
+      slug: string;
+      label: string;
+    }): Promise<{ projectId: string }>;
+  };
+  "@/features/codex/detailApi": {
+    createDefinition(data: {
+      id: string;
+      projectId: string;
+      typeSlug: string;
+      name: string;
+    }): Promise<{ projectId: string }>;
+    upsertValue(
+      entryId: string,
+      definitionId: string,
+      value: string,
+    ): Promise<unknown>;
+  };
+  "@/features/project/api": {
+    createProject(data: { id: string; title: string }): Promise<unknown>;
+    updateProject(id: string, data: { outline: string }): Promise<unknown>;
+  };
+  "@/db/client": {
+    db: {
+      insert(table: unknown): {
+        values(row: {
+          id: string;
+          projectId: string;
+          title: string;
+        }): Promise<unknown>;
+      };
+    };
+  };
+  "@/db/schema": { chatSessions: unknown };
+  "@/features/codex/api": {
+    createCodexEntry(data: {
+      id: string;
+      projectId: string;
+      type: string;
+      name: string;
+    }): Promise<unknown>;
+  };
+  "@/features/snippets/api": {
+    createSnippet(data: {
+      id: string;
+      projectId: string;
+      title: string;
+      content: string;
+    }): Promise<unknown>;
+  };
   "@/features/tree/api": {
+    createNode(data: {
+      id: string;
+      projectId: string;
+      title: string;
+      nodeType: string;
+      sortOrder: string;
+      content: string;
+    }): Promise<unknown>;
     updateNode(id: string, data: { content: string }): Promise<unknown>;
   };
   "@/features/chat/chatApi": {
@@ -275,16 +341,53 @@ interface RendererModules {
       noOp: boolean;
     }>;
   };
+  "@/features/import/importDestination": {
+    captureImportDestination(): ImportDestination;
+  };
+  "@/features/settings/api": {
+    setProjectSetting(
+      projectId: string,
+      key: string,
+      value: string,
+    ): Promise<unknown>;
+  };
+  "@/features/timelapse/recorder": {
+    isRecorderEnabled(): boolean;
+  };
+  "@/features/timelapse/timelapseAdmin": {
+    ensureGenesisBaselines(
+      projectId: string,
+      workspacePath: string,
+    ): Promise<void>;
+  };
   "@/features/import/importApi": {
     importChatSessionsBatch(
+      destination: ImportDestination,
       sessions: ImportedChatSession[],
       onProgress?: (progress: ImportProgress) => void,
     ): Promise<ImportResult & { notImported: number }>;
-    importChapters(chapters: ParsedChapter[]): Promise<TreeImportResult>;
-    importCodexEntries(entries: ImportedCodexEntry[]): Promise<ImportResult>;
-    importSnippets(snippets: ImportedSnippet[]): Promise<ImportResult>;
-    importTree(roots: ImportedNode[]): Promise<TreeImportResult>;
-    importMemoNote(title: string, body: string): Promise<void>;
+    importChapters(
+      destination: ImportDestination,
+      chapters: ParsedChapter[],
+    ): Promise<TreeImportResult>;
+    importCodexEntries(
+      destination: ImportDestination,
+      entries: ImportedCodexEntry[],
+    ): Promise<ImportResult>;
+    importSnippets(
+      destination: ImportDestination,
+      snippets: ImportedSnippet[],
+      onProgress?: (progress: { done: number }) => void,
+    ): Promise<ImportResult>;
+    importTree(
+      destination: ImportDestination,
+      roots: ImportedNode[],
+    ): Promise<TreeImportResult>;
+    importMemoNote(
+      destination: ImportDestination,
+      title: string,
+      body: string,
+    ): Promise<void>;
   };
   "@/features/import/chatImportNotice": {
     chatImportNotice(notImported: number): Promise<string>;
@@ -598,18 +701,349 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     ).toEqual([]);
 
     // An import: the chapters (typed Native writers) and then the chat part.
-    expect(await importChapters(importedChapters("imp-open"))).toMatchObject({
+    const destination = (
+      await renderer("@/features/import/importDestination")
+    ).captureImportDestination();
+    expect(
+      await importChapters(destination, importedChapters("imp-open")),
+    ).toMatchObject({
       imported: 2,
       errors: [],
     });
     await expect(
-      importChatSessionsBatch(importedSessions("imp-open")),
+      importChatSessionsBatch(destination, importedSessions("imp-open")),
     ).resolves.toEqual({ imported: 3, errors: [], notImported: 0 });
     expect(
       await w.rows<{ n: number }>(
         "SELECT count(*) AS n FROM chat_messages WHERE session_id LIKE 'imp-open-%'",
       ),
     ).toEqual([{ n: 6 }]);
+  });
+
+  it("取り込み中に作品を切り替えても、後続の会話は切替先に混ざらない", async () => {
+    const { projectId, rows } = await workspace();
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const api = await renderer("@/features/import/importApi");
+    const other = "import-other";
+    const { createProject } = await renderer("@/features/project/api");
+    await createProject({ id: other, title: other });
+    const otherRows = () =>
+      rows(
+        `SELECT
+      (SELECT count(*) FROM codex_entries WHERE project_id=?) AS entries,
+      (SELECT count(*) FROM codex_tags WHERE project_id=?) AS tags,
+      (SELECT count(*) FROM codex_types WHERE project_id=?) AS types,
+      (SELECT count(*) FROM codex_detail_definitions WHERE project_id=?) AS definitions,
+      (SELECT count(*) FROM snippets WHERE project_id=?) AS snippets,
+      (SELECT count(*) FROM tree_nodes WHERE project_id=?) AS nodes,
+      (SELECT count(*) FROM chat_sessions WHERE project_id=?) AS chats`,
+        Array(7).fill(other),
+      );
+    const before = await otherRows();
+    const entry: ImportedCodexEntry = {
+      id: "pin-entry",
+      ncId: "c",
+      type: "character",
+      name: "Pin",
+      aliases: [],
+      summary: "summary",
+      content: "{}",
+      contextMode: "mentioned",
+      tagsCache: JSON.stringify([{ name: "pin-tag" }]),
+      fields: { "pin-detail": "value" },
+    };
+    const destination = (
+      await renderer("@/features/import/importDestination")
+    ).captureImportDestination();
+    expect(await api.importCodexEntries(destination, [entry])).toEqual({
+      imported: 1,
+      errors: [],
+    });
+    expect(
+      await api.importSnippets(destination, [
+        { id: "pin-snippet", ncId: "s", title: "Pin", content: "text" },
+      ]),
+    ).toEqual({ imported: 1, errors: [] });
+    expect(
+      await api.importChapters(destination, importedChapters("pin")),
+    ).toMatchObject({ imported: 2, errors: [] });
+    try {
+      const result = api.importChatSessionsBatch(
+        destination,
+        importedSessions("pin"),
+        ({ done }) => {
+          if (done === 1) publishCurrentProjectId(other);
+        },
+      );
+      await expect(result).rejects.toMatchObject({
+        name: "ImportDestinationChangedError",
+      });
+      expect(await otherRows()).toEqual(before);
+      expect(
+        await rows(
+          `SELECT e.id FROM codex_entries e
+        JOIN codex_entry_tags et ON et.entry_id=e.id JOIN codex_tags t ON t.id=et.tag_id
+        JOIN codex_detail_values v ON v.entry_id=e.id JOIN codex_detail_definitions d ON d.id=v.definition_id
+        WHERE e.project_id=? AND t.project_id=e.project_id AND d.project_id=e.project_id AND t.name='pin-tag' AND d.name='pin-detail'`,
+          [projectId],
+        ),
+      ).toEqual([{ id: entry.id }]);
+      expect(
+        await rows(
+          "SELECT id FROM snippets WHERE project_id=? AND id='pin-snippet'",
+          [projectId],
+        ),
+      ).toEqual([{ id: "pin-snippet" }]);
+      expect(
+        await rows(
+          "SELECT id FROM tree_nodes WHERE project_id=? AND id='pin-scene'",
+          [projectId],
+        ),
+      ).toEqual([{ id: "pin-scene" }]);
+      expect(
+        await rows(
+          "SELECT id, project_id FROM chat_sessions WHERE id LIKE 'pin-%'",
+        ),
+      ).toEqual([{ id: "pin-a", project_id: projectId }]);
+      expect(
+        await rows("SELECT id FROM chat_messages WHERE session_id='pin-a'"),
+      ).toHaveLength(2);
+    } finally {
+      publishCurrentProjectId(projectId);
+    }
+  });
+
+  it("記録を切った作品への取り込みの途中で、記録する作品へ切り替わっても、本文の写しを残さない", async () => {
+    const { projectId, workspacePath, rows } = await workspace();
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { createProject } = await renderer("@/features/project/api");
+    const { setProjectSetting } = await renderer("@/features/settings/api");
+    const recording = vi.mocked(
+      (await renderer("@/features/timelapse/recorder")).isRecorderEnabled,
+    );
+    const { importSnippets } = await renderer("@/features/import/importApi");
+    const recorded = "recorded-other";
+    await createProject({ id: recorded, title: recorded });
+    await setProjectSetting(projectId, "timelapse.enabled", "false");
+    const destination = (
+      await renderer("@/features/import/importDestination")
+    ).captureImportDestination();
+    const copies = () =>
+      rows(
+        "SELECT project_id FROM state_snapshots WHERE entity_id LIKE 'rec-%'",
+      );
+    try {
+      await expect(
+        importSnippets(
+          destination,
+          ["rec-1", "rec-2"].map((id) => ({
+            id,
+            ncId: id,
+            title: id,
+            content: "text",
+          })),
+          ({ done }) => {
+            if (done !== 1) return;
+            publishCurrentProjectId(recorded);
+            recording.mockReturnValue(true);
+          },
+        ),
+      ).rejects.toMatchObject({ name: "ImportDestinationChangedError" });
+      expect(await copies()).toEqual([]);
+
+      // 記録する作品なら、次に開いた時に補われる。
+      publishCurrentProjectId(projectId);
+      const { ensureGenesisBaselines } = await renderer(
+        "@/features/timelapse/timelapseAdmin",
+      );
+      await ensureGenesisBaselines(projectId, workspacePath);
+      expect(await copies()).toEqual([{ project_id: projectId }]);
+    } finally {
+      recording.mockReturnValue(false);
+      publishCurrentProjectId(projectId);
+      await setProjectSetting(projectId, "timelapse.enabled", "true");
+    }
+  });
+
+  it.each([
+    ["作成の直後に作品を切り替えた", "switch"],
+    ["続きの書込みと取り消しが断られた", "denied"],
+  ])("%s時も、取り込んだ AI への渡し方の設定を保つ", async (_name, how) => {
+    const { projectId, rig, rows } = await workspace();
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { importCodexEntries } = await renderer(
+      "@/features/import/importApi",
+    );
+    const id = `mode-${how}`;
+    const destination = (
+      await renderer("@/features/import/importDestination")
+    ).captureImportDestination();
+    installRendererBridge(rig, async (cmd) => {
+      if (how === "switch") {
+        if (cmd === "codex_create") publishCurrentProjectId("mode-other");
+      } else if (cmd === "codex_update" || cmd === "codex_delete") {
+        throw new Error("denied");
+      }
+    });
+    try {
+      const result = importCodexEntries(destination, [
+        {
+          id,
+          ncId: id,
+          type: "character",
+          name: id,
+          aliases: [],
+          summary: "summary",
+          content: "{}",
+          contextMode: "hidden",
+          tagsCache: "[]",
+        },
+      ]);
+      if (how === "switch")
+        await expect(result).rejects.toMatchObject({
+          name: "ImportDestinationChangedError",
+        });
+      else await expect(result).resolves.toMatchObject({ imported: 0 });
+      expect(
+        await rows(
+          "SELECT project_id, context_mode FROM codex_entries WHERE id = ?",
+          [id],
+        ),
+      ).toEqual([{ project_id: projectId, context_mode: "hidden" }]);
+    } finally {
+      publishCurrentProjectId(projectId);
+      installRendererBridge(rig);
+    }
+  });
+
+  it("取り込んだメモは、作成と AI への渡し方を 1 回で書き、書込みの途中で作品を切り替えても保つ", async () => {
+    const { projectId, rig, rows } = await workspace();
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { importMemoNote } = await renderer("@/features/import/importApi");
+    const destination = (
+      await renderer("@/features/import/importDestination")
+    ).captureImportDestination();
+    const start = rig.sent.length;
+    installRendererBridge(rig, async (cmd) => {
+      if (cmd === "tree_node_create") publishCurrentProjectId("memo-other");
+    });
+    try {
+      // 切り替わった事は誤りとして返るが、1 回の書込みは終わっている。
+      await expect(
+        importMemoNote(destination, "memo-mode", "本文"),
+      ).rejects.toThrow("mutation authority is not current");
+      expect(
+        rig.sent
+          .slice(start)
+          .filter(({ cmd }) => cmd.startsWith("tree_node_"))
+          .map(({ cmd, ok }) => [cmd, ok]),
+      ).toEqual([["tree_node_create", true]]);
+      const [note] = await rows(
+        "SELECT id, project_id, node_type, context_mode FROM tree_nodes WHERE title = 'memo-mode'",
+      );
+      expect(note).toMatchObject({
+        project_id: projectId,
+        node_type: "note",
+        context_mode: "suppress",
+      });
+      expect(
+        await rows("SELECT op_kind FROM undo_journal WHERE entity_id = ?", [
+          note.id,
+        ]),
+      ).toEqual([{ op_kind: "create" }]);
+    } finally {
+      publishCurrentProjectId(projectId);
+      installRendererBridge(rig);
+    }
+  });
+
+  it("別作品を表示した時の各書込みの受付を実際の保存先で確かめる", async () => {
+    const { projectId, rows, rig } = await workspace();
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const other = "writer-other";
+    const { createProject, updateProject } = await renderer(
+      "@/features/project/api",
+    );
+    await createProject({ id: other, title: other });
+    const { createCodexTag } = await renderer("@/features/codex/tagApi");
+    const { createCodexType } = await renderer("@/features/codex/typeApi");
+    const { createDefinition, upsertValue } = await renderer(
+      "@/features/codex/detailApi",
+    );
+    const { db } = await renderer("@/db/client");
+    const { chatSessions } = await renderer("@/db/schema");
+    const { createNode } = await renderer("@/features/tree/api");
+    const { createCodexEntry } = await renderer("@/features/codex/api");
+    const { createSnippet } = await renderer("@/features/snippets/api");
+    const name = "writer-probe";
+    const entry = { id: "probe-entry", projectId, name, type: "character" };
+    await createCodexEntry(entry);
+    publishCurrentProjectId(other);
+    try {
+      await createCodexTag({ id: "probe-tag", projectId, name });
+      expect(
+        await createCodexType({ projectId, slug: "probe_type", label: name }),
+      ).toMatchObject({ projectId });
+      expect(
+        await createDefinition({
+          id: "probe-def",
+          projectId,
+          typeSlug: entry.type,
+          name,
+        }),
+      ).toMatchObject({ projectId });
+      await upsertValue(entry.id, "probe-def", "value");
+      await updateProject(projectId, { outline: name });
+      await db
+        .insert(chatSessions)
+        .values({ id: "probe-chat", projectId, title: name });
+      expect(
+        await rows(
+          `SELECT p.id FROM projects p
+        JOIN codex_tags t ON t.project_id=p.id JOIN chat_sessions s ON s.project_id=p.id
+        JOIN codex_entries e ON e.project_id=p.id JOIN codex_detail_values v ON v.entry_id=e.id
+        WHERE p.outline=? AND t.id='probe-tag' AND s.id='probe-chat' AND v.definition_id='probe-def'`,
+          [name],
+        ),
+      ).toEqual([{ id: projectId }]);
+      const start = rig.sent.length;
+      const data = { projectId, title: name, content: "{}" };
+      await expect(
+        createNode({
+          ...data,
+          id: "probe-scene",
+          nodeType: "scene",
+          sortOrder: "a0",
+        }),
+      ).rejects.toThrow(/mutation authority/);
+      await expect(
+        createCodexEntry({ ...entry, id: "probe-denied" }),
+      ).rejects.toThrow(/mutation authority/);
+      await expect(
+        createSnippet({ ...data, id: "probe-snippet" }),
+      ).rejects.toThrow(/mutation authority/);
+      expect(
+        rig.sent
+          .slice(start)
+          .filter(({ cmd }) =>
+            ["tree_node_create", "codex_mutate", "snippet_create"].includes(
+              cmd,
+            ),
+          ),
+      ).toEqual([]);
+    } finally {
+      publishCurrentProjectId(projectId);
+    }
   });
 
   it("CW 4 restricted: deleteMessage / deleteMessages reach chat_messages_delete", async () => {
@@ -922,7 +1356,12 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
 
     // The flow's order: the other items first (they are not refused), then the
     // conversations.
-    expect(await importChapters(importedChapters("imp-closed"))).toMatchObject({
+    const destination = (
+      await renderer("@/features/import/importDestination")
+    ).captureImportDestination();
+    expect(
+      await importChapters(destination, importedChapters("imp-closed")),
+    ).toMatchObject({
       imported: 2,
       errors: [],
     });
@@ -931,6 +1370,7 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     ).toHaveLength(1);
     const sentBeforeChat = w.rig.sent.length;
     const result = await importChatSessionsBatch(
+      destination,
       importedSessions("imp-closed"),
       (p: Record<string, unknown>) => progress.push(p),
     );
@@ -1086,13 +1526,18 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
       tagsCache,
     });
     expect(
-      await importCodexEntries([
-        entry("imp-codex-untagged", "[]"),
-        entry(
-          "imp-codex-tagged",
-          JSON.stringify([{ name: "imported-tag", color: null }]),
-        ),
-      ]),
+      await importCodexEntries(
+        (
+          await renderer("@/features/import/importDestination")
+        ).captureImportDestination(),
+        [
+          entry("imp-codex-untagged", "[]"),
+          entry(
+            "imp-codex-tagged",
+            JSON.stringify([{ name: "imported-tag", color: null }]),
+          ),
+        ],
+      ),
     ).toEqual({ imported: 2, errors: [] });
 
     for (const id of ["imp-codex-untagged", "imp-codex-tagged"]) {
@@ -1130,6 +1575,9 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
   it("restricted importTree, memo and snippet use typed writers", async () => {
     const w = await workspace();
     await restrict(w);
+    const destination = (
+      await renderer("@/features/import/importDestination")
+    ).captureImportDestination();
     const { importMemoNote, importSnippets, importTree } = await renderer(
       "@/features/import/importApi",
     );
@@ -1148,7 +1596,7 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     const sentBefore = w.rig.sent.length;
 
     expect(
-      await importTree([
+      await importTree(destination, [
         {
           kind: "folder",
           id: "imp-restricted-folder",
@@ -1168,9 +1616,13 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
       errors: [],
       sceneIds: ["imp-restricted-scene"],
     });
-    await importMemoNote("imp-restricted-memo", "restricted memo body");
+    await importMemoNote(
+      destination,
+      "imp-restricted-memo",
+      "restricted memo body",
+    );
     expect(
-      await importSnippets([
+      await importSnippets(destination, [
         {
           id: "imp-restricted-snippet",
           ncId: "nc-imp-restricted-snippet",
@@ -1193,9 +1645,9 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     ).toHaveLength(2);
     expect(
       await w.rows(
-        "SELECT id FROM tree_nodes WHERE node_type = 'note' AND title = 'imp-restricted-memo'",
+        "SELECT context_mode FROM tree_nodes WHERE node_type = 'note' AND title = 'imp-restricted-memo'",
       ),
-    ).toHaveLength(1);
+    ).toEqual([{ context_mode: "suppress" }]);
     expect(
       await w.rows(
         "SELECT id FROM snippets WHERE id = 'imp-restricted-snippet'",
@@ -1203,7 +1655,7 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     ).toHaveLength(1);
 
     const sent = w.rig.sent.slice(sentBefore);
-    const writers = ["tree_node_create", "tree_node_patch", "snippet_create"];
+    const writers = ["tree_node_create", "snippet_create"];
     for (const cmd of writers) {
       expect(sent.some((s) => s.cmd === cmd && s.ok)).toBe(true);
     }

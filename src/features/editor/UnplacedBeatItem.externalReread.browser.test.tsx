@@ -1,6 +1,7 @@
 import { DndContext } from "@dnd-kit/core";
 import type { Editor } from "@tiptap/core";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor, screen } from "@testing-library/react";
+import i18next from "i18next";
 import { getTableColumns, getTableName } from "drizzle-orm";
 import initSqlJs, { type SqlValue } from "sql.js";
 import wasm from "sql.js/dist/sql-wasm.wasm?url";
@@ -26,13 +27,20 @@ import {
   useUnplacedBeatsStore,
   type UnplacedBeat,
 } from "./beat/unplacedBeatsStore";
-import { discardAllRegisteredEditorDrafts } from "./editorSaveRegistry";
+import {
+  discardAllRegisteredEditorDrafts,
+  draftScope,
+  retainedDraftFor,
+} from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { generateInlineAi } from "./inlineAi/inlineAiApi";
 import { getInlineAiCommands } from "./inlineAi/inlineAiCommands";
 import { isUnplacedBeatEditingLocked } from "./inlineAi/inlineAiPeerGuard";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { useLinearEditorStore } from "./linearEditorStore";
+import { notifyEditorDocument } from "@/features/concurrency/externalWriteFeedRead";
+import { treeDocumentKey } from "./document/treeDocumentStorage";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { isEditorComposing } from "./pendingForeshadowRefresh";
 import { handOffSceneVersion } from "./sceneVersionHandoff";
 import { useTabStore } from "./tabStore";
@@ -214,6 +222,7 @@ afterEach(async () => {
   useProseStagingStore.setState(useProseStagingStore.getInitialState(), true);
   await frame();
   useEditorSessionStore.getState().resetForProject();
+  useExternalWriteStore.getState().clear();
   useTabStore.setState(useTabStore.getInitialState());
   store().resetForProject();
   setCurrentWorkspaceIdentity(null);
@@ -295,6 +304,8 @@ async function external() {
   await reread();
   handOffSceneVersion(id, { from: 0, to: 1, unplacedBeatsDoc });
 }
+const bands = () =>
+  document.querySelectorAll('[data-testid="external-edit-conflict"]').length;
 function noStart() {
   expect(owners).toBe(0);
   expect(generateInlineAi).not.toHaveBeenCalled();
@@ -329,16 +340,59 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
     const typed = shown(field);
     await act(external);
     await settle();
+    // 未保存の字は欄にも置き場にも残り、外の版は DB に残る。どちらを使うかは帯で選ぶ。
     expect(shown(field)).toEqual(typed);
-    expect(pending(id)).toBe(true);
-    expect(stored()).toEqual(beat("external"));
-    expect(await saved()).toEqual([stored()]);
+    expect(stored().content).toEqual(typed);
+    expect(pending(id)).toBe(false);
+    expect(bands()).toBe(1);
+    expect(await saved()).toEqual([beat("external")]);
     expect(writes).toHaveLength(0);
     noStart();
     unmount();
-    await reread();
-    expect(stored()).toEqual(beat("external"));
+    await settle();
+    expect(await saved()).toEqual([beat("external")]);
     expect(pending(id)).toBe(false);
+  });
+
+  it("保存した後に外の版を読み直した欄は追いつき、Undo も続きの打鍵も外の版を置き換えない", async () => {
+    const { field } = await mount(linear);
+    await typeX();
+    await waitFor(() => expect(writes).toHaveLength(1), { timeout: 5000 });
+    db.run("UPDATE tree_nodes SET unplaced_beats_doc=?, version=version+1", [
+      JSON.stringify([beat("external")]),
+    ]);
+    await act(async () => {
+      notifyEditorDocument(
+        treeDocumentKey(id),
+        {
+          sequence: 1,
+          domain: "tree",
+          opType: "node.update",
+          entityType: "tree_node",
+          entityId: id,
+          projectId,
+          payload: "{}",
+        } as never,
+        false,
+      );
+    });
+    await waitFor(
+      () => expect(shown(field)).toEqual(beat("external").content),
+      { timeout: 3000 },
+    );
+    expect(bands()).toBe(0);
+
+    await act(() => userEvent.keyboard("{Control>}z{/Control}"));
+    expect(field.getText()).toBe("external");
+    await typeX();
+    expect(field.getText()).toBe("externalX");
+    await waitFor(() => expect(writes).toHaveLength(2), { timeout: 5000 });
+    expect(await saved()).toEqual([stored()]);
+    expect(
+      stored()
+        .content.map((node) => node.text)
+        .join(""),
+    ).toBe("externalX");
   });
 
   it("変換の開始から確定まで、Grid 編集と読み直しを照合する（離脱時の保存先は従来と同じ）", async () => {
@@ -378,8 +432,9 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
     unmount();
     await waitFor(() => expect(writes).toHaveLength(2));
     await reread();
-    expect(stored()).toEqual(linear ? typed : grid);
-    expect(await saved()).toEqual([stored()]);
+    expect(await saved()).toEqual([linear ? typed : grid]);
+    // 中央では保存が拒まれた字が残る。読み直しは、その字を置き場から外さない。
+    expect(stored()).toEqual(typed);
   });
 
   it("打たない変換の解除条件と、終了後の版の読み直しを照合する", async () => {
@@ -500,6 +555,42 @@ describe.each([false, true])("未配置欄の読み直し (Linear=%s)", (linear)
     unmount();
     expect(pending(id)).toBe(false);
   });
+});
+
+it("中央で下書きに戻すと、開いている欄も置き場も戻した字になる", async () => {
+  const { field, unmount } = await mount(false);
+  compose(field, "start");
+  await typeX();
+  const typed = stored();
+  await act(() => editUnplacedBeatFromGrid(id, typed.id, "grid", typed));
+  compose(field, "end");
+  await settle();
+  unmount();
+  await waitFor(() =>
+    expect(
+      retainedDraftFor(treeDocumentKey(id), draftScope(projectId)),
+    ).toBeDefined(),
+  );
+
+  render(
+    <EditorPane
+      nodeId={id}
+      contentType="scene"
+      groupIndex={0}
+      onFocus={() => {}}
+    />,
+  );
+  const restore = await screen.findByRole("button", {
+    name: i18next.t("sceneLoad.restoreDraft"),
+  });
+  await act(async () => restore.click());
+
+  await waitFor(() =>
+    expect(
+      document.querySelector(".beat-inline-editor .ProseMirror")?.textContent,
+    ).toBe("seedX"),
+  );
+  expect(stored().content).toEqual(typed.content);
 });
 
 it("中央の版の読み直し後に、同じ場面の提案の表示を照合する", async () => {

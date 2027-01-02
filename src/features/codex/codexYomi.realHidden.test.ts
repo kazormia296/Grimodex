@@ -5,6 +5,7 @@ import { createBrowserMock } from "@/lib/browser-mock";
 import { installBrowserMock } from "@/lib/tauri";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
 
 // 読みの推定（inferReadings）を、hidden の判定の実物（listCodexIdsHiddenFromAi）と実物の DB 層
 // （in-memory の sql.js）で通す。mock するのは AI へ出る境界（sendChatMessageWithThinking）と、
@@ -89,6 +90,10 @@ beforeEach(async () => {
     { id: P2, title: "Two", language: "ja", createdAt: now, updatedAt: now },
   ]);
   useTreeStore.setState({ projectId: P1 });
+  useWorkspaceStore.setState({
+    activeWorkspacePath: "/workspace",
+    workspaceSwitchInProgress: false,
+  });
   h.send.mockReset();
   h.send.mockResolvedValue({
     text: JSON.stringify({

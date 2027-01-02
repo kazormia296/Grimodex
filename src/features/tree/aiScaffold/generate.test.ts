@@ -1,5 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import { useTreeStore } from "../treeStore";
 import {
+  generateAiTreePlan,
   parseTreePlan,
   buildOutlineContext,
   buildUserPrompt,
@@ -39,6 +42,36 @@ function mkNode(p: {
     ...p,
   };
 }
+
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
+vi.mock("@/features/chat/singleShotTransport", () => ({
+  invokeSingleShotChat: async () => {
+    useTreeStore.setState({ projectId: "p2" });
+    return { blocks: [{ type: "text", content: '{"ops":[]}' }] };
+  },
+}));
+
+it("応答待ちに作品が切り替わっても使用量は開始時の作品に付く", async () => {
+  useTreeStore.setState({ projectId: "p1" });
+  await generateAiTreePlan({
+    kind: "scaffold",
+    instruction: "構成",
+    withSynopsis: false,
+    outline: [],
+    rootRef: null,
+    auditAuthority: {
+      projectId: "p1",
+      expectedWorkspacePath: "/workspace",
+      operationId: "op",
+      resourceId: "tree",
+    },
+  });
+  expect(recordAiUsage).toHaveBeenCalledWith(
+    expect.objectContaining({ projectId: "p1" }),
+  );
+});
 
 describe("parseTreePlan", () => {
   it("parses bare JSON and stamps the kind", () => {

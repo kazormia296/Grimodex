@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { CodexSnapshot } from "./diff";
+import { sceneDoc } from "@/lib/__fixtures__/sceneBodies";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 // --- module mocks ---------------------------------------------------------
@@ -45,10 +46,14 @@ const aiSettings = { model: "m1" } as { model?: string };
 vi.mock("@/features/chat/store", () => ({
   useAiSettingsStore: { getState: () => ({ settings: aiSettings }) },
 }));
-vi.mock("@/lib/prosemirror", () => ({
-  prosemirrorToText: (value: string) =>
-    value === "__changed__" ? "changed scene body" : "scene body text",
-}));
+vi.mock("@/lib/prosemirror", async (importOriginal) => {
+  const { prosemirrorToText } =
+    await importOriginal<typeof import("@/lib/prosemirror")>();
+  return {
+    prosemirrorToText: (value: string) =>
+      value === "{}" ? "scene body text" : prosemirrorToText(value),
+  };
+});
 const dbWhere = vi.fn(() =>
   Promise.resolve([
     { id: "s2", content: "{}" },
@@ -138,6 +143,20 @@ beforeEach(() => {
 });
 
 describe("runImpactReview", () => {
+  it("doc JSON の影響確認の本文と入力ハッシュを保つ", async () => {
+    dbWhere.mockResolvedValue([{ id: "s1", content: sceneDoc }]);
+    vi.mocked(getBaseline).mockResolvedValue({ ...snap, summary: "以前" });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+    ]);
+    await runImpactReview("e1");
+    const request = vi.mocked(runPostEffectMulti).mock.calls[0][0];
+    expect(request.scenes.map((s) => s.scene_text)).toEqual(["前後\n拍"]);
+    expect(request.input_hash).toBe(
+      "274a2179077d5d964c5b3162fe391ff36a3ef0d4192186c92850800a5f14825e",
+    );
+  });
+
   it("builds each scene payload from the phases resolved at that scene", async () => {
     const phases = [
       {

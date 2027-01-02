@@ -44,7 +44,6 @@ import type {
   MapNodePositionRecord,
   ColorByAxis,
 } from "./types";
-import { DEFAULT_SHOW } from "./types";
 import { DEFAULT_PALETTE_ID, DEFAULT_COLOR_SLOT } from "@/lib/stickyPalettes";
 import { seedAuthorshipMarksJson } from "@/features/attribution/seedAuthorshipMarks";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
@@ -52,6 +51,7 @@ import { computeDocDiff, type BodyDiff } from "@/features/timelapse/bodyDiff";
 import { invoke } from "@/lib/tauri";
 import i18next from "@/lib/i18n";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { notifyCodexRelationsChanged } from "@/features/codex/codexRelationEvents";
 import {
   createCanonicalHistoryWriteLease,
@@ -82,7 +82,7 @@ export function recordMapEvent(
   });
 }
 
-export { DEFAULT_SHOW } from "./types";
+export { DEFAULT_SHOW, parseShowConfig } from "./types";
 
 type MapRowTable =
   | typeof mapBoards
@@ -149,15 +149,6 @@ export function createMapHistoryWriteLease(
     originalTransactionId: receipt.maintenanceTransactionId,
     undoJournalId,
   });
-}
-
-export function parseShowConfig(json: string): ShowFlags {
-  try {
-    const parsed = JSON.parse(json) as Partial<ShowFlags>;
-    return { ...DEFAULT_SHOW, ...parsed };
-  } catch {
-    return { ...DEFAULT_SHOW };
-  }
 }
 
 export function serializeShowConfig(show: ShowFlags): string {
@@ -1174,6 +1165,7 @@ export async function promoteSticky(
     },
   });
   if (targetType === "codex") {
+    scheduleMentionBackfill(options.projectId);
     scheduleImeExportRefresh(options.projectId);
   }
 
@@ -1886,6 +1878,7 @@ export async function promoteFrame(
       updatedAt: now,
     },
   });
+  scheduleMentionBackfill(options.projectId);
   scheduleImeExportRefresh(options.projectId);
 
   return { newEntityId: codexId };

@@ -29,6 +29,7 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 import { chatEnglishPrompts } from "./chatEnglishPrompts";
 import {
   getChatApiVariant,
+  isTurnConversationCurrent,
   isTurnSendConditionUnchanged,
 } from "./chatTurnRouting";
 import { isCapturedWorkspaceCurrent } from "./chatSessionAuthority";
@@ -45,7 +46,10 @@ import type { ChatState } from "./chatStoreTypes";
 import type { ActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { createChatRateLimitRetry } from "./chatRateLimitRetry";
 import { createChatSendQueue } from "./chatSendQueue";
-import { afterEditDeletion } from "./chatPendingEditDeletion";
+import {
+  afterEditDeletion,
+  prepareWithSettledRows,
+} from "./chatPendingEditDeletion";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import {
   checkAgentRunEntry,
@@ -92,6 +96,33 @@ export function createConfiguredChatTurnStoreActions(
   const queue = createChatSendQueue(ports);
   const actions = createChatTurnStoreActions({
     ...ports,
+    prepareChatTurn: (input) => {
+      const { _lastCachedModel } = ports.get();
+      return prepareWithSettledRows(
+        ports.get,
+        () => {
+          // 準備し直す時も、モデルを変えた後の最初の送信だと分かるようにする。
+          if (ports.get()._lastCachedModel !== _lastCachedModel)
+            ports.set({ _lastCachedModel });
+          return ports.prepareChatTurn(input);
+        },
+        (prepared, before) => {
+          const current = ports.get();
+          return (
+            current.agentMode === before.agentMode &&
+            current.ragEnabled === before.ragEnabled &&
+            current.activeSceneId === before.activeSceneId &&
+            isCapturedWorkspaceCurrent(prepared.turnWorkspaceIdentity) &&
+            isTurnConversationCurrent(current, getCurrentProjectId, {
+              ...prepared,
+              turnSessionId: prepared.activeSessionId,
+              sentAgent: false,
+            }) &&
+            isTurnSendConditionUnchanged(prepared, false)
+          );
+        },
+      );
+    },
     retry,
     chatApi,
     cliApi,

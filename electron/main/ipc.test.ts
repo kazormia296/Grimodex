@@ -2370,6 +2370,8 @@ describe("プロット線の取り消し・やり直しの系譜", () => {
     "create",
     "update",
     "delete",
+    "attach",
+    "detach",
     "delete_snapshot",
     "restore_snapshot",
   ])(
@@ -2542,6 +2544,46 @@ describe("応答に添える道具の許可", () => {
       senderId,
     );
   }
+
+  it("引数を読めなかった呼び出しには許可を出さない", async () => {
+    const result = await issue({
+      blocks: [
+        { ...block("bad"), input: {}, inputUnreadable: true },
+        block("good"),
+      ],
+    });
+    expect(Object.keys(result.agentAuthorityCapabilities!)).toEqual(["good"]);
+  });
+
+  it("引数を読めなかった事を、台帳の記録に伝える", async () => {
+    const recordResponse = vi.fn(async (_input: unknown) => "recorded");
+    await recordLegacyAgentResponse(
+      { recordResponse } as never,
+      senderId,
+      {
+        chatMessageId: "assistant-1",
+        auditContext: {
+          projectId,
+          executionId,
+          operationId: "turn",
+          pathId: "chat_agent_main",
+        },
+      },
+      {
+        blocks: [
+          { ...block("bad"), input: {}, inputUnreadable: true },
+          block("good"),
+        ],
+      },
+      "model",
+    );
+    expect(recordResponse.mock.calls[0]![0]).toMatchObject({
+      toolUses: [
+        { id: "bad", name: toolName, input: {}, inputUnreadable: true },
+        { id: "good", name: toolName, input },
+      ],
+    });
+  });
 
   const names = [
     "__proto__",
@@ -12533,6 +12575,7 @@ describe("Mastra の委譲（Stop の確認）", () => {
       aiAuditAppendBatch: async () => "{}",
       getAiSettings: async () => '{"provider":"anthropic"}',
       dbExecute: async () => policyRow(true),
+      abortChatStream: async () => true,
       sendAgentMessage: async () => {
         const call = sends++ === 0 ? tool : undefined;
         return JSON.stringify(

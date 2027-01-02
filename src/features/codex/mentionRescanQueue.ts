@@ -28,6 +28,7 @@ import {
 } from "@/runtime/workspaceIdentity";
 import {
   isBodyMentionIndexReady,
+  readBodyMentionFingerprint,
   recordBodyMentionScans,
   type BodyMentionSceneRevision,
 } from "./bodyMentionIndexState";
@@ -276,6 +277,10 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
     listCodexMatchTargets(owner.projectId),
   );
   if (!allEntries) return;
+  const fingerprint = await withRescanAdmission(owner, () =>
+    readBodyMentionFingerprint(owner.projectId, allEntries),
+  );
+  if (fingerprint === undefined) return;
   const sceneIds = await loadRescanScenes(owner, forEntryId);
   if (!sceneIds || !stillOwnsRescan(owner)) return;
   useRescanStore.setState({
@@ -292,7 +297,7 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
     const batch = [...successfulScans];
     await withRescanAdmission(owner, () =>
       runRescanStep(async () => {
-        await recordBodyMentionScans(owner.projectId, allEntries, batch);
+        await recordBodyMentionScans(owner.projectId, fingerprint, batch);
         // 書けた分だけを手放す。断られた分は次の回でまとめて書く。
         successfulScans.splice(0, batch.length);
       }).catch(() => {}),

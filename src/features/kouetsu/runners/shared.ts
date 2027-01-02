@@ -37,7 +37,9 @@ export type KouetsuRunOutcome =
   // 起動 or 実行が失敗（ガードとは別。ビューはエラートーストを出す）。
   | { ok: false; error: string; sourceChanged?: true }
   // 対象シーン 0 件。ビューは基本無反応（timeline のみ noScenesPlaced 表示）。
-  | { ok: true; skipped: true }
+  // 誤字は、全部の場面が読めない時もこれを返す（知らせは出した後）。
+  // 単発の誤字のみ、本文が空なら入口で案内する。
+  | { ok: true; skipped: true; emptyScene?: true }
   // policy/license ガードで拒否（ガードが既に toast 済み。ビューは無反応）。
   | { ok: true; blocked: true };
 

@@ -392,6 +392,7 @@ pub(crate) fn reapply_codex_entry_create_snapshot(
             now,
         ],
     )?;
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(conn, project_id)?;
     let _ = json!({ "restored": true });
     let recorded = snapshot.get("authorshipSpans").is_some();
     if recorded {

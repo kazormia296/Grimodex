@@ -42,7 +42,10 @@ function defaultSettingsCache(): Record<string, string> {
 beforeEach(() => {
   platform.mac = false;
   useSettingsStore.setState({ cache: defaultSettingsCache() });
-  useLicenseStore.setState({ licensingEnabled: false });
+  useLicenseStore.setState({
+    licensingEnabled: false,
+    hasPriorActivation: false,
+  });
 });
 
 afterEach(async () => {
@@ -152,7 +155,14 @@ describe("索引", () => {
     }
   });
 
-  it("License カテゴリは licensing が有効なときだけ載る（CategoryNav と同じ）", () => {
+  it("過去の認証記録をヘルプのツールから判別できない", () => {
+    const before = listHelpIndex().items;
+    useLicenseStore.setState({ hasPriorActivation: true });
+    expect(listHelpIndex().items).toEqual(before);
+    expect(getHelpDetail("settings:license")).toBeNull();
+  });
+
+  it("License カテゴリは licensing が有効なときだけ載る", () => {
     expect(listHelpIndex().items.map((item) => item.id)).not.toContain(
       "settings:license",
     );

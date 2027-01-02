@@ -7,6 +7,8 @@ Tree: b7f97fc7dbbb5243da090b41dbc884ecfdc0ec2b
 
 状態: 2026-09-17現在、#596/#597 foundations、#598 A3 review remediation、#599 typed Packing review remediationがmasterにある。Graph、Packing、AI dispatchは未activateで、Bはcapacity-remediation-in-progressである。proposal/5の契約は確認済みだが、supported capacityの数値、whole-project build、B activationは未完了である。downstream threat modelはdraft、NIR-1全体のruntime integration・activation・受入れは未完了である。#591のA2限定完了とR0台帳は履歴として保持する。
 
+2027-01-02追記: ユーザーの決定により、Packing（NIR の記録を AI の文脈に載せる機能）と、端末内の本文生成（それに付く会話の履歴の継続を含む）は、NIR-1 の完了の範囲から除く。Packing は次の版の前提からも外し、端末内の生成は版の後に撤去する（扱いは narrative-ir-nir1-implementation-plan.md の同日の追記のとおり）。
+
 2026-09-22 B-close追記: #604を親とするstacked実装で、lifecycle SQL上界・WAL/journal/backup/Restore copyを含む総一時logical disk上界、必須lifecycle境界、数値容量契約とN/N+1検証を完了した。19-path / 114-childの測定と、確定値に対する8成功・4安全拒否のrelease childを分けて記録する。数値と適用範囲はユーザーが明示確認した。詳細は [B-close completion evidence](nir1-b-close-completion-2026-09-22.md)。Graph、Packing、AI dispatchは未activateで、NIR-1全体受入れは未完了。ユーザー指定により本候補のFull CI・独立受入れレビューは省略し、mergeは依頼範囲外として行っていない。
 
 2026-09-24 post-#608現在地: #608の内部生成attempt／receipt／bounded recovery、canonical Graph reader、Source-backed Raw＋typed Revisionの共通snapshot Packing、標準ビルド証跡producerはmaster `fb967eb9` にマージ済み。上記の2026-09-17/22記録は当時の候補についての履歴であり、#608後のGraph・local送信が公開された証拠ではない。#608候補 `27ae54e` と旧候補 `cdc2580` のQuickを混同しない。次の最初の実装PRはR-hookであり、D-final内部接続とC-resource診断は並行可。[post-B実行計画](nir1-post-b-execution-plan.md)の依存と公開条件を維持する。
@@ -585,6 +587,17 @@ GDV/1が許さないもの: この確認は PUB-G・Graph の公開・新しい 
 | AWA/1A-1 | `nir1-agent-event-write-approval-amendment/1#approval-wait`（AWA/1の差分。アプリ内のAIが作者の出来事を直す・消すときの承認の待ち方を、ほかの書き換えの承認に揃える。AWA/1-1の改訂） | [nir1-agent-event-write-approval-amendment-1-draft.md](nir1-agent-event-write-approval-amendment-1-draft.md) | `bfc52761ba1bb669d55b51e5d96563849b1adf31dd7707a6cab4ba11cbea4c74` |
 
 承認の範囲と効力: 範囲の正本はdraftで、台帳は別の列挙を持たない。AWA/1-1の行は消さずに並べ、食い違う所はこの差分を正とする。AWA/1-2（`#mcp-author-event-write`）は変えない。確認されたもの（draft §7の区分）: (1) 返事を待つ時間は30分で、承認1件ごとに数え、待つ間はほかの会話に送れない（確認167の3A、問74、問83）。(2) Stopは取り消し（確認167の3A）。(3) 作品・workspaceの切替と窓を閉じる操作で止めた回は、保存せず再開か破棄を選べる。切替で中断できない回が残っても切替は進む（A3の問60）。(4) 承認の記録と対象の版（問22・23・29）。(5) 中断で承認待ちを残す範囲の3点（問83の問い2）。(6) 版は承認の仕組みを待つ（問81、問84）。(7) §4のh（問86）。§2の【技術】の項目は起案者の実装の判断で、選んだ点には数えない。残る制限は§5。draftのStatus行は確認前の版のままにする（確認したbytesを変えないため。効力はこの行と確認の記録による）。この確認は、版の作成と公開、記録の旗を開けること、どの呼び出しに承認が要るかの変更、削除のカードに一緒に消えるものを何件出すかと照合しきれない時の扱い、A3の暫定の形（DR-A3-28・29）、新しい送信先、保存範囲の拡大、閾値の緩和を許可しない。
+
+2027-01-02補足（LRT/1：端末内の生成に、作品を読む道具を付ける差分）: 次の4行が、ユーザーの構造化質問（AskUserQuestion）への回答で記録された。1つの質問に1行だけを示し、質問の文は、それぞれdraftRefとcontractIdと下書きのSHA-256を名指した（Confirmation protocolの (2)）。回答の逐語は4問とも「確認します（おすすめ）」で、明示の確認である。行の確認の日時は下の表のとおり（2027-01-02、JST。正確な受信時刻は会話記録のtimestamp。質問と回答の原文も会話記録による）。LRT/1-1の質問は、選択の画面の表示に誤字があった。正しい全文は同じ質問の本文に出ており、1文（残りが足りない時は読みに行けず、その返事に印を付ける）を補った後の確かめの質問でも、回答は「変わらない：確認します」だった。draftは確認された版とbyte同一に置き、`sha256sum` が下の値と一致することを確かめた。
+
+| # | draftRef#contractId（略称） | 取り込んだdraft | SHA-256 |
+| - | --------------------------- | --------------- | ------- |
+| LRT/1-1 | `nir1-local-read-tools-amendment/1#nir1-local-product-send`（K5/3の差分。送る回数、payload、応答の読み方、監査、開示。12:52確認） | [nir1-local-read-tools-amendment-1-draft.md](nir1-local-read-tools-amendment-1-draft.md) | `125e6818db5391674e9d917c2b62aa603b30cc2bc367410c47988c7a6603126e` |
+| LRT/1-2 | `nir1-local-read-tools-amendment/1#caller-profile-egress`（K5/3のB-1の差分。requestの骨格の読み方と残余。12:54確認） | [nir1-local-read-tools-amendment-1-draft.md](nir1-local-read-tools-amendment-1-draft.md) | `125e6818db5391674e9d917c2b62aa603b30cc2bc367410c47988c7a6603126e` |
+| LRT/1-3 | `nir1-local-read-tools-amendment/1#history-reauthorization`（K4/3の差分。1つの問いの試行の数え方と、比べない物の範囲。12:56確認） | [nir1-local-read-tools-amendment-1-draft.md](nir1-local-read-tools-amendment-1-draft.md) | `125e6818db5391674e9d917c2b62aa603b30cc2bc367410c47988c7a6603126e` |
+| LRT/1-4 | `nir1-local-read-tools-amendment/1#native-generation-receipt`（proposal/3の差分。終端の組を6通りにする。12:56確認） | [nir1-local-read-tools-amendment-1-draft.md](nir1-local-read-tools-amendment-1-draft.md) | `125e6818db5391674e9d917c2b62aa603b30cc2bc367410c47988c7a6603126e` |
+
+承認の範囲と効力: 範囲の正本はdraftで、台帳は別の列挙を持たない。4行は1組で、全部が確認されたので効力を持つ。K5/3・K4/3・proposal/3の行と本文のbytesは変えずに並べ、道具を付けた回について食い違う所はこの差分を正とする。道具を付けない回には元の契約がそのまま当たる。下の「初期版のAI経路」と「意図的停止と拒否試験」で停止としている「tool」と「結果再送」は、この経路の読む道具と、その結果を同じ回の次の段で送ることに限って除く（draftのD9）。draftの状態の行は確認前の版のままにする（確認したbytesを変えないため。効力はこの行と確認の記録による）。質問の文で約束した、道具を付けなかった返事に印を付けることと、draftの5章の、会話の長さの上限を超えたことを画面で知らせることは、実装の受入れに入れる。この確認は、製品の入口を開けること、画面・規約・プライバシー通知の文、書込みの道具と外へ通信する道具、会話の記憶、新しい送信先、閾値と上限の緩和、版の作成と公開を許可しない。
 
 ### R0 security contract proposal (draft)
 

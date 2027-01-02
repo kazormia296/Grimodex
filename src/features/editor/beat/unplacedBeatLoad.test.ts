@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import {
   _resetGridBeatMutationQueueForTests,
   isGridBeatMutationRunning,
@@ -116,6 +117,16 @@ describe("setLoadedBeats", () => {
       expect(beats()).toEqual([makeBeat("a", "a"), makeBeat("b", "b"), kept]);
       release();
     });
+  });
+
+  it("中身が配列でない行があっても、読込みを止めない", () => {
+    const broken = { ...makeBeat("b", ""), content: "壊れた" };
+    const loaded = [makeBeat("a", "a"), broken] as unknown as UnplacedBeat[];
+    recordUnplacedBeatBasis(ID, 1, "[]");
+
+    setLoadedBeats(ID, loaded);
+
+    expect(beats()).toEqual(loaded);
   });
 
   it("基点・Grid と同じ行を残す（配列の行は書込み時に Grid が拒む）", () => {
@@ -424,6 +435,80 @@ describe("isUnplacedBeatReadStale の分岐（W10r-1）", () => {
     useUnplacedBeatsStore.getState().addBeat(HOLD, makeBeat("gen", "生成"));
 
     expect(isUnplacedBeatReadStale(HOLD, start, docOf([a]))).toBe(true);
+  });
+});
+
+describe("rereadUnplacedBeatList と未保存の編集", () => {
+  const saved = makeBeat("a", "a");
+  const outside = [saved, makeBeat("b", "外")];
+  const reread = (version: number, rows: UnplacedBeat[]) =>
+    rereadUnplacedBeatList(HOLD, new AbortController().signal, async () => ({
+      version,
+      unplacedBeatsDoc: docOf(rows),
+    }));
+  const conflicts = () => useExternalWriteStore.getState().conflicts;
+
+  beforeEach(() => {
+    useExternalWriteStore.getState().clear();
+    useUnplacedBeatsStore.getState().setBeats(HOLD, [saved], "load");
+    recordUnplacedBeatBasis(HOLD, 1, docOf([saved]));
+  });
+
+  it("編集があり外の列が変わっていれば、編集を残して帯を 1 本出す", async () => {
+    const edited = makeBeat("a", "打った字");
+    useUnplacedBeatsStore
+      .getState()
+      .updateBeat(HOLD, "a", { content: edited.content });
+
+    await reread(2, outside);
+
+    expect(holdBeats()).toEqual([edited]);
+    expect(getUnplacedBeatBasis(HOLD)?.version).toBe(1);
+    expect(conflicts()).toHaveLength(1);
+  });
+
+  it("編集があり外の列が基点のままなら、編集を残して版だけを進める", async () => {
+    const edited = makeBeat("a", "打った字");
+    useUnplacedBeatsStore
+      .getState()
+      .updateBeat(HOLD, "a", { content: edited.content });
+
+    await reread(2, [saved]);
+
+    expect(holdBeats()).toEqual([edited]);
+    expect(getUnplacedBeatBasis(HOLD)).toEqual({
+      version: 2,
+      doc: docOf([saved]),
+    });
+    expect(conflicts()).toHaveLength(0);
+  });
+
+  it("残すと決めた追加分だけの違いなら、帯を出さずに外の列と合わせる", async () => {
+    const added = makeBeat("gen", "生成");
+    useUnplacedBeatsStore.getState().addBeat(HOLD, added);
+    const release = keepBeatsThroughLoad([added]);
+
+    await reread(2, outside);
+
+    expect(holdBeats()).toEqual([...outside, added]);
+    expect(conflicts()).toHaveLength(0);
+    release();
+  });
+
+  it("残すと決めた追加分のほかに編集があれば、帯を出す", async () => {
+    const added = makeBeat("gen", "生成");
+    useUnplacedBeatsStore.getState().addBeat(HOLD, added);
+    const release = keepBeatsThroughLoad([added]);
+    const edited = makeBeat("a", "打った字");
+    useUnplacedBeatsStore
+      .getState()
+      .updateBeat(HOLD, "a", { content: edited.content });
+
+    await reread(2, outside);
+
+    expect(holdBeats()).toEqual([edited, added]);
+    expect(conflicts()).toHaveLength(1);
+    release();
   });
 });
 

@@ -16,6 +16,10 @@ export const AGENT_READ_FAILURE_MESSAGES = {
 export const AGENT_READ_FAILURE_MESSAGE =
   AGENT_READ_FAILURE_MESSAGES.read_failed;
 
+/** 道具の引数が object でない時に、その道具を実行せずに AI へ返す文。 */
+export const TOOL_INPUT_NOT_OBJECT_MESSAGE =
+  "The tool input must be an object. Send a JSON object with fields from the tool schema.";
+
 /**
  * 利用者の停止・作品の切替えで、送信の権限が止まった時に投げる例外へ付ける code。
  * 停止かどうかは name と code だけで見る（message は読まない）。

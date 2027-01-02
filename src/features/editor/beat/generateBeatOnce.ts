@@ -174,6 +174,7 @@ export async function generateBeatOnce(
           release();
           // N4: Beat 生成 (one-shot) の usage を台帳に記録する。
           void recordAiUsage({
+            projectId: auditAuthority.projectId,
             surface: "beat",
             model: beatModel ?? DEFAULT_MODEL,
             tokensIn: info.inputTokens,

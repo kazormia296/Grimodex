@@ -70,7 +70,7 @@ fn scene_context_includes_only_ai_visible_setup_titles() -> anyhow::Result<()> {
         })?;
         let context = get_scene_context(&db, "second-note".into())?;
         assert_eq!(context.setup_scene_rows.len(), usize::from(visible));
-        assert_eq!(context.payoffs.len(), 1);
+        assert_eq!(context.payoffs.len(), usize::from(visible));
     }
     Ok(())
 }
@@ -620,5 +620,20 @@ fn foreshadow_ai_apply_still_requires_scene_locations() -> anyhow::Result<()> {
     undo()?;
     redo()?;
     assert_eq!(table_count(&db, "foreshadows"), 2);
+    Ok(())
+}
+
+#[test]
+fn author_edit_is_not_limited_by_the_placement_of_the_setups() -> anyhow::Result<()> {
+    let db = fixture("note", "scene")?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE tree_nodes SET context_mode = 'hidden' WHERE id = 'note'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let edited = edit(&db, 0, json!({ "title": "Edited by the author" }))?;
+    assert_eq!(version(&edited), 1);
     Ok(())
 }

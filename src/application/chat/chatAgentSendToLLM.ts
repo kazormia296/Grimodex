@@ -1,3 +1,7 @@
+import {
+  createSendVisibilityGuard,
+  type SendVisibilityGuard,
+} from "@/features/ai-context/sendVisibilityGuard";
 import { toolsForChatRoute } from "@/../electron/shared/chatFigureTool";
 import { isUiOperationTool } from "@/../electron/shared/mastraUiToolDefinitions";
 import {
@@ -15,6 +19,7 @@ import type {
 import type { RolePathModel } from "@/features/chat/modelRouting";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import { AgentRunCancelledBeforeTransport } from "./agentRunTerminalWord";
+import { untilStoppedBeforeSend } from "./chatNormalTurnStream";
 import type { StartAgentRun } from "./agentRunTurnWiring";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import {
@@ -26,6 +31,8 @@ import {
 type RouteOverride = Pick<RolePathModel, "model" | "provider" | "endpointId">;
 
 interface AgentSendToLLMDeps {
+  /** 回の中で共有する見せ方の控え。未指定なら送り手ごとに作る。 */
+  visibilityGuard?: SendVisibilityGuard;
   turnRoute: ResolvedChatTurnRoute | null;
   xprov: RouteOverride | null;
   agentRole: RouteOverride | undefined;
@@ -49,6 +56,7 @@ interface AgentSendToLLMDeps {
   setSentSystemPrompt: (prompt: string) => void;
   setSentContextTokenCount: (count: number) => void;
   set: ChatStoreSet;
+  notifySendCheck?: () => void;
   notifyAccepted: () => void;
   transitionToAgentRunning: () => void;
   markTransportStarted: () => void;
@@ -83,6 +91,8 @@ export function createAgentSendToLLM(
   let { sendSources, systemCacheSegmentsForAgent, systemVolatileTailForAgent } =
     deps;
   let rebuilt: ChatSystem | undefined;
+  // 回の中の送信は同じ版の控えで比べる（道具の結果の後に作品の見せ方が変わったら送らない）。
+  const visibilityGuard = deps.visibilityGuard ?? createSendVisibilityGuard();
   return async (msgs, tools) => {
     if (rebuilt && msgs[0]?.role === "system")
       msgs = [{ role: "system", content: rebuilt.prompt }, ...msgs.slice(1)];
@@ -103,15 +113,24 @@ export function createAgentSendToLLM(
           webSearch: webSearchConfig,
         })
       : null;
+    // startAgentRun は送信前に回の記録を保存するので、従来どおりその前に受け付ける。
+    const deferAcceptance = !!sendSources && !startAgentRun;
     if (finalized) {
-      deps.setSentSystemPrompt(materializeSystemDeliverySnapshot(finalized));
+      if (!deferAcceptance)
+        deps.setSentSystemPrompt(materializeSystemDeliverySnapshot(finalized));
       deps.setSentContextTokenCount(finalized.usage.inputTokens);
       deps.set(finalizedChatTurnContextFields(finalized, turnRoute));
     }
-    deps.notifyAccepted();
-    deps.assertTurnAuthority();
-    deps.transitionToAgentRunning();
-    deps.markTransportStarted();
+    let accepted = false;
+    const accept = () => {
+      deps.notifyAccepted();
+      deps.assertTurnAuthority();
+      deps.transitionToAgentRunning();
+      deps.markTransportStarted();
+      accepted = true;
+    };
+    if (deferAcceptance) deps.notifySendCheck?.();
+    else accept();
     let executionId: string = crypto.randomUUID();
     const overrides = {
       model:
@@ -132,7 +151,9 @@ export function createAgentSendToLLM(
     }
     if (!deps.isSessionVisible())
       tools = tools.filter(({ name }) => !isUiOperationTool(name));
-    const response = await chatApi.sendAgentMessage(
+    const parentExecutionId = deps.getParentAuditExecutionId();
+    const signal = deps.getSignal();
+    const request = chatApi.sendAgentMessage(
       msgs,
       tools,
       {
@@ -140,16 +161,25 @@ export function createAgentSendToLLM(
         pathId: "chat_agent_main",
         operationId: sendTurnId,
         executionId,
-        parentExecutionId: deps.getParentAuditExecutionId(),
+        parentExecutionId,
         chatMessageId: assistantMessageId,
+        visibilityGuard,
         ...(sendSources && {
           sendSources,
-          onRebuilt: (system, id) => {
-            rebuilt = system;
-            systemCacheSegmentsForAgent = system.cacheSegments;
-            systemVolatileTailForAgent = system.volatileTail;
+          onSendAccepted: (system, id) => {
+            deps.assertTurnAuthority();
             executionId = id;
-            deps.setSentSystemPrompt(system.prompt);
+            if (system) {
+              rebuilt = system;
+              systemCacheSegmentsForAgent = system.cacheSegments;
+              systemVolatileTailForAgent = system.volatileTail;
+              deps.setSentSystemPrompt(system.prompt);
+            } else if (deferAcceptance && finalized) {
+              deps.setSentSystemPrompt(
+                materializeSystemDeliverySnapshot(finalized),
+              );
+            }
+            if (deferAcceptance) accept();
           },
         }),
       },
@@ -170,8 +200,11 @@ export function createAgentSendToLLM(
       turnRoute?.resolvedEndpointId ?? null,
       turnRoute?.toolProtocol ?? null,
       turnRoute?.resolvedOllamaEndpoint ?? null,
-      deps.getSignal(),
+      signal,
     );
+    const response = await (deferAcceptance && signal
+      ? untilStoppedBeforeSend(request, signal, () => accepted)
+      : request);
     sendSources = undefined;
     deps.setParentAuditExecutionId(executionId);
     deps.setParentInputTokenDrift(

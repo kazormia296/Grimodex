@@ -143,6 +143,7 @@ interface Harness {
 function harness(
   script: (AgentWireResponse | (() => AgentWireResponse))[],
   priorToolUses?: readonly AgentWireToolUse[],
+  malformedToolCalls?: Set<string>,
 ): Harness {
   const sends: AgentWireArgs[] = [];
   const signals: (AbortSignal | undefined)[] = [];
@@ -174,6 +175,7 @@ function harness(
     originalTools: TOOLS,
     priorToolUses,
     providerIdsBySdkId: priorToolUses ? undefined : new Map(),
+    malformedToolCalls,
     observeResponse(response) {
       observed.push(response);
     },
@@ -296,6 +298,8 @@ describe("境界（注入だけ・未配線）", () => {
     "agentLanguageModel.ts",
     "agentModelPolicy.ts",
     "agentWire.ts",
+    // 調べ役の loop は owner の配線（mastraResearchTool.ts）が値で読む。同じ検査を当てる。
+    "researchSubagentLoop.ts",
   ].map((file) => ({
     file,
     text: fs.readFileSync(path.join(HERE, file), "utf8"),
@@ -361,6 +365,11 @@ describe("境界（注入だけ・未配線）", () => {
       "mastraRunRegistry.ts": ["./mastra/agentAuditSink.js"],
       // 段 5：送信の結果の型だけを読む（wire の型の import は型だけ。下の検査で固定）。
       "mastraChatStream.ts": ["./mastra/agentWire.js"],
+      // 調べ役の配線：規則（agentLoopRules）と loop の実体（researchSubagentLoop）を値で読む。
+      "mastraResearchTool.ts": [
+        "./mastra/agentLoopRules.js",
+        "./mastra/researchSubagentLoop.js",
+      ],
     };
     const found: Record<string, string[]> = {};
     for (const file of files) {
@@ -992,6 +1001,66 @@ describe("再試行しない", () => {
     expect(fixedGenerate).toBe(1);
     expect(fixedStream).toBe(1);
   }, 60_000);
+});
+
+describe("object でない道具の引数", () => {
+  const withInput = (id: string, input: unknown) =>
+    toolStep(id, {
+      blocks: [
+        { type: "tool_use", id, name: "search_events", input },
+        {
+          type: "tool_use",
+          id: `${id}-next`,
+          name: "search_events",
+          input: {},
+        },
+      ] as AgentWireResponse["blocks"],
+    });
+  const call = (h: Harness) =>
+    h.model.doGenerate({
+      providerOptions: providerOptions(),
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+    });
+
+  it.each([[["a"]], ["a"], [1], [null]])(
+    "印の集合を渡した回は {} で受け、監査にも {} を書く：%j",
+    async (input) => {
+      const marks = new Set(["old"]);
+      const h = harness(
+        [withInput("bad", input), toolStep("bad")],
+        undefined,
+        marks,
+      );
+      const first = await call(h);
+      expect(
+        first.content.flatMap((part) =>
+          part.type === "tool-call" ? [[part.toolCallId, part.input]] : [],
+        ),
+      ).toEqual([
+        ["bad", "{}"],
+        ["bad-next", "{}"],
+      ]);
+      expect([...marks]).toEqual(["bad"]);
+      const completed = h.audit.events.find(({ type }) => type === "complete");
+      expect(completed).toMatchObject({
+        completion: {
+          response: { blocks: [{ id: "bad", input: {} }, { input: {} }] },
+        },
+      });
+      expect(h.observed[0]).toMatchObject({
+        blocks: [{ id: "bad", input: {} }, { input: {} }],
+      });
+      // 次の応答では作り直す。
+      await call(h);
+      expect([...marks]).toEqual([]);
+    },
+  );
+
+  it("印の集合を渡さない呼び手（1 往復の枠など）は、応答の失敗にする", async () => {
+    const h = harness([withInput("bad", ["a"])]);
+    await expect(call(h)).rejects.toThrow();
+    expect(h.order).toEqual(["begin", "dispatched", "send", "fail"]);
+  });
 });
 
 describe("stopReason が tool_use 以外のとき tool を実行しない（現行の loop と同じ）", () => {

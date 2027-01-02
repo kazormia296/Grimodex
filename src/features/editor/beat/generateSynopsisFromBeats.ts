@@ -3,6 +3,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { streamInlineAiText } from "./streamInlineAiText";
 import { beatEditorOwner } from "./beatOperations";
+import { extractBeatTextFromNode } from "./listPlacedBeats";
 import { ensurePromptsForLanguage, getPromptCatalog } from "@/prompts/index";
 import { getProject } from "@/features/project/api";
 import i18next from "@/lib/i18n";
@@ -30,7 +31,7 @@ export async function generateSynopsisFromBeats(
   const beatInstructions: string[] = [];
   editor.state.doc.descendants((node) => {
     if (node.type.name === "sceneBeat") {
-      const text = node.textContent.trim();
+      const text = extractBeatTextFromNode(node, () => "").trim();
       if (text) beatInstructions.push(text);
       return false;
     }

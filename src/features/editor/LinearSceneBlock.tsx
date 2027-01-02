@@ -40,6 +40,11 @@ import {
   type SceneBodyBaseline,
 } from "./sceneBodySaveRetry";
 import {
+  forgetRemovedForeshadowMarks,
+  recordShownForeshadowMarks,
+  removedForeshadowMarks,
+} from "./document/shownForeshadowMarks";
+import {
   applyPendingForeshadowRefresh,
   applyPendingForeshadowRefreshForFlush,
   deferForeshadowRefresh,
@@ -76,10 +81,16 @@ import {
 } from "@/features/concurrency/externalWriteStore";
 import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
-import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import {
-  isUnplacedBeatReadStale,
+  allowBeatDiscard,
+  revokeBeatDiscard,
+  useUnplacedBeatsStore,
+} from "@/features/editor/beat/unplacedBeatsStore";
+import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
+import { discardBeatEditsOnClose } from "@/features/editor/beat/discardBeatEdits";
+import { retainedDraftForLoad } from "@/features/editor/beat/retainedDraftForLoad";
+import {
+  prepareBeatCollation,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
@@ -105,6 +116,7 @@ import { useCharacterFade } from "@/features/editor/useCharacterFade";
 import { useTateChuYoko } from "@/features/editor/useTateChuYoko";
 import { useShowInvisibles } from "@/features/editor/useShowInvisibles";
 import { useCodexCompletion } from "@/features/editor/codexCompletion/useCodexCompletion";
+import { useAutoRuby } from "@/features/editor/autoRuby/useAutoRuby";
 import { handleZenEscapeKeyDown } from "@/features/editor/zenEscape";
 import { loadAuthorshipSpans } from "@/features/attribution/api";
 import { prepareAuthorshipFallback } from "./anchorLoads";
@@ -477,6 +489,7 @@ function MountedSceneBlock({
       // annotation anchor / beat キャッシュ / 帰属 / semantic index) は
       // persistSceneBody が正本。タブエディタ (EditorPane) と同一経路。
       const docAtStart = ed.state.doc;
+      const removedMarks = removedForeshadowMarks(ed, docAtStart);
       const loadGenAtStart = loadGenerationRef.current;
       const confirm = direct?.();
       const persistedContent = docAtStart.toJSON();
@@ -498,6 +511,7 @@ function MountedSceneBlock({
           : {}),
         ...(context.preexistingDraft ? { preexistingDraft: true } : {}),
         writer: "editor-autosave",
+        removedForeshadowMarks: removedMarks,
         unplacedBeatsDoc,
       });
       if (persisted.foreshadowRows.length > 0 && !ed.isDestroyed) {
@@ -508,6 +522,8 @@ function MountedSceneBlock({
       }
       if (persisted?.contentVersion !== undefined) {
         sceneVersionRef.current = persisted.contentVersion;
+        if (loadGenAtStart === loadGenerationRef.current)
+          forgetRemovedForeshadowMarks(ed, persisted.removedForeshadowMarks);
         // 土台は、保存の開始から変わらないか、版の引き継ぎだけで進んだ時に置き換える。
         const baseline = sceneBodyBaselineRef.current;
         if (
@@ -642,6 +658,7 @@ function MountedSceneBlock({
 
   const handleKeepExternalEdit = useCallback(async () => {
     const token = mountTokenRef.current;
+    revokeBeatDiscard(sceneId);
     const held = holdConflict(documentKey);
     const version = await getSceneVersion(sceneId);
     await held.confirmRead();
@@ -654,8 +671,9 @@ function MountedSceneBlock({
   }, [documentKey, schedule, sceneId]);
 
   const handleReloadExternalEdit = useCallback(() => {
+    allowBeatDiscard(sceneId);
     cancel();
-  }, [cancel]);
+  }, [cancel, sceneId]);
 
   /** 保存の予約と未保存の印。本文の編集と未配置ビートの変更が同じものを立てる。 */
   const markUnsaved = useCallback(
@@ -982,9 +1000,11 @@ function MountedSceneBlock({
       if (!isDirtyRef.current || !currentEditor || currentEditor.isDestroyed) {
         return null;
       }
+      const unplacedBeats = useUnplacedBeatsStore.getState().getBeats(sceneId);
       return {
         plainText: currentEditor.getText(),
         prosemirror: currentEditor.getJSON(),
+        ...(unplacedBeats.length > 0 && { unplacedBeats }),
       };
     };
     registerSaveHandler(documentKey, instanceId, handler);
@@ -996,17 +1016,22 @@ function MountedSceneBlock({
     );
     return () => {
       const draft = recoveryProvider();
-      if (draft) {
+      const currentEditor = editorRef.current;
+      if (draft && currentEditor) {
         // 中央の保持と同じ条件。AI の差分が保留中（未採用の文が本文にある）の時、
         // 読み直しの間（基点が読めていない）の時は、基点を付けない。
         // 基点が無い下書きは中央の選択に出ず、保存済みの本文も変わらない。
         const pendingDiff =
-          useInlineAiStore.getState().activeEditor === editorRef.current;
+          useInlineAiStore.getState().activeEditor === currentEditor;
         const base =
           !pendingDiff && !loadFailedRef.current
             ? {
                 scope: retainScopeRef.current,
                 version: sceneVersionRef.current,
+                removedForeshadowMarks: removedForeshadowMarks(
+                  currentEditor,
+                  currentEditor.state.doc,
+                ),
                 beats: retainedBeatsOf(
                   sceneId,
                   useUnplacedBeatsStore.getState().getBeats(sceneId),
@@ -1056,6 +1081,7 @@ function MountedSceneBlock({
               errorOnInvalidContent: true,
             });
           });
+          recordShownForeshadowMarks(currentEditor);
           sceneBodyBaselineRef.current = null;
           discardPendingForeshadowRefresh(currentEditor);
         } catch (error) {
@@ -1100,7 +1126,9 @@ function MountedSceneBlock({
 
   useEffect(() => {
     const instanceId = editorInstanceIdRef.current;
+    let discarded = false;
     const discard = () => {
+      discarded = true;
       cancel();
       isDirtyRef.current = false;
       useEditorSessionStore
@@ -1109,7 +1137,12 @@ function MountedSceneBlock({
       useExternalWriteStore.getState().shiftConflict(documentKey);
     };
     registerDiscardHandler(documentKey, instanceId, discard);
-    return () => unregisterDiscardHandler(documentKey, instanceId, discard);
+    return () => {
+      unregisterDiscardHandler(documentKey, instanceId, discard);
+      // 捨てた後も画面が開いたまま（切り替えの失敗）なら、列は画面の本文と組で持つ。外れる時に列の編集も捨てる。
+      if (discarded && !isDirtyRef.current)
+        discardBeatEditsOnClose(documentKey, instanceId);
+    };
   }, [cancel, documentKey]);
 
   // unmount 時に dirty を確実に解除する (EditorPane の cleanup と同じ)。
@@ -1173,6 +1206,7 @@ function MountedSceneBlock({
             next as Parameters<typeof editor.commands.setContent>[0],
             { emitUpdate: false },
           );
+          recordShownForeshadowMarks(editor);
           sceneBodyBaselineRef.current = null;
         } finally {
           finishExternalUpdate();
@@ -1261,6 +1295,7 @@ function MountedSceneBlock({
   useTateChuYoko(editor);
   useShowInvisibles(editor);
   useCodexCompletion(editor);
+  useAutoRuby(editor, sceneId, treeNodeType === "scene" && !editorReadOnly);
 
   // 変換（IME）が終わったとき・editor が blur したときに、変換中で遅らせた伏線 mark の
   // baseVersion の更新と peer の保存の通知を適用する（EAR-7）。
@@ -1313,6 +1348,7 @@ function MountedSceneBlock({
       // external reload; only the shared hook may re-enable after success.
       editor.setEditable(false, false);
       let finishExternalUpdate = () => {};
+      let heldBeforeRead: ReturnType<typeof holdConflict> | undefined;
       try {
         // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
         const previous = isFileBacked
@@ -1330,6 +1366,8 @@ function MountedSceneBlock({
         finishExternalUpdate = beginApplyingExternalUpdate();
         // 読む前の置き場の印。読んでいる間に置き場が変わったら、読んだ列と基点は採らない（W10r-1）。
         const beatReadStart = startUnplacedBeatRead(sceneId);
+        // 読む前からある帯。読込みの終わりに外すのはこれだけで、列の読み直しが出した帯は残す。
+        heldBeforeRead = holdConflict(documentKey);
         const full = await loadSceneFull(sceneId);
         if (cancelled) return;
         sceneVersionRef.current = full.version ?? 0;
@@ -1342,14 +1380,23 @@ function MountedSceneBlock({
               }
             : null;
         const content = full.content;
-        if (
-          isUnplacedBeatReadStale(sceneId, beatReadStart, full.unplacedBeatsDoc)
-        ) {
-          // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
-          // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持つ。本文と版はこの読込みのまま。
+        const collate = prepareBeatCollation(
+          documentKey,
+          beatReadStart,
+          full.unplacedBeatsDoc,
+          retainedDraftForLoad(documentKey, draftScope(currentProjectId)),
+          () => JSON.parse(content || "{}"),
+        );
+        if (collate) {
+          // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、
+          // 書込みが終わってから列と基点だけを読み直して照合する（W10r-1）。読み直すまで読込みの保留を持つ。本文と版はこの読込みのまま。
           beatLoad?.reread();
-          void rereadUnplacedBeatList(sceneId, abandoned.signal, () =>
-            loadSceneFull(sceneId),
+          void rereadUnplacedBeatList(
+            sceneId,
+            abandoned.signal,
+            () => loadSceneFull(sceneId),
+            undefined,
+            collate,
           )
             .catch((error: unknown) => {
               debugLog.error(
@@ -1372,6 +1419,7 @@ function MountedSceneBlock({
           emitUpdate: false,
           errorOnInvalidContent: true,
         });
+        recordShownForeshadowMarks(editor!);
         fillPlacedBeatPreview(sceneId, parsed);
         debugLog.info(
           "LinearSceneBlock",
@@ -1451,7 +1499,7 @@ function MountedSceneBlock({
             isDirtyRef.current,
             editorInstanceIdRef.current,
           );
-        useExternalWriteStore.getState().shiftConflict(documentKey);
+        heldBeforeRead?.release();
         // Re-enable input only after authorship application and history/dirty
         // reset. Earlier publication creates a window where user edits are
         // later cleared as if they belonged to document hydration.
@@ -1567,6 +1615,7 @@ function MountedSceneBlock({
         nodeId={sceneId}
         documentKey={documentKey}
         editorInstanceId={editorInstanceIdRef.current}
+        isScene={treeNodeType === "scene"}
         onKeepMine={handleKeepExternalEdit}
         onReload={handleReloadExternalEdit}
       />

@@ -10,8 +10,10 @@ import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
+import { retainedDraftForLoad } from "@/features/editor/beat/retainedDraftForLoad";
 import {
-  isUnplacedBeatReadStale,
+  beatsBeforeTyping,
+  prepareBeatCollation,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
@@ -19,7 +21,11 @@ import {
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
 import { getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
-import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
+import {
+  followLoadedBeats,
+  useUnplacedBeatsStore,
+} from "./beat/unplacedBeatsStore";
+import type { UnplacedBeatsAccess } from "./retainedEditorDraft";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { holdConflict } from "@/features/concurrency/keepConflictHold";
@@ -72,7 +78,15 @@ import {
   type DocumentLoadFailure,
 } from "./document/loadFailure";
 import { previousSceneSave } from "./document/previousSceneSave";
+import {
+  awaitExclusiveDocumentLeaseReleased,
+  isExclusiveDocumentLeaseActive,
+} from "./document/documentSaveCoordinator";
 import { recordReloadBody, reloadCheck } from "./document/reloadGuard";
+import {
+  carryRemovedForeshadowMarks,
+  recordShownForeshadowMarks,
+} from "./document/shownForeshadowMarks";
 import type { LoadedEditorDocument } from "./document/types";
 import { getDocText } from "@/features/editor/RubyNode";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
@@ -89,7 +103,7 @@ import {
   useFocusedContentEditorStore,
 } from "@/store/focusedContentEditorStore";
 import { hasPendingNir1EvidenceNavigation } from "@/features/related-scenes/nir1EvidenceNavigation";
-import { revealJumpTarget } from "./revealJumpTarget";
+import { revealJumpTarget, selectAndReveal } from "./revealJumpTarget";
 import { handlePreSwitchFlushFailure } from "@/features/editor/document/editorSwitchPolicy";
 import type { RefObject } from "react";
 import type { EditorInstanceId } from "./document/documentKey";
@@ -167,6 +181,15 @@ interface EditorPaneDocumentLoadOptions {
   ) => void;
   setChronicleEventTitle: (title: string) => void;
 }
+
+/** 選ばれた下書きの列の入れ先。作者の選択なので、表示中の欄も合わせる。 */
+const restoredBeatsAccess: UnplacedBeatsAccess = {
+  getBeats: (sceneId) => useUnplacedBeatsStore.getState().getBeats(sceneId),
+  setBeats(sceneId, beats, source) {
+    followLoadedBeats(sceneId, beats, false);
+    useUnplacedBeatsStore.getState().setBeats(sceneId, beats, source);
+  },
+};
 
 export function useEditorPaneDocumentLoad({
   documentSession,
@@ -519,6 +542,8 @@ export function useEditorPaneDocumentLoad({
           ? undefined
           : beginApplyingExternalUpdate();
         let onStagedProseLoaded: (() => void) | undefined;
+        // 列を読み直す前からある帯。読込みの終わりに外すのはこれだけで、読み直しが出した帯は残す。
+        let heldBeforeRead = held;
         try {
           const phaseContext =
             target.kind !== "codex"
@@ -586,15 +611,23 @@ export function useEditorPaneDocumentLoad({
           }
           attemptedKey = documentKeyFromBinding(loaded.binding);
           const nextDocumentKey = attemptedKey;
+          heldBeforeRead ??= holdConflict(nextDocumentKey);
           const committedProjectId = loaded.projectId ?? loadProjectId;
           const scope = draftScope(committedProjectId);
+          // ファイルと結ばずに入れ直した場面の下書きは、結んでいた時の鍵に残る。
+          const draftKey: DocumentKey =
+            nextDocumentKey.kind === "tree" &&
+            nextDocumentKey.storage === "database" &&
+            !retainedDraftFor(nextDocumentKey, scope)
+              ? { ...nextDocumentKey, storage: "file" }
+              : nextDocumentKey;
+          // 開いている本文を読み直す時は出さない。選ぶ画面の間に読み直した時は、出し直す。
           const draft =
-            externalReloadRequested || isFileBacked
+            externalReloadRequested && previousKey
               ? undefined
-              : retainedDraftFor(nextDocumentKey, scope);
+              : retainedDraftFor(draftKey, scope);
           const previous =
-            draft &&
-            previousSceneSave(nextDocumentKey, abandoned.signal, retryLoad);
+            draft && previousSceneSave(draftKey, abandoned.signal, retryLoad);
           if (previous) {
             await previous;
             if (!isLoadStale()) retryLoad();
@@ -636,15 +669,19 @@ export function useEditorPaneDocumentLoad({
                 fileBacked: isFileBacked,
               }),
             );
-            if (
-              isUnplacedBeatReadStale(
-                nodeId,
-                beatReadStart,
-                loaded.unplacedBeatsDoc,
-              )
-            ) {
-              // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
-              // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
+            const collate = prepareBeatCollation(
+              nextDocumentKey,
+              beatReadStart,
+              loaded.unplacedBeatsDoc,
+              // 外部 file の場面は選ぶ画面を出さないが、字を下書きが持つのは同じ。
+              externalReloadRequested
+                ? undefined
+                : retainedDraftForLoad(nextDocumentKey, scope),
+              () => editor!.getJSON(),
+            );
+            if (collate) {
+              // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、
+              // 書込みが終わってから列と基点だけを読み直して照合する（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
               // 本文と版は、この読込みのものをそのまま使う。
               beatLoad?.reread();
               // 読み直すまで、この読込みの版は引き継がせない（既存の期待を保つため。覆い隠しの防止ではない）。
@@ -660,7 +697,12 @@ export function useEditorPaneDocumentLoad({
                   };
                 },
                 isLoadStale,
+                collate,
               )
+                .then((adopted) => {
+                  // 帯を出した時は、DB の列が前の基点と違う。「戻す」は出さない。
+                  if (!adopted) beatListUnread = true;
+                })
                 .catch((error: unknown) => {
                   // 読み直せなかった。前の基点は今の DB の列とは限らないので、「戻す」は出さない。
                   beatListUnread = true;
@@ -759,11 +801,7 @@ export function useEditorPaneDocumentLoad({
           }
           if (draft) {
             const pauseDraft = () =>
-              resolveRetiringEditorSave(
-                nextDocumentKey,
-                draft.instanceId,
-                true,
-              );
+              resolveRetiringEditorSave(draftKey, draft.instanceId, true);
             const requirePhaseCopyChoice = () => {
               if (draft.base.phaseCopyChoice) return;
               draft.base.phaseCopyChoice = "pending";
@@ -786,10 +824,8 @@ export function useEditorPaneDocumentLoad({
               await pendingBeatReread;
               if (isLoadStale()) return;
             }
-            // 選ぶ画面を出した時点の置き場の列。戻すときは、読んだ DB の列との差を組の列へ当てる。
-            const shownBeats = useUnplacedBeatsStore
-              .getState()
-              .getBeats(nodeId);
+            // 戻すときは、この列の後に変わった行（読込みの間に打った字を含む）を今の版のまま残す。
+            const shownBeats = beatsBeforeTyping(nodeId);
             const restore = await chooseDraft(
               abandoned.signal,
               (choice) => setFailure({ nodeId, hideBody: true, choice }),
@@ -797,13 +833,31 @@ export function useEditorPaneDocumentLoad({
             );
             if (isLoadStale()) return;
             if (
-              hasRetiringSave(nextDocumentKey) ||
-              retainedDraftFor(nextDocumentKey, scope) !== draft
+              hasRetiringSave(draftKey) ||
+              retainedDraftFor(draftKey, scope) !== draft
             ) {
               return retryLoad();
             }
             if (restore && !restorable()) {
               // 押した後に基点が変わっていたら、黙って保存済みを開かず、選ぶ画面を出し直す。
+              return retryLoad();
+            }
+            // 取り込みの書込みの間は、下書きを戻さない。戻すと、その書込みの後の読み直しで
+            // 戻した本文が確認なしに消えるため。書込みが終わってから、選び直させる。
+            if (
+              restore &&
+              isExclusiveDocumentLeaseActive({
+                kind: "tree",
+                id: nodeId,
+                storage: "file",
+              })
+            ) {
+              await awaitExclusiveDocumentLeaseReleased(
+                { kind: "tree", id: nodeId, storage: "file" },
+                abandoned.signal,
+              );
+              // 待つ間に画面を閉じたら、選ぶ画面は出し直さない（下書きは残る）。
+              if (abandoned.signal.aborted || isLoadStale()) return;
               return retryLoad();
             }
             // 回答待ちの間は表示中の文書の監視がない。読んだ本文の出所で公開設定を確かめ直す。
@@ -834,9 +888,10 @@ export function useEditorPaneDocumentLoad({
                 restoreDraftBody(
                   editor!,
                   loadedBinding,
+                  draftKey,
                   draft,
                   shownBeats,
-                  beatLoad ? useUnplacedBeatsStore.getState() : null,
+                  beatLoad ? restoredBeatsAccess : null,
                 ),
               );
               // 写すまでは退避元が下書きを持つ。表示だけを戻し、保存の対象にはしない。
@@ -854,13 +909,19 @@ export function useEditorPaneDocumentLoad({
               }
             } else {
               pauseDraft();
-              useExternalWriteStore.getState().shiftConflict(nextDocumentKey);
+              heldBeforeRead.release();
             }
             setFailure(null);
           }
           setLoadedPhaseId(
             loadedBinding.kind === "codex" ? loadedBinding.phaseId : null,
           );
+          recordShownForeshadowMarks(editor!);
+          if (loadedBinding.restoredFrom && draft?.base.removedForeshadowMarks)
+            carryRemovedForeshadowMarks(
+              editor!,
+              draft.base.removedForeshadowMarks,
+            );
           mutationGate.commitLoad(loadedBinding, editor!);
           splitLineage.load(loadedBinding.kind);
           loadedTimelapseDescriptorRef.current =
@@ -950,16 +1011,7 @@ export function useEditorPaneDocumentLoad({
           requestAnimationFrame(() => {
             if (cancelled) return;
             const ed = editorRef.current;
-            if (!ed) return;
-            const docSize = ed.state.doc.content.size;
-            if (fJump.toPos > docSize) {
-              revealJumpTarget(ed);
-              return;
-            }
-            const from = Math.min(fJump.fromPos, Math.max(0, docSize - 1));
-            const to = Math.min(fJump.toPos, Math.max(0, docSize - 1));
-            ed.chain().setTextSelection({ from, to }).run();
-            revealJumpTarget(ed);
+            if (ed) selectAndReveal(ed, fJump);
           });
         } else if (sJump && !cancelled) {
           requestAnimationFrame(() => {
@@ -996,9 +1048,7 @@ export function useEditorPaneDocumentLoad({
               documentSession.isDirtyRef.current,
               editorInstanceIdRef.current,
             );
-          if (held) held.release();
-          else
-            useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
+          heldBeforeRead?.release();
         }
         if (!isLoadStale()) {
           onStagedProseLoaded?.();

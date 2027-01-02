@@ -27,12 +27,14 @@ import {
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
 import {
+  HOLD_EVENT_STICKIES,
   MASTRA_AGENT_TURN_ANSWER_COMMAND,
   MASTRA_AGENT_TURN_CANCEL_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
   type MastraAgentTurnQuestionPayload,
   type MastraAgentTurnStartRequest,
 } from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
@@ -94,6 +96,14 @@ vi.mock("electron", () => ({
   dialog: {},
   ipcMain: { handle: ipc.handle, on: vi.fn() },
 }));
+/** AI が詳細を読んだ後にする出来事と、その版。 */
+const readEvents = vi.hoisted(() => new Map<string, number>());
+vi.mock("../shared/agentEventReads.js", async (original) =>
+  (await import("./agentEventReads.testSupport.js")).startWithReadEvents(
+    original,
+    readEvents,
+  ),
+);
 vi.mock("./windows.js", async (original) => ({
   ...(await original<typeof import("./windows.js")>()),
   getWindow: ipc.window,
@@ -303,6 +313,21 @@ async function fixture(
     agentAuthorityRequestId,
     bindWriteCapability: consumeAndBindAgentAuthorityCapability,
     sendWriteCompleted: () => true,
+    sendQuestion: (_, question) => {
+      if (question.toolName !== HOLD_EVENT_STICKIES) {
+        sender.send(IPC.event, MASTRA_AGENT_TURN_QUESTION_EVENT, question);
+        return true;
+      }
+      queueMicrotask(
+        () =>
+          void invoke(
+            { sender },
+            MASTRA_AGENT_TURN_ANSWER_COMMAND,
+            screenAnswer(question),
+          ),
+      );
+      return true;
+    },
     appVersion: "0.0.0-test",
     issueWriteCapabilities: (id, args, reply, writer, identity, defer) =>
       issue(
@@ -713,6 +738,8 @@ it.each(["approved", "rejected", "timeout"])(
       title: "Event",
       startTime: 0,
     });
+    readEvents.set(eventId, 1);
+    onTestFinished(() => readEvents.clear());
     const exists = async () =>
       (await f.rows("events")).some((row) => row.id === eventId);
     if (decision === "timeout")
@@ -1454,6 +1481,65 @@ it("承認の引数が大きくても同じ応答の読みを記録し、次の�
     { name: large.name, canonicalArgs: null, argsDigest: expect.any(String) },
     { name: write.name, canonicalArgs: null },
   ]);
+});
+
+it.each(["読み", "書込み"])(
+  "引数を読めない%sがあっても、読める書込みと、次の応答で直した書込みを 1 回ずつ実行する",
+  async (kind) => {
+    const unreadable = {
+      ...call(kind === "読み" ? "list_chapters" : write.name, "unreadable"),
+      input: {},
+      inputUnreadable: true as const,
+    };
+    const fixed = { ...write, id: "fixed", input: { title: "fixed-marker" } };
+    const f = await fixture(
+      true,
+      [response(write, unreadable), response(fixed)],
+      true,
+    );
+    const before = await f.rows("foreshadows");
+    const mark = vi.spyOn(f.native, "agentRunMarkNotResumable");
+    expect(
+      await f.run({ ...f.request, tools: ["list_chapters", write.name] }),
+    ).toMatchObject({ ok: true, value: { status: "completed" } });
+    expect((await f.rows("foreshadows")).slice(before.length)).toMatchObject([
+      { title: "native-marker" },
+      { title: "fixed-marker" },
+    ]);
+    for (const { value } of f.record!.mock.results)
+      await expect(value).resolves.toBe("recorded");
+    expect(mark).toHaveBeenCalledOnce();
+    expect(mark.mock.invocationCallOrder[0]).toBeLessThan(
+      f.append.mock.invocationCallOrder[0]!,
+    );
+    const [saved] = await f.runs();
+    expect(ledger(saved!).map(({ toolCallId }) => toolCallId)).toEqual([
+      write.id,
+      fixed.id,
+    ]);
+    expect(JSON.stringify(saved)).not.toContain("inputUnreadable");
+  },
+);
+
+it("引数を読めない呼び出しの印を書けない時は、台帳に足さず、書込みも実行しない", async () => {
+  const unreadable = {
+    ...call("list_chapters"),
+    input: {},
+    inputUnreadable: true as const,
+  };
+  const f = await fixture(
+    true,
+    [response(write, unreadable), response(write)],
+    true,
+  );
+  const before = await f.rows("foreshadows");
+  vi.spyOn(f.native, "agentRunMarkNotResumable").mockRejectedValueOnce(
+    new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"),
+  );
+  await f.run({ ...f.request, tools: [unreadable.name, write.name] });
+  expect(f.append).not.toHaveBeenCalled();
+  expect(f.issue).not.toHaveBeenCalled();
+  expect(await f.rows("foreshadows")).toEqual(before);
 });
 
 it.each(["件数", "合計"])(

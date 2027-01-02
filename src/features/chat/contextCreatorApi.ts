@@ -1,3 +1,4 @@
+import { createSendVisibilityGuard } from "@/features/ai-context/sendVisibilityGuard";
 /**
  * Context Creator API
  * AI がプロジェクトデータを検索し、コンテキストに追加すべき Codex エントリを提案する。
@@ -35,7 +36,10 @@ import { finalizeTurnPayload } from "@/features/ai-context/finalizeTurnPayload";
 import { countTokens, ensureTokenizer } from "./contextBuilder";
 import i18next from "@/lib/i18n";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { requireAuditProjectId } from "@/features/ai-audit/projectScope";
+import {
+  assertAiOperationAuthorityCurrent,
+  captureAiOperationAuthority,
+} from "@/features/ai-audit/projectScope";
 
 export interface SuggestedEntry {
   id: string;
@@ -179,17 +183,31 @@ export function canAttemptContextCreator(
 
 /**
  * ユーザーの指示に基づき、コンテキストに追加すべきエントリを提案する。
+ * 検索の道具は今の作品を読むので、始めた作品と作業場を最初に決め、替わったら止める。
+ * 窓を閉じた時は signal で止める。
  */
 export async function runContextCreator(
   instruction: string,
   pinnedIds: string[],
   fallback: ContextCreatorFallback,
+  signal?: AbortSignal,
 ): Promise<SuggestedEntry[]> {
   // Defense: 実 LLM を呼ぶエージェント実行なので、メインチャット sendMessage と
   // 同じ chokepoint を UI presentation から独立に通す（内部再入・再配線対策）。
   if (blockIfPolicyOff("chat")) return [];
   if (blockIfUnlicensed()) return [];
+  // 1 回の依頼の中の送信は、同じ版の控えで比べる。
+  const visibilityGuard = createSendVisibilityGuard();
 
+  const operation = captureAiOperationAuthority(
+    useTreeStore.getState().projectId,
+    "context_creator",
+  );
+  const assertSameProject = () =>
+    assertAiOperationAuthorityCurrent(
+      operation,
+      useTreeStore.getState().projectId,
+    );
   const authority = contextCreatorAuthorityKey(fallback);
   const settings = fallbackSettings(fallback);
   const probedTargets = new Set<string>();
@@ -266,21 +284,21 @@ export async function runContextCreator(
     throw new Error("Context Creator route changed during preflight");
   }
 
+  if (signal?.aborted) return [];
+
   const messages: AgentMessagePayload[] = [
     { role: "system", content: SYSTEM_PROMPT },
     { role: "user", content: instruction },
   ];
-  const auditProjectId = requireAuditProjectId(
-    useTreeStore.getState().projectId,
-  );
-  const auditOperationId = crypto.randomUUID();
   let priorAuditExecutionId: string | null = null;
 
   const loopResult = await runAgentLoop({
     messages,
     tools: CREATOR_TOOLS,
     tokenBudget: TOOL_TOKEN_BUDGET,
+    shouldAbort: () => signal?.aborted === true,
     sendToLLM: async (msgs, tools) => {
+      assertSameProject();
       if (
         blockIfPolicyOff("chat") ||
         blockIfUnlicensed() ||
@@ -315,11 +333,13 @@ export async function runContextCreator(
         msgs,
         tools,
         {
-          projectId: auditProjectId,
+          projectId: operation.projectId,
+          expectedWorkspacePath: operation.expectedWorkspacePath,
           pathId: "context_creator",
-          operationId: auditOperationId,
+          operationId: operation.operationId,
           executionId,
           parentExecutionId: priorAuditExecutionId,
+          visibilityGuard,
         },
         route.thinking,
         finalized.transport.systemCacheSegments,
@@ -334,12 +354,24 @@ export async function runContextCreator(
         route.resolvedEndpointId,
         route.toolProtocol,
         route.resolvedOllamaEndpoint,
+        signal,
+        // 監査の記録を待つ間に替わったら、送る直前で止める。
+        () => {
+          try {
+            assertSameProject();
+          } catch {
+            return false;
+          }
+          return signal?.aborted !== true;
+        },
       );
       priorAuditExecutionId = executionId;
       return response;
     },
     executeTool: async (name, toolCallId, params) => {
+      assertSameProject();
       const result = await executeTool(name, toolCallId, params);
+      assertSameProject();
       return result;
     },
     onProgress: () => {},
@@ -351,12 +383,15 @@ export async function runContextCreator(
   // N4: Context Creator のエージェント実行 usage を台帳に記録。
   void recordAiUsage({
     surface: "context_creator",
+    projectId: operation.projectId,
     model: route.model,
     tokensIn: loopResult.tokensIn,
     tokensOut: loopResult.tokensOut,
     costUsd: loopResult.cost,
   });
 
+  if (signal?.aborted) return [];
+  assertSameProject();
   // 中間ターンの説明文に '[' が混じると greedy 抽出が跨って捕捉するため、
   // 解析対象は最終 assistant メッセージのみとする。
   return parseSuggestedEntries(loopResult.finalText, pinnedIds);

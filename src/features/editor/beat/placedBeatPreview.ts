@@ -1,4 +1,5 @@
 import type { Node as PMNode } from "@tiptap/pm/model";
+import { beatRubyBase, extractBeatTextFromNode } from "./listPlacedBeats";
 
 const MAX_BEATS = 8;
 const MAX_CHARS_PER_BEAT = 60;
@@ -23,12 +24,14 @@ export function clipPreview(text: string, max = MAX_CHARS_PER_BEAT): string {
  */
 type PmNodeJson = {
   type?: string;
+  attrs?: Record<string, unknown>;
   text?: string;
   content?: PmNodeJson[];
 };
 
 function getInlineText(node: PmNodeJson | undefined): string {
   if (!node) return "";
+  if (node.type === "ruby") return beatRubyBase(node.attrs);
   if (typeof node.text === "string") return node.text;
   if (!Array.isArray(node.content)) return "";
   let out = "";
@@ -72,7 +75,7 @@ export function extractPlacedBeatPreviewFromDoc(doc: PMNode): string {
   doc.descendants((node) => {
     if (items.length >= MAX_BEATS) return false;
     if (node.type.name === "sceneBeat") {
-      const raw = node.textContent.trim();
+      const raw = extractBeatTextFromNode(node, () => "").trim();
       if (raw) {
         const normalized = raw.replace(/[\n\r\t]+/g, " ").trim();
         items.push(clipPreview(normalized));

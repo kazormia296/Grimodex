@@ -6,10 +6,16 @@ import { applyAnnotationsToEditor } from "./applyAnnotationsToEditor";
 import { parseAnnotationMeta } from "./annotationMeta";
 import {
   allAnnotationOccurrences,
+  beatOverlap,
   resolveAnnotationRange,
   type ResolvedRange,
 } from "./resolveAnnotationRange";
-import { appliedSpanFor, markSpansOf } from "./annotationSpans";
+import {
+  appliedSpanFor,
+  markSpansOf,
+  matchingSavedSpan,
+  skipsSceneBeats,
+} from "./annotationSpans";
 import type { PostEffectAnnotation } from "./types";
 import { useTreeStore } from "@/features/tree/treeStore";
 
@@ -72,16 +78,20 @@ function closureSpanOf(
   preDoc: ProseMirrorNode,
   ann: PostEffectAnnotation,
 ): ResolvedRange | null {
-  if (markSpansOf(preDoc, ann.id).length === 1) {
-    return appliedSpanFor(preDoc, ann.id, ann.textSnapshot);
+  const skipBeats = skipsSceneBeats(ann.category);
+  const spans = markSpansOf(preDoc, ann.id);
+  if (spans.length === 1) {
+    return appliedSpanFor(preDoc, ann.id, ann.textSnapshot, skipBeats);
   }
+  const saved = spans.length === 0 && matchingSavedSpan(preDoc, ann);
+  const legacy =
+    saved && beatOverlap(preDoc, saved.from, saved.to) === "inside";
   const quote = ann.textSnapshot ?? "";
-  if (allAnnotationOccurrences(preDoc, quote).length !== 1) return null;
-  return resolveAnnotationRange(preDoc, {
-    rangeStart: ann.rangeStart,
-    rangeEnd: ann.rangeEnd,
-    textSnapshot: ann.textSnapshot,
-  });
+  if (
+    allAnnotationOccurrences(preDoc, quote, skipBeats && !legacy).length !== 1
+  )
+    return null;
+  return resolveAnnotationRange(preDoc, ann, skipBeats && !legacy);
 }
 
 /**

@@ -1,4 +1,6 @@
+import { Schema } from "@tiptap/pm/model";
 import { toast } from "sonner";
+import { sceneHtml } from "@/lib/__fixtures__/sceneBodies";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   reloadForeshadowsAfterCommit,
@@ -11,6 +13,8 @@ import { IpcInvokeError } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
 import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 // ── Fixtures ────────────────────────────────────────────────────────
@@ -97,10 +101,12 @@ vi.mock("./api", () => ({
   deleteForeshadow: vi.fn(),
   listSetups: vi.fn(),
   deleteSetup: vi.fn(),
+  discardOrphanSetup: vi.fn(),
   reanchorOrphanSetup: vi.fn(),
   reinsertOrphanSetup: vi.fn(),
   proposePastSetups: vi.fn(),
   auditChapter: vi.fn(),
+  readAiVisibleForeshadowIds: vi.fn().mockResolvedValue(new Set(["f-1"])),
   detectRelatedCodex: vi.fn(),
 }));
 
@@ -151,6 +157,7 @@ import {
   deleteForeshadow,
   listSetups,
   deleteSetup,
+  discardOrphanSetup,
   reanchorOrphanSetup,
   reinsertOrphanSetup,
   proposePastSetups,
@@ -159,6 +166,10 @@ import {
 } from "./api";
 import { loadSceneContents } from "@/features/tree/api";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
+import {
+  publishAuthoritativeForeshadowRows,
+  publishForeshadowsMovedWithBody,
+} from "./authoritativeRows";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { useSceneStore } from "@/features/tree/store";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
@@ -169,6 +180,7 @@ const mockCreateForeshadow = vi.mocked(createForeshadow);
 const mockDeleteForeshadow = vi.mocked(deleteForeshadow);
 const mockListSetups = vi.mocked(listSetups);
 const mockDeleteSetup = vi.mocked(deleteSetup);
+const mockDiscardOrphanSetup = vi.mocked(discardOrphanSetup);
 const mockReanchorOrphanSetup = vi.mocked(reanchorOrphanSetup);
 const mockReinsertOrphanSetup = vi.mocked(reinsertOrphanSetup);
 const mockProposePastSetups = vi.mocked(proposePastSetups);
@@ -180,15 +192,31 @@ const mockApplyUndoJournal = vi.mocked(applyUndoJournal);
 const mockUseEditorStore = vi.mocked(useEditorStore);
 const mockUseSceneStore = vi.mocked(useSceneStore);
 
+const bodySchema = new Schema({
+  nodes: {
+    doc: { content: "paragraph+" },
+    paragraph: { content: "text*" },
+    text: {},
+  },
+});
+const bodyDoc = (text: string) =>
+  bodySchema.node("doc", null, [
+    bodySchema.node("paragraph", null, [bodySchema.text(text)]),
+  ]);
+
 function makeEditorChainMock() {
   const run = vi.fn();
   const setMark = vi.fn(() => ({ run }));
   const setTextSelection = vi.fn(() => ({ setMark }));
   return {
     chain: vi.fn(() => ({ setTextSelection })),
-    state: { selection: { from: 10, to: 20 } },
+    state: {
+      selection: { from: 10, to: 20 },
+      doc: bodyDoc("あ".repeat(30)),
+    },
     _run: run,
     _setMark: setMark,
+    _setTextSelection: setTextSelection,
   };
 }
 
@@ -198,6 +226,7 @@ describe("foreshadowStore", () => {
   beforeEach(() => {
     // 作成と再生の続きは、今の作品が行の作品と同じ時だけ一覧と履歴に入る。
     publishCurrentProjectId("proj-1");
+    useWorkspaceStore.setState({ activeWorkspacePath: "workspace" });
     vi.clearAllMocks();
     mockCreateForeshadow.mockReset();
     mockApplyUndoJournal.mockReset().mockResolvedValue(undefined);
@@ -696,6 +725,26 @@ describe("foreshadowStore", () => {
   // ── remove ────────────────────────────────────────────────────────
 
   describe("remove", () => {
+    it("一覧の仕込みがゼロでも削除応答に結びがあればゴミ箱に入れる", async () => {
+      const enqueue = vi
+        .spyOn(useTrashBinStore.getState(), "enqueuePending")
+        .mockReturnValue(true);
+      try {
+        const receipt = { ...makeDeleteReceipt(), linkCount: 1 };
+        mockDeleteForeshadow.mockResolvedValue(receipt);
+        useForeshadowStore.setState({
+          items: [{ ...makeRow(), label: "planned", setupCount: 0 }],
+        });
+        await useForeshadowStore.getState().remove("f-1");
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(enqueue.mock.calls[0][0].payload).not.toHaveProperty(
+          "linkCount",
+        );
+      } finally {
+        enqueue.mockRestore();
+      }
+    });
+
     it("removes item from list on success", async () => {
       mockDeleteForeshadow.mockResolvedValue(makeDeleteReceipt());
       useForeshadowStore.setState({
@@ -757,6 +806,40 @@ describe("foreshadowStore", () => {
         ["delete-journal-1", "undo"],
       ]);
       expect(useForeshadowStore.getState().items).toHaveLength(1);
+    });
+
+    it("復元先に子があると削除の取り消しだけを外し、全体の履歴は消さない", async () => {
+      const history = useGlobalHistoryStore.getState();
+      const undo = vi.fn(async () => {});
+      history.push({
+        kind: "snippets",
+        label: "前の操作",
+        undo,
+        redo: async () => {},
+      });
+      useForeshadowStore.setState({
+        items: [{ ...makeRow(), label: "planned", setupCount: 1 }],
+      });
+      mockDeleteForeshadow.mockResolvedValueOnce(makeDeleteReceipt());
+      await useForeshadowStore.getState().remove("f-1");
+      mockApplyUndoJournal.mockRejectedValueOnce(
+        new Error("foreshadow version conflict during journal restore"),
+      );
+      const clear = vi.fn(history.clear);
+      useGlobalHistoryStore.setState({ clear });
+      try {
+        await history.undo();
+        expect(mockApplyUndoJournal).toHaveBeenCalledWith(
+          "delete-journal-1",
+          "undo",
+        );
+        expect(clear).not.toHaveBeenCalled();
+        expect(useGlobalHistoryStore.getState().future).toEqual([]);
+        await history.undo();
+        expect(undo).toHaveBeenCalledOnce();
+      } finally {
+        useGlobalHistoryStore.setState({ clear: history.clear });
+      }
     });
 
     it("delete history undo は authoritative reload で行不在なら失敗する", async () => {
@@ -891,13 +974,76 @@ describe("foreshadowStore", () => {
     });
   });
 
+  // ── a body write moved the setups ─────────────────────────────────
+
+  describe("foreshadows moved with a body", () => {
+    const live = makeSetup({ id: "s-1", foreshadowId: "f-1" });
+    const shownWith = (setups: ForeshadowSetupRow[]) =>
+      useForeshadowStore.setState({
+        items: [
+          { ...makeRow({ id: "f-1", version: 3 }), label: "x", setupCount: 9 },
+        ] as never,
+        setupsByForeshadowId: { "f-1": setups },
+      });
+    const shown = () => useForeshadowStore.getState();
+
+    it("reads the shown setups again and counts them", async () => {
+      const orphaned = { ...live, isOrphan: true };
+      shownWith([live]);
+      mockListSetups.mockResolvedValue([orphaned]);
+
+      publishAuthoritativeForeshadowRows(
+        [makeRow({ id: "f-1", version: 4 })],
+        true,
+      );
+      await vi.waitFor(() => expect(shown().items[0]!.setupCount).toBe(0));
+
+      expect(shown().setupsByForeshadowId["f-1"]).toEqual([orphaned]);
+      expect(shown().items[0]).toMatchObject({ version: 4 });
+      expect(shown().items[0]!.label).not.toBe("x");
+    });
+
+    it("reads nothing for an unchanged foreshadow or a list that is not shown", async () => {
+      shownWith([live]);
+      publishAuthoritativeForeshadowRows(
+        [makeRow({ id: "f-1", version: 3 })],
+        true,
+      );
+      useForeshadowStore.setState({ setupsByForeshadowId: {} });
+      publishAuthoritativeForeshadowRows(
+        [makeRow({ id: "f-1", version: 4 })],
+        true,
+      );
+      await Promise.resolve();
+      expect(mockListSetups).not.toHaveBeenCalled();
+    });
+
+    it("takes the rows a native body write returns, when it returns any", async () => {
+      shownWith([live]);
+      mockListSetups.mockResolvedValue([live]);
+      publishForeshadowsMovedWithBody(null);
+      publishForeshadowsMovedWithBody({ version: 5 });
+      expect(shown().items[0]!.version).toBe(3);
+
+      publishForeshadowsMovedWithBody({
+        foreshadowRows: [makeRow({ id: "f-1", version: 4 })],
+      });
+      expect(shown().items[0]!.version).toBe(4);
+      await vi.waitFor(() =>
+        expect(mockListSetups).toHaveBeenCalledWith("f-1"),
+      );
+    });
+  });
+
   // ── removeSetup ───────────────────────────────────────────────────
 
   describe("removeSetup", () => {
     it("removes the setup row from setupsByForeshadowId", async () => {
       const s1 = makeSetup({ id: "s-1", foreshadowId: "f-1" });
       const s2 = makeSetup({ id: "s-2", foreshadowId: "f-1" });
-      mockDeleteSetup.mockResolvedValue(makeRow({ id: "f-1", version: 1 }));
+      mockDiscardOrphanSetup.mockResolvedValue(
+        makeRow({ id: "f-1", version: 1 }),
+      );
       useForeshadowStore.setState({
         items: [{ ...makeRow({ id: "f-1" }), label: "seeded", setupCount: 2 }],
         setupsByForeshadowId: { "f-1": [s1, s2] },
@@ -908,13 +1054,16 @@ describe("foreshadowStore", () => {
       expect(useForeshadowStore.getState().setupsByForeshadowId["f-1"]).toEqual(
         [s2],
       );
-      expect(mockDeleteSetup).toHaveBeenCalledWith("s-1", 0);
+      expect(mockDiscardOrphanSetup).toHaveBeenCalledWith("s-1", 0);
+      expect(mockDeleteSetup).not.toHaveBeenCalled();
     });
 
     it("keeps other foreshadow entries untouched", async () => {
       const sa = makeSetup({ id: "s-a", foreshadowId: "f-a" });
       const sb = makeSetup({ id: "s-b", foreshadowId: "f-b" });
-      mockDeleteSetup.mockResolvedValue(makeRow({ id: "f-b", version: 1 }));
+      mockDiscardOrphanSetup.mockResolvedValue(
+        makeRow({ id: "f-b", version: 1 }),
+      );
       useForeshadowStore.setState({
         items: [{ ...makeRow({ id: "f-b" }), label: "seeded", setupCount: 1 }],
         setupsByForeshadowId: { "f-a": [sa], "f-b": [sb] },
@@ -927,18 +1076,55 @@ describe("foreshadowStore", () => {
       );
     });
 
-    it("keeps state unchanged on API failure", async () => {
-      const s1 = makeSetup({ id: "s-1", foreshadowId: "f-1" });
-      mockDeleteSetup.mockRejectedValue(new Error("DB error"));
+    it("saves the open scene first, so an unsaved undo is seen", async () => {
+      const order: string[] = [];
+      mockSaveScene.mockImplementationOnce(async (sceneId) => {
+        order.push("save " + sceneId);
+      });
+      mockDiscardOrphanSetup.mockImplementation(async () => {
+        order.push("discard");
+        return makeRow({ id: "f-1", version: 1 });
+      });
       useForeshadowStore.setState({
         items: [{ ...makeRow({ id: "f-1" }), label: "seeded", setupCount: 1 }],
-        setupsByForeshadowId: { "f-1": [s1] },
+        setupsByForeshadowId: {
+          "f-1": [
+            makeSetup({ id: "s-1", foreshadowId: "f-1", sceneId: "scene-1" }),
+          ],
+        },
       });
 
       await useForeshadowStore.getState().removeSetup("s-1", "f-1");
 
+      expect(order).toEqual(["save scene-1", "discard"]);
+    });
+
+    it("shows the setup as it is stored when the discard is refused", async () => {
+      const { toast } = await import("sonner");
+      const shown = makeSetup({
+        id: "s-1",
+        foreshadowId: "f-1",
+        isOrphan: true,
+      });
+      const stored = makeSetup({
+        id: "s-1",
+        foreshadowId: "f-1",
+        isOrphan: false,
+      });
+      mockDiscardOrphanSetup.mockRejectedValue(
+        new Error("FORESHADOW_SETUP_NOT_ORPHANED"),
+      );
+      mockListSetups.mockResolvedValue([stored]);
+      useForeshadowStore.setState({
+        items: [{ ...makeRow({ id: "f-1" }), label: "seeded", setupCount: 1 }],
+        setupsByForeshadowId: { "f-1": [shown] },
+      });
+
+      await useForeshadowStore.getState().removeSetup("s-1", "f-1");
+
+      expect(toast.error).toHaveBeenCalled();
       expect(useForeshadowStore.getState().setupsByForeshadowId["f-1"]).toEqual(
-        [s1],
+        [stored],
       );
     });
   });
@@ -962,11 +1148,7 @@ describe("foreshadowStore", () => {
     it("shows toast and returns if selection is empty (from === to)", async () => {
       const { toast } = await import("sonner");
       const editor = makeEditorChainMock();
-      (
-        editor as never as {
-          state: { selection: { from: number; to: number } };
-        }
-      ).state = { selection: { from: 5, to: 5 } };
+      editor.state.selection = { from: 5, to: 5 };
       mockUseEditorStore.getState.mockReturnValue({ editor } as never);
       mockUseSceneStore.getState.mockReturnValue({
         activeSceneId: "scene-1",
@@ -1072,6 +1254,53 @@ describe("foreshadowStore", () => {
     });
   });
 
+  it.each(["reanchorSetup", "reinsertSetup"] as const)(
+    "%s takes the whole character when the selection ends inside it",
+    async (action) => {
+      const editor = makeEditorChainMock();
+      // 「𠮷」は 2〜4。
+      editor.state = {
+        selection: { from: 3, to: 5 },
+        doc: bodyDoc("あ𠮷いう"),
+      };
+      mockUseEditorStore.getState.mockReturnValue({ editor } as never);
+      mockUseSceneStore.getState.mockReturnValue({
+        activeSceneId: "sc-1",
+      } as never);
+      const orphan = makeSetup({
+        id: "s-1",
+        foreshadowId: "f-1",
+        isOrphan: true,
+      });
+      const row = makeRow({ id: "f-1", version: 1 });
+      mockReanchorOrphanSetup.mockResolvedValue(row);
+      mockReinsertOrphanSetup.mockResolvedValue({
+        setup: { ...orphan, id: "s-2" },
+        foreshadow: row,
+      });
+      useForeshadowStore.setState({
+        items: [{ ...makeRow({ id: "f-1" }), label: "planned", setupCount: 0 }],
+        setupsByForeshadowId: { "f-1": [orphan] },
+      });
+
+      await useForeshadowStore.getState()[action]("s-1", "f-1");
+
+      const write =
+        action === "reanchorSetup"
+          ? mockReanchorOrphanSetup
+          : mockReinsertOrphanSetup;
+      expect(write).toHaveBeenCalledWith(
+        "s-1",
+        { sceneId: "sc-1", fromPos: 2, toPos: 5 },
+        0,
+      );
+      expect(editor._setTextSelection).toHaveBeenCalledWith({ from: 2, to: 5 });
+      expect(
+        useForeshadowStore.getState().setupsByForeshadowId["f-1"]?.[0],
+      ).toMatchObject({ fromPos: 2, toPos: 5 });
+    },
+  );
+
   // ── reinsertSetup ─────────────────────────────────────────────────
 
   describe("reinsertSetup", () => {
@@ -1091,11 +1320,7 @@ describe("foreshadowStore", () => {
     it("shows toast and returns if selection is empty", async () => {
       const { toast } = await import("sonner");
       const editor = makeEditorChainMock();
-      (
-        editor as never as {
-          state: { selection: { from: number; to: number } };
-        }
-      ).state = { selection: { from: 3, to: 3 } };
+      editor.state.selection = { from: 3, to: 3 };
       mockUseEditorStore.getState.mockReturnValue({ editor } as never);
       mockUseSceneStore.getState.mockReturnValue({
         activeSceneId: "sc-1",
@@ -1495,6 +1720,19 @@ describe("foreshadowStore", () => {
       mockDetectRelatedCodex.mockResolvedValue([]);
       mockAuditChapter.mockResolvedValue([]);
       mockSaveScene.mockResolvedValue(undefined);
+    });
+
+    it("HTML の言及を除いた本文で伏線を監査する", async () => {
+      mockUseSceneStore.getState.mockReturnValue({
+        nodes: [makeChapterScene("s-1", "a0")],
+      } as never);
+      mockLoadSceneContents.mockResolvedValueOnce(
+        new Map([["s-1", sceneHtml]]),
+      );
+      await useForeshadowStore.getState().auditChapter("ch-1");
+      expect(mockAuditChapter.mock.calls[0][0].scenes[0].bodyText).toBe(
+        "前後\n",
+      );
     });
 
     it("実行前に active scene の保存を flush し、検出 relatedCodex を渡す", async () => {

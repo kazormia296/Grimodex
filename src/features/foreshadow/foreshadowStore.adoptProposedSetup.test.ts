@@ -29,6 +29,10 @@ vi.mock("@/features/editor/editorStore", () => ({
 vi.mock("@/features/tree/store", () => ({
   useSceneStore: { getState: () => ({ activeSceneId: null, nodes: [] }) },
 }));
+vi.mock("@/features/tree/api", () => ({
+  loadSceneFull: vi.fn().mockResolvedValue({ projectId: "p-1", version: 0 }),
+  loadSceneContents: vi.fn().mockResolvedValue(new Map()),
+}));
 vi.mock("@/db/client", () => ({ db: {} }));
 vi.mock("@/db/schema", () => ({
   foreshadowSetups: {},
@@ -47,6 +51,7 @@ vi.mock("@/lib/debugLog", () => ({
   rootCause: vi.fn((e: unknown) => String(e)),
 }));
 
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useForeshadowStore } from "./foreshadowStore";
 
 function makeForeshadowItem(version = 0) {
@@ -85,6 +90,7 @@ const BASE_CANDIDATE = {
 
 describe("adoptProposedSetup", () => {
   beforeEach(() => {
+    publishCurrentProjectId("p-1");
     mockCreateForeshadowSetup.mockClear();
     mockLoadSetups.mockClear();
     mockToastError.mockClear();
@@ -141,6 +147,7 @@ describe("adoptProposedSetup", () => {
         attribution: "ai",
       }),
       0,
+      expect.any(String),
     );
   });
 

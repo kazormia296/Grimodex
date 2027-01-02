@@ -78,13 +78,18 @@ fn supported_attrs(field: Field, item: &Value) -> Result<bool, Held> {
         return Ok(false);
     }
     Ok(attrs.iter().all(|(key, value)| match (name, key.as_str()) {
-        ("paragraph", "lintDisabled") if field == Field::Body => {
+        ("heading", "level") => matches!(value.as_u64(), Some(1..=6)),
+        ("orderedList", "start") => value.as_u64().is_some_and(|n| n < (1 << 53)),
+        ("bulletList" | "orderedList", "tight") if field == Field::Body => value.is_boolean(),
+        ("paragraph" | "heading" | "listItem" | "blockquote", "lintDisabled")
+            if field == Field::Body =>
+        {
             value.is_null()
                 || value
                     .as_array()
                     .is_some_and(|v| v.iter().all(Value::is_string))
         }
-        ("mention", "id" | "label") | ("codeBlock", "language") => {
+        ("mention", "id" | "label") | ("codeBlock", "language") | ("orderedList", "type") => {
             value.is_null() || value.is_string()
         }
         ("mention", "role") => matches!(value.as_str(), Some("mentioned" | "actor" | "target")),
@@ -115,7 +120,18 @@ pub(crate) fn inspect(field: Field, doc: &Value) -> Result<Vec<Run<'_>>, Held> {
         }
         supported &= matches!(
             name,
-            "doc" | "paragraph" | "text" | "hardBreak" | "mention" | "codeBlock"
+            "doc"
+                | "paragraph"
+                | "text"
+                | "hardBreak"
+                | "mention"
+                | "codeBlock"
+                | "heading"
+                | "bulletList"
+                | "orderedList"
+                | "listItem"
+                | "blockquote"
+                | "horizontalRule"
         );
         let object = node.as_object().ok_or(Held::Invalid)?;
         supported &= object.keys().all(|k| {

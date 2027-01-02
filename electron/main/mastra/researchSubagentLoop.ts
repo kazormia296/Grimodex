@@ -2,21 +2,21 @@ import {
   renderAgentConversationPayloads,
   renderAgentToolPayloads,
 } from "../../shared/agentPayloadRenderer.js";
-import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
+import { RESEARCH_SUBAGENT_TOOL_NAMES } from "../../shared/researchToolDefinitions.js";
 import { AgentToolGuidanceError } from "../../shared/agentToolFailure.js";
-import { AI_REQUEST_STOPPED_BY_USER } from "../../shared/aiRequestStop.js";
-import type { MastraAgentTurnUsage } from "../../shared/mastraAgentTurnWire.js";
 import {
-  GET_APP_HELP_INDEX_TOOL,
-  GET_APP_HELP_TOOL,
-  GET_UI_STATE_TOOL,
-} from "../../shared/mastraUiToolDefinitions.js";
+  cacheTokenCounts,
+  shortenLargestReadResult,
+} from "../../shared/agentWindowOverflow.js";
+import { AI_REQUEST_STOPPED_BY_USER } from "../../shared/aiRequestStop.js";
+import type { MastraResearchUsage } from "../../shared/mastraAgentTurnWire.js";
 import type {
   MainAgentAuditHandle,
   MainAgentAuditSink,
 } from "./agentAuditSink.js";
 import type { AgentSendGuard } from "./agentLanguageModel.js";
 import {
+  type AgentLimitReason,
   createAgentLoopRuleState,
   DEFAULT_MAX_USER_QUESTIONS,
   deriveResearchSubagentMaxToolCalls,
@@ -44,12 +44,7 @@ import type {
   AgentWireToolDefinition,
 } from "./agentWire.js";
 
-export const RESEARCH_SUBAGENT_TOOL_NAMES = Object.freeze([
-  ...M4_READ_TOOL_NAMES,
-  GET_UI_STATE_TOOL,
-  GET_APP_HELP_INDEX_TOOL,
-  GET_APP_HELP_TOOL,
-]);
+export { RESEARCH_SUBAGENT_TOOL_NAMES };
 const declared: ReadonlySet<string> = new Set(RESEARCH_SUBAGENT_TOOL_NAMES);
 
 interface ResearchSubagentInput {
@@ -60,6 +55,8 @@ interface ResearchSubagentInput {
   readonly tokenBudget: number;
   readonly maxToolCalls: number;
   readonly maxUserQuestions?: number;
+  /** 窓のうち、出力の予約と余白を除いた入力の分。 */
+  readonly inputWindowTokens: number;
   readonly toolDefinitions: readonly AgentWireToolDefinition[];
   readonly bindings: readonly MastraAgentToolBinding[];
   readonly instructions: string;
@@ -78,6 +75,7 @@ interface ResearchSubagentInput {
     begin: Promise<MainAgentAuditHandle>,
     sink: MainAgentAuditSink,
   ) => () => void;
+  readonly onToolResponse?: (names: readonly string[]) => void;
   readonly onProgress: (event: {
     phase: "started" | "tool" | "finished";
     totalCalls: number;
@@ -126,14 +124,7 @@ export async function runResearchSubagent(input: ResearchSubagentInput) {
   let parentExecutionId = input.parentExecutionId;
   let estimate = 0;
   let countResponse = false;
-  let usage: Omit<MastraAgentTurnUsage, "totalTokens"> & {
-    cacheReadTokens: number | null;
-    cacheWriteTokens: number | null;
-    estimatedInputTokens: number;
-    normalizedActualInputTokens: number | null;
-    deltaInputTokens: number | null;
-    requestCount: number;
-  } = {
+  let usage: Omit<MastraResearchUsage, "totalTokens"> = {
     tokensIn: null,
     tokensOut: null,
     cost: null,
@@ -186,7 +177,7 @@ export async function runResearchSubagent(input: ResearchSubagentInput) {
         countResponse = false;
         const sample = completion.usage;
         const actual = wireToAgentUsage(
-          assertSupportedAgentProvider(route.provider),
+          assertSupportedAgentProvider(route.provider, route),
           sample,
         ).inputTokens.total;
         const normalized =
@@ -283,28 +274,54 @@ export async function runResearchSubagent(input: ResearchSubagentInput) {
       },
       prepareSend(request) {
         let messages = request.messages;
-        const reason = getAgentLimitReason(state);
-        if (reason && !state.limitMessageInserted) {
-          state = insertLimitMessage(state);
+        const payloadRoute = {
+          provider: assertSupportedAgentProvider(request.provider, request),
+          apiVariant: request.apiVariant,
+          toolProtocol: request.resolvedToolProtocol ?? "native",
+        };
+        const countOnce = cacheTokenCounts(countTokens);
+        const tools = () => (state.limitMessageInserted ? [] : request.tools);
+        /** 窓を超えた量。 */
+        const count = () => {
+          estimate = [
+            input.instructions,
+            ...renderAgentConversationPayloads(payloadRoute, messages),
+            ...renderAgentToolPayloads(payloadRoute, tools()),
+          ].reduce((sum, payload) => sum + countOnce(payload), 0);
+          return estimate - input.inputWindowTokens;
+        };
+        const closeTools = (reason: AgentLimitReason) => {
+          state = insertLimitMessage(state, reason);
           const content = selectAgentControlMessage(reason, {
             uiLanguage: "",
             callLimitMessage: limitMessage,
             tokenBudgetMessage: limitMessage,
           });
           messages = [...messages, { role: "user", content }];
-        }
-        const tools = state.limitMessageInserted ? [] : request.tools;
-        const payloadRoute = {
-          provider: assertSupportedAgentProvider(request.provider),
-          apiVariant: request.apiVariant,
-          toolProtocol: request.resolvedToolProtocol ?? "native",
         };
-        estimate = [
-          input.instructions,
-          ...renderAgentConversationPayloads(payloadRoute, messages),
-          ...renderAgentToolPayloads(payloadRoute, tools),
-        ].reduce((sum, payload) => sum + countTokens(payload), 0);
-        return { ...request, tools, messages };
+        const reason = getAgentLimitReason(state);
+        if (reason && !state.limitMessageInserted) closeTools(reason);
+        let overflow = count();
+        if (
+          overflow > 0 &&
+          !state.limitMessageInserted &&
+          messages.some(({ role }) => role === "tool_result")
+        ) {
+          closeTools("limit_tokens");
+          overflow = count();
+        }
+        // 道具の定義を外しても窓を超える時は、集めた結果を入る分まで短くする。
+        while (overflow > 0) {
+          const shortened = shortenLargestReadResult(
+            messages,
+            overflow,
+            countOnce,
+          );
+          if (!shortened) break;
+          messages = shortened;
+          overflow = count();
+        }
+        return { ...request, tools: tools(), messages };
       },
       observeResponse(response) {
         lastText = response.blocks
@@ -312,8 +329,14 @@ export async function runResearchSubagent(input: ResearchSubagentInput) {
           .map((block) => block.content)
           .join("\n");
         // 監査は完了済み。SDK に道具の実行を渡す前に最終応答で閉じる。
-        if (state.limitMessageInserted && response.stopReason === "tool_use")
-          throw limitReached;
+        if (response.stopReason === "tool_use") {
+          if (state.limitMessageInserted) throw limitReached;
+          input.onToolResponse?.(
+            response.blocks.flatMap((block) =>
+              block.type === "tool_use" ? [block.name] : [],
+            ),
+          );
+        }
       },
       onToolStart({ toolName }) {
         state = recordToolUsesForResponse(state, "tool_use", [toolName]);

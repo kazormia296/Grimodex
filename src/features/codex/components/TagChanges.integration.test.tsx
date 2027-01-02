@@ -5,6 +5,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
   act,
   cleanup,
+  configure,
   fireEvent,
   render,
   screen,
@@ -51,6 +52,11 @@ import {
 import { CodexDetailContent } from "./CodexDetailContent";
 import { TagsChip } from "./TagsChip";
 import { replaceSummary, summaryText } from "./summaryField.testSupport";
+
+// 混んだ機械では画面の読込みと保存の反映が既定の 1 秒と 5 秒を超えるので、
+// 待ちと試験の上限を延ばす。固定の時間だけ待つ箇所の長さは変わらない。
+configure({ asyncUtilTimeout: 10_000 });
+vi.setConfig({ testTimeout: 60_000 });
 
 // happy-dom の試験では、静的な import だと Node 22（CI）の vite が `node:sqlite` を
 // 束ねようとして失敗する。
@@ -335,6 +341,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // 時計を止めた試験が途中で落ちても、次の試験へ持ち越さない。
+  vi.useRealTimers();
   // 帯を残して終える試験の下書きを、次の試験で開く同じ ID に戻さない。
   discardAllAutoSaves();
   cleanup();
@@ -815,9 +823,10 @@ it("codex: 自分の保存の後の別窓のタグ変更も、次の名前の下
   expect(toasts()).toEqual([]);
 });
 
-async function draftSummary() {
+async function draftSummary(beforeTyping?: () => void) {
   await openForExternalTags();
   const field = await screen.findByTestId("codex-detail-summary");
+  beforeTyping?.();
   replaceSummary(field, "手元の概要");
   return field;
 }
@@ -1166,7 +1175,13 @@ function expectSavedSummary(version = 2) {
 it.each(["別窓", "MCP"])(
   "codex: 概要の保存待ちに%sのタグ変更が届いても帯を出さず自動保存する",
   async (source) => {
-    const field = await draftSummary();
+    // 混んだ機械では、タグ変更が届く前に概要の自動保存（1 秒）が走る。入力の直前に
+    // 時計を止め、届いた時点で未保存なのを見てから進める。自動保存は Date.now() で
+    // 期限を比べるので Date も差し替える。止めている間は findBy* と waitFor が
+    // 返らないので使わない。
+    const field = await draftSummary(() =>
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }),
+    );
     const conflicts: string[] = [];
     const unsubscribe = useExternalWriteStore.subscribe((state) => {
       for (const conflict of state.conflicts) conflicts.push(conflict.opType);
@@ -1180,10 +1195,13 @@ it.each(["別窓", "MCP"])(
         useEditorSessionStore.getState().dirtyDocumentIds.has(entry.id),
       ).toBe(true);
       expect(codexUpdates()).toEqual([]);
-      await screen.findByRole("button", { name: removeButton("A") });
-      await waitFor(() => expect(codexUpdates()).toHaveLength(1), {
-        timeout: 3000,
+      // 自動保存の間隔（1 秒）より十分に長く進める。
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
       });
+      vi.useRealTimers();
+      await screen.findByRole("button", { name: removeButton("A") });
+      await waitFor(() => expect(codexUpdates()).toHaveLength(1));
       expect(codexUpdates()[0]).toMatchObject({
         ok: true,
         payload: { baseVersion: 1 },
@@ -1191,6 +1209,7 @@ it.each(["別窓", "MCP"])(
       expect(conflicts).toEqual([]);
       expectSavedSummary();
     } finally {
+      vi.useRealTimers();
       unsubscribe();
     }
   },

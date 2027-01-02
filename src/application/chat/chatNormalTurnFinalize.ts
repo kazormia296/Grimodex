@@ -11,6 +11,7 @@ import type { SessionTitleRoute } from "@/features/chat/chatContentGeneration";
 import type { TurnTransport } from "@/features/chat/turn/turnCoordinator";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { debugLog, errorDetail } from "@/lib/debugLog";
+import { sendableHistory } from "./chatAssistantRowReservation";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { fetchRequiredProjectContext } from "./chatStoreSupport";
 import type { createTurnRecovery } from "./chatTurnRecovery";
@@ -162,7 +163,8 @@ export function createNormalTurnFinalize(
         const nextHistoryRevision =
           await completedCodexBinding.nextHistoryRevision;
         const liveHistoryRevision = await computeChatHistoryRevision(
-          get().messages.map((message) => ({ ...message })),
+          // 次の送信の版と同じ絞りを掛ける。
+          sendableHistory(get().messages).map((message) => ({ ...message })),
         );
         if (liveHistoryRevision !== nextHistoryRevision) {
           debugLog.warn(

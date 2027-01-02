@@ -149,10 +149,25 @@ pub(super) fn proof(receipt: &Value, reconstructed: Digests) -> Result<RequestPr
     })
 }
 
+#[cfg(test)]
 pub(super) fn synthesis(
     cluster: &str,
     component_contract_digest: &str,
     observations: &[Value],
+) -> Result<Digests> {
+    synthesis_with_quotes(
+        cluster,
+        component_contract_digest,
+        observations,
+        &Default::default(),
+    )
+}
+
+pub(super) fn synthesis_with_quotes(
+    cluster: &str,
+    component_contract_digest: &str,
+    observations: &[Value],
+    quotes: &std::collections::HashMap<String, String>,
 ) -> Result<Digests> {
     let mut inputs = vec![(
         format!("event-cluster:{cluster}"),
@@ -164,10 +179,11 @@ pub(super) fn synthesis(
         let quotes = super::array_at(o, "/evidence")?
             .iter()
             .map(|e| {
+                let source = super::string_at(e, "/sourceRef")?;
+                let original = super::string_at(e, "/quote")?;
                 Ok(format!(
-                    "{}:{}",
-                    super::string_at(e, "/sourceRef")?,
-                    super::string_at(e, "/quote")?
+                    "{source}:{}",
+                    quotes.get(&source).unwrap_or(&original)
                 ))
             })
             .collect::<Result<Vec<_>>>()?

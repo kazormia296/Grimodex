@@ -85,6 +85,14 @@ describe("DEFAULT_SETTINGS / KEY_SCOPE — Codex 読み登録確認", () => {
   });
 });
 
+describe("DEFAULT_SETTINGS / KEY_SCOPE — 自動ルビ", () => {
+  it("作品ごとの設定で、既定は OFF", () => {
+    expect(KEY_SCOPE["editor.autoRuby"]).toBe("project");
+    expect(DEFAULT_SETTINGS["editor.autoRuby"]).toBe("false");
+    expect(KEY_SCOPE["editor.autoRubyDeclinedReadings"]).toBe("project");
+  });
+});
+
 describe("DEFAULT_SETTINGS / KEY_SCOPE — Zen shader background", () => {
   const zenShaderKeys = [
     "editor.zenBackground.enabled",

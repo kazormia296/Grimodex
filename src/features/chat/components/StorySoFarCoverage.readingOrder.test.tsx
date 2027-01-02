@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { toast } from "sonner";
 import * as chatApi from "@/features/chat/chatApi";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as treeApi from "@/features/tree/api";
@@ -99,5 +100,82 @@ describe("StorySoFarCoverage reading order", () => {
       projectId: "project-1",
       workspace,
     });
+  });
+
+  it.each([
+    ["本文を読む間", 0],
+    ["1 件目の生成中", 1],
+  ])(
+    "%sに bodyWrite がオフになったら、残りを生成せず書かない",
+    async (_, calls) => {
+      let off = false;
+      vi.spyOn(policyGuard, "blockIfPolicyOff").mockImplementation(() => off);
+      const success = vi.spyOn(toast, "success");
+      const warning = vi.spyOn(toast, "warning");
+      vi.spyOn(treeApi, "loadSceneContents").mockImplementationOnce(
+        async () => {
+          off = calls === 0;
+          return new Map(["s1", "s2"].map((id) => [id, "本文"]));
+        },
+      );
+      const generate = vi
+        .spyOn(chatApi, "generateSynopsisFromContent")
+        .mockImplementation(async () => {
+          off = true;
+          return "あらすじ";
+        });
+      const updateSynopsis = vi.fn();
+      useTreeStore.setState({
+        nodes: ["s1", "s2", "s3"].map((id, index) =>
+          node({ id, nodeType: "scene", sortOrder: `a${index}` }),
+        ),
+        updateSynopsis,
+      } as never);
+      useSceneStore.setState({ activeSceneId: "s3" } as never);
+
+      render(<StorySoFarCoverage />);
+      fireEvent.click(screen.getByText("storySoFar: 0/2"));
+      fireEvent.click(await screen.findByText("chat.storySoFar.generateAll"));
+      await waitFor(() =>
+        expect(screen.queryByText("chat.storySoFar.generateAll")).toBeNull(),
+      );
+      expect(generate).toHaveBeenCalledTimes(calls);
+      expect(updateSynopsis).not.toHaveBeenCalled();
+      expect(success).not.toHaveBeenCalled();
+      expect(warning).not.toHaveBeenCalled();
+    },
+  );
+
+  it("最後の場面の生成が失敗し、同時にオフになったら、保存も成功・警告の表示もしない", async () => {
+    let off = false;
+    vi.spyOn(policyGuard, "blockIfPolicyOff").mockImplementation(() => off);
+    const warning = vi.spyOn(toast, "warning");
+    const success = vi.spyOn(toast, "success");
+    vi.spyOn(treeApi, "loadSceneContents").mockResolvedValueOnce(
+      new Map([["s1", "本文"]]),
+    );
+    const generate = vi
+      .spyOn(chatApi, "generateSynopsisFromContent")
+      .mockImplementationOnce(async () => {
+        off = true;
+        throw new Error("blocked");
+      });
+    useTreeStore.setState({
+      nodes: ["s1", "s2"].map((id, index) =>
+        node({ id, nodeType: "scene", sortOrder: `a${index}` }),
+      ),
+      updateSynopsis: vi.fn(),
+    } as never);
+    useSceneStore.setState({ activeSceneId: "s2" } as never);
+
+    render(<StorySoFarCoverage />);
+    fireEvent.click(screen.getByText("storySoFar: 0/1"));
+    fireEvent.click(await screen.findByText("chat.storySoFar.generateAll"));
+    await waitFor(() =>
+      expect(screen.queryByText("chat.storySoFar.generateAll")).toBeNull(),
+    );
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(warning).not.toHaveBeenCalled();
+    expect(success).not.toHaveBeenCalled();
   });
 });

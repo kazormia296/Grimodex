@@ -17,6 +17,7 @@ import type { AgentWriteResult } from "@/features/agent-writes/event";
 import { AlreadyNotifiedSaveError } from "./saveErrors";
 import type { LoadedEditorBinding } from "./types";
 import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
+import type { RemovedForeshadowMarks } from "@/../electron/shared/removedForeshadowMarks";
 import {
   openOwnSaveCapture,
   type TimelapseDocumentRef,
@@ -176,10 +177,12 @@ export async function saveEditorDocument(
   services: EditorDocumentServices = defaultEditorDocumentServices,
   {
     sceneBodyBaseline,
+    removedForeshadowMarks,
     stagedProse,
     ...timelapseOptions
   }: TimelapseDocumentSaveOptions & {
     sceneBodyBaseline?: SceneBodyBaseline;
+    removedForeshadowMarks?: RemovedForeshadowMarks;
     stagedProse?: StagedProseSave;
   } = {},
 ): Promise<SaveEditorDocumentResult> {
@@ -220,6 +223,7 @@ export async function saveEditorDocument(
           binding.nodeType === "scene"
             ? { sceneBodyBaseline }
             : {}),
+          ...(removedForeshadowMarks && { removedForeshadowMarks }),
           unplacedBeatsDoc,
           ...(stagedProse && {
             proseStagingId: stagedProse.stagingId,

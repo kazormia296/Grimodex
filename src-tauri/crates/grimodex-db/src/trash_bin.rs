@@ -792,6 +792,7 @@ fn restore_codex_in_tx(
             source_chat_message(conn, project_id, payload, &mut broken_links)?,
         ],
     )?;
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(conn, project_id)?;
     *phase_events = phases::restore_in_tx(
         conn,
         project_id,
@@ -1114,6 +1115,7 @@ fn restore_foreshadow_in_tx(
     project_id: &str,
     item_id: &str,
     payload: &Value,
+    mechanism: Option<&str>,
 ) -> anyhow::Result<RestoredStructure> {
     if let Some(snapshot_project_id) = payload.get("projectId").and_then(Value::as_str) {
         anyhow::ensure!(
@@ -1139,9 +1141,9 @@ fn restore_foreshadow_in_tx(
         "INSERT INTO foreshadows (
              id, project_id, title, intent, notes, payoff_scene_id,
              payoff_from_pos, payoff_to_pos, payoff_confirmed, abandoned,
-             secret, load_bearing, version, codex_link_dirty_at, created_at, updated_at
+             secret, load_bearing, version, codex_link_dirty_at, created_at, updated_at, mechanism
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                   ?11, ?12, 0, ?13, ?14, ?14)",
+                   ?11, ?12, 0, ?13, ?14, ?14, ?15)",
         params![
             new_id,
             project_id,
@@ -1157,6 +1159,7 @@ fn restore_foreshadow_in_tx(
             optional_string(payload, "loadBearing"),
             optional_i64(payload, "codexLinkDirtyAt"),
             now,
+            mechanism,
         ],
     )?;
     let snapshot = Database::execute_with_conn(
@@ -1260,6 +1263,7 @@ pub fn restore(
         let item_payload: Value = serde_json::from_str(&trash_row.2)?;
         let mut phase_events = Vec::new();
         let mut withhold_sessions = false;
+        let mut deleted_foreshadow = None;
         let mut restored = match trash_row.1.as_str() {
             "scene" => {
                 restore_scene_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
@@ -1289,7 +1293,13 @@ pub fn restore(
                 &payload,
             )?,
             "foreshadow" => {
-                restore_foreshadow_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
+                if let Some(original) = item_payload["originalId"].as_str() {
+                    deleted_foreshadow = links::deleted_foreshadow(&tx, &payload.project_id, original)?;
+                }
+                restore_foreshadow_in_tx(
+                    &tx, &payload.project_id, &payload.item_id, &item_payload,
+                    deleted_foreshadow.as_ref().and_then(|before| before.mechanism.as_deref()),
+                )?
             }
             other => anyhow::bail!("unsupported structural Trash subKind '{other}'"),
         };
@@ -1302,7 +1312,7 @@ pub fn restore(
             &mut restored,
         )?;
         let mut skipped_links = Vec::new();
-        if matches!(trash_row.1.as_str(), "scene" | "codex-entry" | "snippet") {
+        if matches!(trash_row.1.as_str(), "scene" | "codex-entry" | "snippet" | "foreshadow") {
             let links = match item_payload["originalId"]
                 .as_str()
                 .filter(|id| !id.is_empty())
@@ -1318,36 +1328,21 @@ pub fn restore(
                 )?,
                 None => None,
             };
-            if links.as_ref().is_none_or(|outcome| outcome.unrecorded) {
+            let unrecorded = if trash_row.1 == "foreshadow" {
+                deleted_foreshadow.is_none()
+            } else {
+                links.as_ref().is_none_or(|outcome| outcome.unrecorded)
+            };
+            if unrecorded {
                 restored.broken_links.push("linksNotSaved".into());
             }
             let mut outcome = links.unwrap_or_default();
             links::finish(
                 &tx, &payload.project_id, &trash_row.1, &item_payload, &mut restored, &mut outcome,
+                deleted_foreshadow,
             )?;
             skipped_links = outcome.skipped;
             phase_events.extend(outcome.events);
-        }
-        if trash_row.1 == "foreshadow" {
-            // 伏線の持ち物は控えないので、削除の履歴から件数だけを知らせる。
-            let unsaved = match item_payload["originalId"].as_str() {
-                Some(original) => links::foreshadow_unsaved(&tx, &payload.project_id, original)?,
-                None => None,
-            };
-            match unsaved {
-                Some(unsaved) => skipped_links = unsaved,
-                None => restored.broken_links.push("linksNotSaved".into()),
-            }
-            if let Some(original) = item_payload["originalId"].as_str() {
-                let mut outcome = links::restore(
-                    &tx, &payload.project_id, "foreshadow", original, &payload.item_id, &restored.new_id, false,
-                )?.unwrap_or_default();
-                links::finish(
-                    &tx, &payload.project_id, "foreshadow", &item_payload, &mut restored, &mut outcome,
-                )?;
-                skipped_links.extend(outcome.skipped);
-                phase_events.extend(outcome.events);
-            }
         }
         let object_key = narrative_object_key(restored.entity_kind, &restored.new_id);
         // 同じ復元で作った本体や段階の参照は、最終状態を復元の事象に含める。
@@ -1713,6 +1708,47 @@ mod tests {
             )?;
             assert_eq!(rows[0]["readings"], Value::Null);
         }
+        Ok(())
+    }
+
+    fn body_mention_generation(db: &Database) -> Option<String> {
+        let rows = db
+            .execute(
+                "SELECT value FROM project_settings WHERE project_id = ?1 AND key = ?2",
+                &[
+                    json!(PROJECT),
+                    json!(grimodex_core::body_mention_index::BODY_MENTION_GENERATION_KEY),
+                ],
+                "all",
+            )
+            .expect("read the body mention generation");
+        rows.first()
+            .and_then(|row| row["value"].as_str())
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn only_restoring_a_codex_entry_renews_the_body_mention_generation() -> anyhow::Result<()> {
+        let db = test_db();
+        create(&db, scene_structure_payload("scene"))?;
+        restore(&db, restore_request("scene"))?;
+        assert_eq!(body_mention_generation(&db), None);
+
+        let fields = json!({"name": "霞", "category": "lore"});
+        create(
+            &db,
+            structure_payload("first", "codex-entry", fields.clone()),
+        )?;
+        restore(&db, restore_request("first"))?;
+        let first = body_mention_generation(&db);
+        assert!(first.is_some());
+        restore(&db, restore_request("first"))?;
+        assert_eq!(body_mention_generation(&db), first, "replay");
+
+        create(&db, structure_payload("second", "codex-entry", fields))?;
+        restore(&db, restore_request("second"))?;
+        let second = body_mention_generation(&db);
+        assert!(second.is_some() && second != first);
         Ok(())
     }
 

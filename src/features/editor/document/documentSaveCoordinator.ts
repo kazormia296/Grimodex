@@ -197,6 +197,37 @@ export async function awaitCoordinatedDocumentMutationsForDocuments(
   );
 }
 
+/**
+ * 排他の書込みが終わるまで待つ。もう無ければ、すぐに戻る。`signal` が中止されたら、
+ * 書込みの途中でも待ちを解く（呼ぶ側は中止後に何もしない）。
+ */
+export function awaitExclusiveDocumentLeaseReleased(
+  documentKey: DocumentKey,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted || !isExclusiveDocumentLeaseActive(documentKey)) {
+      resolve();
+      return;
+    }
+    const finished = new AbortController();
+    const unsubscribe = subscribeExclusiveDocumentLease(documentKey, () => {
+      if (!isExclusiveDocumentLeaseActive(documentKey)) finished.abort();
+    });
+    const finish = () => finished.abort();
+    signal?.addEventListener("abort", finish, { once: true });
+    finished.signal.addEventListener(
+      "abort",
+      () => {
+        unsubscribe();
+        signal?.removeEventListener("abort", finish);
+        resolve();
+      },
+      { once: true },
+    );
+  });
+}
+
 export function subscribeExclusiveDocumentLease(
   documentKey: DocumentKey | null,
   listener: () => void,

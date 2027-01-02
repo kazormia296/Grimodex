@@ -21,7 +21,7 @@ it.each([valid, damaged])(
     await h.send();
     expect(start).toHaveBeenCalledOnce();
     expect(h.summarize).toHaveBeenCalledOnce();
-    expect(h.classify).toHaveBeenCalledTimes(20);
+    expect(h.classify).toHaveBeenCalledTimes(21);
     expect(h.fallback).not.toHaveBeenCalled();
   },
 );
@@ -66,7 +66,7 @@ it.each([valid, null, damaged])(
     expect(h.attempt).toHaveReturnedWith(null);
     expect(start).not.toHaveBeenCalled();
     expect(h.getProject).toHaveBeenCalledTimes(1);
-    expect(h.classify).toHaveBeenCalledTimes(18);
+    expect(h.classify).toHaveBeenCalledTimes(19);
     expect(h.summarize).toHaveBeenCalledOnce();
     expect(h.fallback).toHaveBeenCalledOnce();
   },

@@ -246,7 +246,7 @@ describe("エージェント送信のコールバック", () => {
     };
     sendAgentMessage.mockImplementationOnce(async (_, _tools, context) => {
       expect(context.sendSources).toBe(sendSources);
-      context.onRebuilt?.(system, "replacement");
+      context.onSendAccepted?.(system, "replacement");
       return response;
     });
     const send = createAgentSendToLLM({
@@ -353,6 +353,7 @@ describe("エージェント送信のコールバック", () => {
           executionId: firstExecutionId,
           parentExecutionId: null,
           chatMessageId: deps.assistantMessageId,
+          visibilityGuard: expect.any(Object),
         },
         deps.agentThinkingParams,
         finalizedCache,

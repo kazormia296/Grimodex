@@ -1,10 +1,8 @@
 use super::*;
 
 impl<H: DispatchHost> Entry<H> {
-    pub(super) fn validate(&self, allow_cancelled: bool) -> Result<(), Reject> {
-        if !self.host.current(&self.caller, &self.db) {
-            return Err(OwnerInvalid);
-        }
+    pub(super) fn validate(&self, allow_cancelled: bool, check: Check) -> Result<(), Reject> {
+        self.host.current(&self.caller, &self.db, check)?;
         let binding = self.rt.abort_registry().lock();
         if !binding
             .databases
@@ -32,12 +30,13 @@ impl<H: DispatchHost> Entry<H> {
         }
     }
 
-    fn confirm(
+    pub(super) fn confirm(
         &self,
         run: &mut Run,
         i: usize,
-        envelope: Option<Envelope>,
+        envelope: impl FnOnce(&Run) -> Result<Option<Envelope>, Reject>,
         step: Step,
+        native: bool,
     ) -> Result<Confirmation, Reject> {
         let s = &run.slots[i];
         let issue = matches!(step, Step::Issue);
@@ -69,7 +68,8 @@ impl<H: DispatchHost> Entry<H> {
                 {
                     return Err(InvalidResult);
                 }
-                if !self.host.current(&self.caller, &self.db) {
+                let current = self.host.current(&self.caller, &self.db, Check::Dispatch);
+                if matches!(current, Err(OwnerInvalid)) {
                     return Err(OwnerInvalid);
                 }
                 if run.stop.is_some() || self.stopping() {
@@ -79,6 +79,9 @@ impl<H: DispatchHost> Entry<H> {
                     return Err(Cancelled);
                 }
                 run.next_issue += 1;
+                if let Err(error) = current {
+                    return self.reject(run, i, error);
+                }
                 if run.multi {
                     let total = run.slots.len();
                     emit_event(
@@ -104,7 +107,14 @@ impl<H: DispatchHost> Entry<H> {
         } else if run.stop.is_some() || self.stopping() {
             Some(StateChanged)
         } else {
-            self.validate(run.multi).err()
+            let error = self.validate(run.multi, Check::Dispatch).err();
+            if matches!(
+                error,
+                Some(StateChanged | OwnerInvalid | Reject::Database(_))
+            ) {
+                run.stop = Some(StateChanged.message().into());
+            }
+            error
         };
         if let Some(error) = rejection {
             return self.reject(run, i, error);
@@ -130,6 +140,10 @@ impl<H: DispatchHost> Entry<H> {
                 Err(error) => return self.reject(run, i, Reject::Database(error.into())),
             }
         }
+        let envelope = match envelope(run) {
+            Ok(value) => value,
+            Err(error) => return self.reject(run, i, error),
+        };
         if matches!(current, Material::Empty) {
             if envelope.is_some() {
                 return self.reject(run, i, BodyNotAuthorized);
@@ -168,10 +182,13 @@ impl<H: DispatchHost> Entry<H> {
             slot.material = current;
             slot.version = Uuid::new_v4().to_string();
             slot.state = State::Refresh;
-            return Ok(Confirmation::Refresh { plan: run.plan(i) });
+            return Ok(Confirmation::Refresh {
+                #[cfg(test)]
+                plan: run.plan(i),
+            });
         }
         if issue {
-            return self.authorize(run, i, e.body_utf8);
+            return self.authorize(run, i, e.body_utf8, native);
         }
         let State::Authorized(d, bytes) = &s.state else {
             return Err(InvalidResult);
@@ -206,9 +223,15 @@ impl<H: DispatchHost> Entry<H> {
         Ok(Confirmation::DispatchNow)
     }
 
-    fn authorize(&self, run: &mut Run, i: usize, bytes: Vec<u8>) -> Result<Confirmation, Reject> {
+    fn authorize(
+        &self,
+        run: &mut Run,
+        i: usize,
+        bytes: Vec<u8>,
+        native: bool,
+    ) -> Result<Confirmation, Reject> {
         let request = run.request(i);
-        let Ok(prepared) = prepare_post_effect_request(
+        let Ok(mut prepared) = prepare_post_effect_request(
             &run.settings,
             request.system_prompt,
             request.codex_content,
@@ -229,6 +252,10 @@ impl<H: DispatchHost> Entry<H> {
                 .is_ok_and(|wire| super::super::body::matches_body(wire, prepared.body.clone()))
         {
             return self.reject(run, i, BodyNotAuthorized);
+        }
+        if native {
+            prepared.body =
+                Value::String(String::from_utf8(bytes.clone()).map_err(|_| BodyNotAuthorized)?);
         }
         let context = &run.slots[i].context;
         let execution = Uuid::new_v4().to_string();
@@ -251,7 +278,13 @@ impl<H: DispatchHost> Entry<H> {
         let Some(permit) = self.host.acquire(&self.caller) else {
             return self.reject_guard(run, i, guard, PermitRejected);
         };
-        if !permit() || self.stopping() || !self.host.current(&self.caller, &self.db) {
+        if !permit()
+            || self.stopping()
+            || self
+                .host
+                .current(&self.caller, &self.db, Check::Dispatch)
+                .is_err()
+        {
             return self.reject_guard(run, i, guard, PermitRejected);
         }
         if self.rt.is_aborted(&self.id) {
@@ -259,7 +292,15 @@ impl<H: DispatchHost> Entry<H> {
         }
         let authorization = Uuid::new_v4().to_string();
         run.slots[i].token = authorization.clone();
-        run.slots[i].state = State::Authorized(Box::new(Dispatch { permit, guard }), bytes);
+        run.slots[i].state = State::Authorized(
+            Box::new(Dispatch {
+                permit,
+                guard,
+                #[cfg(test)]
+                native,
+            }),
+            bytes,
+        );
         Ok(Confirmation::Authorized { authorization })
     }
 
@@ -274,7 +315,12 @@ impl<H: DispatchHost> Entry<H> {
         run.rejection(i, error, audit, Phase::ResponseAudit)
     }
 
-    fn reject(&self, run: &mut Run, i: usize, error: Reject) -> Result<Confirmation, Reject> {
+    pub(super) fn reject(
+        &self,
+        run: &mut Run,
+        i: usize,
+        error: Reject,
+    ) -> Result<Confirmation, Reject> {
         let slot = &mut run.slots[i];
         if let State::Authorized(d, _) =
             std::mem::replace(&mut slot.state, State::Cancelled { unreported: false })
@@ -357,7 +403,8 @@ impl Run {
 }
 
 impl<H: DispatchHost> Registry<H> {
-    pub fn confirm_post_effect_scene_dispatch(
+    #[cfg(test)]
+    pub(crate) fn confirm_post_effect_scene_dispatch(
         &self,
         owner: &str,
         key: &SceneKey,
@@ -369,6 +416,8 @@ impl<H: DispatchHost> Registry<H> {
         if caller != &entry.caller {
             return Err(OwnerInvalid);
         }
-        entry.scene(key, |run, i| entry.confirm(run, i, envelope, step))
+        entry.scene(key, |run, i| {
+            entry.confirm(run, i, |_| Ok(envelope), step, false)
+        })
     }
 }

@@ -14,6 +14,7 @@ import {
   cancelMastraAgentTurn,
   startMastraAgentTurn,
 } from "@/lib/mastraAgentTurn";
+import { holdEventStickies } from "./mastraWriteCompletion";
 
 const mock = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -28,6 +29,10 @@ const mock = vi.hoisted(() => ({
   executeTool: vi.fn(),
   chronicleTool: vi.fn(),
   legacyWrite: vi.fn(),
+  stickies: vi.fn(),
+}));
+vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
+  createOwnerStickyMemory: mock.stickies,
 }));
 vi.mock("@/features/chat/agent/toolExecutors", () => ({
   executeTool: mock.executeTool,
@@ -197,6 +202,17 @@ function insertReceipt(
   ]);
 }
 
+/** 外から終わらせる待ち。 */
+function pending() {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
 function deliver(id: string) {
   emit({ targetId: "target", undoId: id });
 }
@@ -307,9 +323,91 @@ describe("Mastra の完了通知", () => {
         command,
         { entityId: "target", undoJournalId: op },
         "chronicle.agentHistory" + label,
+        false,
+        undefined,
       ]),
     );
     expect(mock.remove).toHaveBeenCalledOnce();
+  });
+
+  it("削除の前に控えた付箋を、その出来事の削除の反映にだけ渡す", async () => {
+    const order: string[] = [];
+    const memory = {
+      capture: vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        order.push("控えた");
+      }),
+    };
+    mock.stickies.mockReturnValue(memory);
+    const hold = (turnId: string, eventId: string) =>
+      holdEventStickies(turnId, "p", eventId);
+    await expect(hold(request.turnId, "target")).rejects.toThrow();
+
+    insertReceipt("edit", "event.update");
+    insertReceipt("gone", "event.delete");
+    const held = pending();
+    nativeEnd = held.promise;
+    onStart = () => {
+      void hold(request.turnId, "target").then(() => {
+        order.push("知らせた");
+        deliver("edit");
+        deliver("gone");
+        held.resolve();
+      }, held.reject);
+    };
+    await startMastraAgentTurn(request);
+    expect(order).toEqual(["控えた", "知らせた"]);
+    expect(mock.stickies).toHaveBeenCalledExactlyOnceWith("p");
+    expect(memory.capture).toHaveBeenCalledExactlyOnceWith("target", [
+      { kind: "chronicle-event", id: "target" },
+    ]);
+    expect(mock.project.mock.calls.map((call) => call[4])).toEqual([
+      undefined,
+      memory,
+    ]);
+    // 回が終われば捨て、別の回にも渡さない。
+    await expect(hold(request.turnId, "target")).rejects.toThrow();
+  });
+
+  it("遅れて終わる前の控えは、やり直した控えを置き換えない", async () => {
+    const slow = pending();
+    const first = { capture: () => slow.promise };
+    const second = { capture: async () => {} };
+    mock.stickies.mockReturnValueOnce(first).mockReturnValueOnce(second);
+    insertReceipt("gone", "event.delete");
+    const held = pending();
+    nativeEnd = held.promise;
+    onStart = () => {
+      void (async () => {
+        const late = holdEventStickies(request.turnId, "p", "target");
+        await holdEventStickies(request.turnId, "p", "target");
+        slow.resolve();
+        await late;
+        deliver("gone");
+      })().then(held.resolve, held.reject);
+    };
+    await startMastraAgentTurn(request);
+    expect(mock.project).toHaveBeenCalledOnce();
+    expect(mock.project.mock.calls[0]![4]).toBe(second);
+  });
+
+  it("別の出来事や別の回のために控えた付箋は渡さない", async () => {
+    mock.stickies.mockReturnValue({ capture: async () => {} });
+    insertReceipt("gone", "event.delete");
+    const held = pending();
+    nativeEnd = held.promise;
+    onStart = () => {
+      void (async () => {
+        await holdEventStickies(request.turnId, "p", "other");
+        await expect(
+          holdEventStickies("other-turn", "p", "target"),
+        ).rejects.toThrow();
+        deliver("gone");
+      })().then(held.resolve, held.reject);
+    };
+    await startMastraAgentTurn(request);
+    expect(mock.project).toHaveBeenCalledOnce();
+    expect(mock.project.mock.calls[0]![4]).toBeUndefined();
   });
 
   it("renderer 自身が処理する構成変更と本文提案だけでは通知を購読しない", async () => {
@@ -555,6 +653,8 @@ describe("Mastra の完了通知", () => {
       "agent_event_update",
       { entityId: "target", undoJournalId: "valid" },
       "chronicle.agentHistoryUpdate",
+      false,
+      undefined,
     );
   });
 
@@ -584,6 +684,8 @@ describe("Mastra の完了通知", () => {
       "agent_event_update",
       { entityId: "target", undoJournalId: "committed" },
       "chronicle.agentHistoryUpdate",
+      false,
+      undefined,
     );
   });
 

@@ -180,6 +180,8 @@ export type AgentWireBlock =
       id: string;
       name: string;
       input: Record<string, unknown>;
+      /** 引数を読めなかった呼び出し。main が実行を断り、監査・記憶・SDK の履歴には渡さない。 */
+      inputUnreadable?: true;
     }
   | { type: "thinking"; content: string; summary?: string; signature?: string };
 
@@ -202,7 +204,7 @@ export interface AgentWireCapabilityGrant {
 
 /**
  * Rust `ChatResponse`。`stopReason` は列挙ではない（Anthropic は API の値の素通し、
- * Chat Completions は tool_use／end_turn、Responses は tool_use／end_turn／length）。
+ * Chat Completions は tool_use／end_turn／length／content_filter／error、Responses は tool_use／end_turn／length）。
  * `agentAuthorityCapabilities` は main が後付けする。
  */
 export interface AgentWireResponse {

@@ -288,7 +288,72 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
   });
 }
 
+/** 途中で切れた要約が 3 つ続いた会話。1 つ目は送らない。 */
+const cutSummaries = () =>
+  [1, 2, 3].map((generation) => ({
+    id: String(generation),
+    sessionId: "session-1",
+    summary: `<!-- gen=${generation} source_msg_count=1 last_msg_id=a generated_at=b cut=1 -->\n\n${generation} 世代目の要約`,
+    sourceMessageIds: [`source-${generation}`],
+    sourceMsgCount: 1,
+    generation,
+    createdAt: `2026-01-0${generation}T00:00:00.000Z`,
+  }));
+
 describe("collectSceneContext", () => {
+  it("要約は最新の世代だけを渡し、履歴に並ぶ要約は重ねない", async () => {
+    const summaries = [1, 2].map((generation) => ({
+      id: String(generation),
+      sessionId: "session-1",
+      summary: `${generation} 世代目の要約`,
+      sourceMessageIds: [`source-${generation}`],
+      sourceMsgCount: 1,
+      generation,
+      createdAt: `2026-01-0${generation}T00:00:00.000Z`,
+    }));
+    const collect = async (markerIds: string[]) =>
+      (
+        await collectSceneContext(
+          request({
+            sessionId: "session-1",
+            messages: markerIds.map((id) => ({
+              id,
+              sessionId: "session-1",
+              role: "assistant" as const,
+              content: "要約",
+              createdAt: "2026-01-02T00:00:00.000Z",
+            })),
+          }),
+          { ...phaseDeps([]), listSummaries: async () => summaries },
+        )
+      ).promptInput.conversationSummary;
+    expect(await collect([])).toBe("2 世代目の要約");
+    expect(await collect(["summary-2"])).toBeUndefined();
+    // 途中で切れた要約だけが履歴に並ぶ時は、引き継がれていない前の要約を渡す。
+    summaries[1]!.summary =
+      "<!-- gen=2 source_msg_count=1 last_msg_id=a generated_at=b cut=1 -->\n\n切れた要約";
+    expect(await collect(["summary-2"])).toBe("1 世代目の要約");
+    // 元の行が削除された要約は渡さない。
+    summaries[1]!.sourceMessageIds = [];
+    expect(await collect([])).toBe("1 世代目の要約");
+    summaries[0]!.sourceMessageIds = [];
+    expect(await collect([])).toBeUndefined();
+  });
+
+  it("送る要約に入っていない返答の数を記録し、送る文は変えない", async () => {
+    const { promptInput } = await collectSceneContext(
+      request({ sessionId: "session-1", messages: [] }),
+      { ...phaseDeps([]), listSummaries: async () => cutSummaries() },
+    );
+    const { prompt, contextPlan } = buildSystemPrompt(promptInput);
+    expect(contextPlan?.decisions).toContainEqual(
+      expect.objectContaining({ reason: "missing-from-summary", count: 1 }),
+    );
+    expect(prompt).toBe(
+      buildSystemPrompt({ ...promptInput, contextDecisions: [] }).prompt,
+    );
+  });
+
   it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(
     "読み順と照合の結果を確認する（%s）",
     async (step) => {

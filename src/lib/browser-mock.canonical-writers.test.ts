@@ -141,6 +141,52 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     ]);
   });
 
+  it("writes the contextMode of a new note in the create and refuses it elsewhere", async () => {
+    const create = (change: Record<string, unknown>) =>
+      mock.invoke<{ contextMode: string | null }>("tree_node_create", {
+        payload: {
+          ...context("tree-note-mode"),
+          id: "note-mode",
+          projectId: "default-project",
+          nodeType: "note",
+          title: "Note",
+          sortOrder: "a0",
+          ...change,
+        },
+      });
+    for (const change of [
+      { nodeType: "scene", contextMode: "suppress" },
+      { nodeType: "folder", contextMode: "suppress" },
+      { contextMode: "other" },
+      { contextMode: "" },
+      { contextMode: null },
+      { contextMode: ["suppress"] },
+      {
+        ...context("tree-note-mode", {
+          origin: "undo",
+          originalTransactionId: "tree-note-mode-delete",
+          undoJournalId: "tree-note-mode-delete",
+        }),
+        contextMode: "suppress",
+        restoreState: { intent: "狙い" },
+      },
+    ]) {
+      await expect(create(change)).rejects.toThrow("contextMode");
+    }
+    expect(
+      await rows(mock, "SELECT id FROM tree_nodes WHERE id = 'note-mode'"),
+    ).toEqual([]);
+    expect(await create({ contextMode: "suppress" })).toMatchObject({
+      contextMode: "suppress",
+    });
+    expect(
+      await rows(
+        mock,
+        "SELECT op_kind FROM undo_journal WHERE entity_id = 'note-mode'",
+      ),
+    ).toEqual([{ op_kind: "create" }]);
+  });
+
   it("rolls the complete Tree write back when the Feed append fails", async () => {
     await mock.invoke("db_execute", {
       sql: `CREATE TRIGGER reject_tree_feed

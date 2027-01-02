@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { RESEARCH_SUBAGENT_TOOL } from "../../shared/researchToolDefinitions.js";
 import {
+  missingCodexExposure,
   restoreDurableMastraHistory,
   type SavedMastraStep,
 } from "./durableMemoryHistory.js";
@@ -132,6 +134,53 @@ describe("Mastra completed-batch history", () => {
     // 露出なしとは違い、対象がないと分かった読みや失敗は再開を妨げない。
     await replay({ ...codex, exposure: [] });
     await replay({ ...codex, result: { type: "error-text", value: "error" } });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("調べ役の失敗は露出の欄が無ければ版が分からないとし、読みの失敗は数えない", () => {
+    const failed = { type: "error-text", value: "failed" };
+    expect(
+      missingCodexExposure(RESEARCH_SUBAGENT_TOOL, failed, undefined),
+    ).toBe(true);
+    expect(missingCodexExposure(RESEARCH_SUBAGENT_TOOL, failed, [])).toBe(
+      false,
+    );
+    expect(missingCodexExposure("search_codex", failed, undefined)).toBe(false);
+  });
+
+  it("版が分からない調べ役の結果が一つでもあれば再開用の履歴を送らない", async () => {
+    const send = vi.fn();
+    const research = {
+      ...read,
+      toolCallId: "research",
+      toolName: RESEARCH_SUBAGENT_TOOL,
+      args: { task: "lookup" },
+      result: '{"findings":[],"toolCalls":0}',
+    };
+    const replay = (call: SavedMastraStep["calls"][number]) =>
+      restore({
+        toolNames: new Set([RESEARCH_SUBAGENT_TOOL]),
+        lastCompletedStep: 1,
+        steps: [step(1, [call])],
+      }).then(send);
+    // 露出の欄が無いのは、子の読みの版が一つでも分からない時。
+    await expect(replay(research)).rejects.toThrow(
+      "MASTRA_MEMORY_REENTRY_UNVERIFIABLE",
+    );
+    expect(send).not.toHaveBeenCalled();
+    // 版が全部分かる時（空配列を含む）は再開できる。
+    await replay({
+      ...research,
+      exposure: [
+        {
+          entryId: "entry",
+          entryVersion: 7,
+          released: false,
+          appliedPhases: [],
+        },
+      ],
+    });
+    await replay({ ...research, exposure: [] });
     expect(send).toHaveBeenCalledTimes(2);
   });
 

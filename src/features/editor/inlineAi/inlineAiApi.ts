@@ -80,6 +80,7 @@ export async function generateInlineAi(
   const cleanupRef: { fn: (() => void) | null } = { fn: null };
   let abortRequested = false;
   let dispatched = false;
+  let projectId: string | undefined;
 
   const result = await new Promise<{
     stopReason: string;
@@ -124,10 +125,11 @@ export async function generateInlineAi(
       }
     }
 
+    projectId = requireAuditProjectId(useTreeStore.getState().projectId);
     sendInlineAiStream(
       messages,
       {
-        projectId: requireAuditProjectId(useTreeStore.getState().projectId),
+        projectId,
         pathId: "inline_ai_stream",
       },
       {
@@ -180,6 +182,7 @@ export async function generateInlineAi(
   // N4: インライン AI 生成の usage を台帳に記録する (model は設定値を採用)。
   if (!abortRequested || dispatched)
     void recordAiUsage({
+      projectId,
       surface: "inline_ai",
       tokensIn: result.inputTokens,
       tokensOut: result.outputTokens,

@@ -74,6 +74,19 @@ describe("GridCardBody", () => {
     expect(screen.getByText("空のシーン")).toBeDefined();
   });
 
+  it("空のあらすじも、項目の値のまま欄に渡す", () => {
+    render(
+      <GridCardBody
+        nodeId="n1"
+        synopsis=""
+        unplacedBeatPreview={null}
+        showSynopsis={true}
+        showBeats={false}
+      />,
+    );
+    expect(screen.getByTestId("synopsis-editor").textContent).toBe("");
+  });
+
   it("両タブ表示 / beats あり → デフォルトで Beat タブ選択", () => {
     const preview = JSON.stringify(["Beat A", "Beat B"]);
     render(

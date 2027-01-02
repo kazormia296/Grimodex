@@ -42,6 +42,7 @@ import {
   citationBindingAuditMetadata,
   citationIdObservationParseStatus,
   CITATION_ID_OBSERVATION_EVIDENCE_MODE,
+  type CitationPresentation,
   type ObservationEvidenceMode,
   validateCitationIdBinding,
 } from "./citationIdObservation";
@@ -53,6 +54,7 @@ export interface RunStructuredRepairTaskInput {
   readonly brokenText: string;
   readonly expectedShape: string;
   readonly evidenceMode?: ObservationEvidenceMode;
+  readonly citationPresentation?: CitationPresentation;
   readonly evidenceSpanCatalogBinding?: EvidenceSpanCatalogBinding;
   readonly projectId?: string | null;
   /** Child Stage identity when called from a Chronicle pilot stage. */
@@ -181,6 +183,7 @@ async function buildStructuredRepairPromptArtifactForInput(
       expectedShape: input.expectedShape,
       brokenText: input.brokenText,
       binding: capturedBinding,
+      presentation: input.citationPresentation,
     });
   }
   return buildStructuredRepairPromptArtifact(input);
@@ -248,6 +251,7 @@ async function resolveStructuredRepairParseStatus(
       return (await citationIdObservationParseStatus(
         responseText,
         capturedBinding,
+        input.citationPresentation?.resolve,
       )) === "parsed"
         ? "parsed"
         : "invalid";
@@ -364,8 +368,11 @@ export async function runStructuredRepairTask(
     ? await validateCitationIdBinding(citationIdRepairBinding(input))
     : undefined;
   const blocked = blockNarrativeAiTask();
+  const emptyWindow = isCitationId && input.citationPresentation?.empty;
   const emptyInput =
-    input.stageExecution !== undefined && input.brokenText.trim().length === 0;
+    emptyWindow ||
+    (input.stageExecution !== undefined &&
+      input.brokenText.trim().length === 0);
   if (blocked || emptyInput) {
     if (input.stageExecution) {
       const promptArtifact = await buildStructuredRepairPromptArtifactForInput(
@@ -381,7 +388,9 @@ export async function runStructuredRepairTask(
         request: { messages: promptArtifact.messages },
         reason: blocked
           ? "narrative-structured-repair-preflight-blocked"
-          : "narrative-structured-repair-preflight-empty",
+          : emptyWindow
+            ? "narrative-observation-preflight-empty"
+            : "narrative-structured-repair-preflight-empty",
         onReceipt: input.onStageReceipt,
       });
     }

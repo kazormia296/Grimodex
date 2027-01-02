@@ -48,10 +48,13 @@ describe("AppInfoHeader", () => {
     ).toBeInTheDocument();
   });
 
-  it("identifies the current first-party license as proprietary", () => {
+  it("keeps the proprietary notice without an edition badge when licensing is off", () => {
     render(<AppInfoHeader />);
 
     expect(screen.getByText("Proprietary")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/無償版|ライセンス機構|licensingDisabled/),
+    ).not.toBeInTheDocument();
   });
 
   // NC-1（K3/3）の (33)(iii): 閉じ込めの下で LAN の IP literal や hostname の env proxy が更新の確認を

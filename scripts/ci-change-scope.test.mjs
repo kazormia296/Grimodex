@@ -591,7 +591,8 @@ test("every file a skippable lane's JS tests import stays outside that lane's ne
     native: { includes: ["scripts/quality/run-nir1-retrieval.mjs", "scripts/local-ci-xvfb.mjs"], atLeast: 500 },
     windows: { includes: ["electron/main/aiKeyNaming.ts", "scripts/local-ci-xvfb.mjs"], atLeast: 150 },
     // `unresolved` is the exact list of specifiers the walker may not follow. For the frontend lane these are
-    // import-shaped text that is not a real import (an assertion on another file's source in AiAuditLazyImport.test.ts)
+    // import-shaped text that is not a real import (an assertion on another file's source in AiAuditLazyImport.test.ts,
+    // sample sources passed to the checker in aiEvalRoutes.test.ts)
     // and vi.mock or type-only specifiers of modules that do not exist (the mock is a no-op), all inside src/. None
     // can reach a docs, experiments or public path, which is the only thing the frontend lane's neutral set contains.
     // A new entry here must be checked by a person, not added blindly.
@@ -608,6 +609,11 @@ test("every file a skippable lane's JS tests import stays outside that lane's ne
         "src/AiAuditLazyImport.test.ts -> ./lazyTransportApi",
         "src/AiAuditLazyImport.test.ts -> ./mastraAgentTurnResponder",
         "src/AiAuditLazyImport.test.ts -> ./singleShotTransport",
+        "src/features/ai-verification/aiEvalRoutes.test.ts -> ./agentLoop.ts",
+        "src/features/ai-verification/aiEvalRoutes.test.ts -> ./aiLiveHarness",
+        "src/features/ai-verification/aiEvalRoutes.test.ts -> ./aiLiveHarness.js",
+        "src/features/ai-verification/aiEvalRoutes.test.ts -> ./aiLiveHarness.ts",
+        "src/features/ai-verification/aiEvalRoutes.test.ts -> ./sender",
         "src/features/codex/components/CodexDetailContent.test.tsx -> ./CodexEditLockBanner",
         "src/features/editor/sceneEditorSurfaceParity.test.tsx -> @/features/editor/useInsertHighlight",
         "src/features/legal/EulaConsentDialog.test.tsx -> ./MarkdownDocPlaceholder",
@@ -943,7 +949,7 @@ test("every path the frontend jobs read from the docs set keeps the frontend lan
       }
     }
   }
-  for (const expected of ["docs/lp/lp-variant-h.jsx", "docs/lp/assets", "docs/lp/assets/lp-app.js", "docs/screenshots/generated", "public/TERMS_x.md"]) {
+  for (const expected of ["docs/lp/index.html", "docs/lp/assets", "docs/lp/assets/lp.js", "docs/screenshots/generated", "public/TERMS_x.md"]) {
     assert.ok(found.has(expected), `the scan must find ${expected}`);
   }
   for (const [concrete, file] of found) {

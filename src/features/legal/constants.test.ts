@@ -22,12 +22,14 @@ describe("EULA_VERSION", () => {
       ja: [
         "第一者ソースコードはプロプライエタリ",
         "公式 Grimodex バイナリ",
+        "試用期限がなく、ライセンスの購入や認証をせずに使用できます",
         "閲覧およびエクスポートは制限されません",
         "LICENSING.md",
       ],
       en: [
         "first-party source code of the Software is proprietary",
         "official Grimodex binaries",
+        "no trial time limit and require no license purchase or activation",
         "viewing and exporting the data created by the User is not restricted",
         "LICENSING.md",
       ],

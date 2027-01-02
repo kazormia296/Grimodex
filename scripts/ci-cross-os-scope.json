@@ -28,6 +28,7 @@
     "src/features/ai-policy/policyDecisionVector.v2.fixture.json",
     "src/features/codex/context/fixtures/reading-order-parity.json",
     "src/features/chronicle/fixtures/event-append-ordinals.json",
+    "src/application/narrative-extraction/sentMentionCases.json",
     "src-tauri/resources/sample_project/**"
   ]
 }

@@ -31,7 +31,10 @@ import {
   collectEditorRecoveryDrafts,
   _resetRetainedEditorRecoveryDraftsForTests,
 } from "@/features/editor/editorSaveRegistry";
-import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
+import {
+  _resetDocumentSaveCoordinatorForTests,
+  acquireExclusiveDocumentMutationLease,
+} from "@/features/editor/document/documentSaveCoordinator";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -56,6 +59,17 @@ import { makeNodeData } from "@/test-utils/nodeFixture";
 import { useViewportProfile } from "@/runtime/useViewportProfile";
 import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
+import { rememberDiskContent } from "@/features/external-mount/diskContentBaseline";
+import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
+import {
+  handleFileEvent,
+  resolveReloadConflict,
+} from "@/features/external-mount/mountManager";
+import { buildSourceUri } from "@/features/external-mount/sourceUri";
+import {
+  _resetWriteBackTimers,
+  flushAllWriteBacksStrict,
+} from "@/features/external-mount/writeBack";
 
 vi.mock(
   "@tanstack/react-virtual",
@@ -69,6 +83,7 @@ const entryId = "entry-1";
 const sceneId = "scene-1";
 const phaseId = "phase-1";
 const scene = makeNodeData({ id: sceneId, projectId });
+const sourceUri = buildSourceUri("root-1", "scene.md");
 
 function tableFor(id: string) {
   if (id === sceneId) return "tree_nodes";
@@ -90,6 +105,12 @@ let events: unknown[];
 let gate: Promise<void> | undefined;
 let release: () => void;
 let failDraft: boolean;
+let file: string;
+let fileWrites: string[];
+/** 立てると、ファイルの本文を場面に入れた後の、場面の読みを `finishRead` まで止める。 */
+let holdRead: boolean;
+let reading: Promise<void> | undefined;
+let finishRead: () => void;
 function delaySave() {
   gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -123,6 +144,10 @@ beforeEach(async () => {
   events = [];
   gate = undefined;
   failDraft = false;
+  file = original;
+  fileWrites = [];
+  holdRead = false;
+  reading = undefined;
   for (const table of [
     changeEvents,
     codexEntries,
@@ -201,9 +226,11 @@ beforeEach(async () => {
           params?: SQLInputValue[];
           payload?: Record<string, SQLInputValue>;
           contents?: string;
+          content?: string;
         } = {},
       ) => {
         if (command === "db_execute") {
+          if (reading && args.sql!.includes("tree_nodes")) await reading;
           try {
             const [result] = db.exec(args.sql!, args.params ?? []);
             const rows = result?.values ?? [];
@@ -313,6 +340,32 @@ beforeEach(async () => {
         ) {
           return success([]);
         }
+        if (command === "external_mount_read_file") return success(file);
+        if (command === "external_mount_file_mtime") return success("mtime");
+        if (command === "external_mount_write_file") {
+          file = args.content!;
+          fileWrites.push(file);
+          return success("mtime");
+        }
+        const replaced = (
+          args.payload?.patch as { content?: string } | undefined
+        )?.content;
+        if (command === "tree_node_patch" && replaced) {
+          db.run(
+            "UPDATE tree_nodes SET content = ?, version = version + 1 WHERE id = ?",
+            [replaced, sceneId],
+          );
+          if (holdRead)
+            reading = new Promise<void>((resolve) => {
+              finishRead = resolve;
+            });
+        }
+        if (command === "tree_node_patch")
+          return success({
+            ...scene,
+            sourceUri,
+            version: row(sceneId).version,
+          });
         if (command === "list_annotations_for_scene")
           return success({ annotations: [] });
         if (command === "get_global_settings")
@@ -355,6 +408,8 @@ afterEach(async () => {
   if (gate) await act(async () => release());
   discardAllAutoSaves();
   cleanup();
+  _resetWriteBackTimers();
+  useExternalRootStore.setState(useExternalRootStore.getInitialState());
   _resetRetainedEditorRecoveryDraftsForTests();
   _resetQuiescenceParticipantsForTests();
   _resetRecorderForTests();
@@ -722,6 +777,289 @@ it.each(
   },
 );
 
+/** 場面を外部フォルダのファイルと結ぶ。null は、結ばずに入れ直した場面。 */
+function linkScene(uri: string | null) {
+  db.run("UPDATE tree_nodes SET source_uri = ? WHERE id = ?", [uri, sceneId]);
+  useTreeStore.setState({ nodes: [{ ...scene, sourceUri: uri }] });
+}
+
+async function expectDraftKept(persisted: ReturnType<typeof stored>) {
+  await until(
+    () =>
+      wide("tree")?.isEditable && wide("tree")?.getText() === persisted.text,
+    "saved body is editable",
+  );
+  await expect(flushAllAutoSaves()).rejects.toThrow("AutoSave is paused");
+  await flushAllWriteBacksStrict();
+  expect(recovery()).toEqual([draft]);
+  expect(stored(sceneId)).toEqual(persisted);
+  expect(fileWrites).toEqual([]);
+}
+
+async function leaveExternalDraft(state: (typeof sceneStates)[number]) {
+  linkScene(sourceUri);
+  rememberDiskContent(sceneId, sourceUri, file);
+  const before = await setup("frame", "tree");
+  await input(before, draft);
+  if (state === "failure") failDraft = true;
+  else externalWrite("external body", sceneId);
+  await leave("frame");
+  await until(
+    () => savingFailed() || writes.some(({ saved }) => !saved),
+    "external scene save failed",
+  );
+  expect(recovery()).toEqual([draft]);
+}
+
+it.each(
+  sceneStates.flatMap((state) =>
+    [true, false].map((restore) => ({ state, restore })),
+  ),
+)(
+  "external scene offers a retained draft after $state (restore=$restore)",
+  async ({ state, restore }) => {
+    await leaveExternalDraft(state);
+    await reopen("frame");
+    await choice();
+    await expectInputBlocked("tree");
+    const persisted = stored(sceneId);
+    failDraft = false;
+    await click(
+      screen.getByRole("button", {
+        name: restore ? restoreLabel : openSavedLabel,
+      }),
+    );
+    const shown = restore ? draft : persisted.text;
+    await until(() => wide("tree")?.getText() === shown, "chosen body shown");
+    if (!restore) {
+      await expectDraftKept(persisted);
+      return;
+    }
+    if (state === "banner") {
+      await center("tree").findByTestId("external-edit-conflict");
+      await flushAllWriteBacksStrict();
+      expect(stored(sceneId)).toEqual(persisted);
+      expect(fileWrites).toEqual([]);
+      await click(center("tree").getByTestId("external-edit-keep"));
+    }
+    await until(
+      () => stored(sceneId).text === draft && recovery().length === 0,
+      "restored external scene saved",
+    );
+    await until(() => fileWrites.length > 0, "file written after the save");
+    expect(fileWrites.map((text) => text.trim())).toEqual([draft]);
+  },
+);
+
+it("external scene asks before replacing a file changed outside", async () => {
+  await leaveExternalDraft("failure");
+  file = "changed outside";
+  await reopen("frame");
+  await choice();
+  failDraft = false;
+  await click(screen.getByRole("button", { name: restoreLabel }));
+  await until(() => stored(sceneId).text === draft, "restored scene saved");
+  await until(
+    () => useExternalRootStore.getState().conflicts.length === 1,
+    "file conflict offered",
+  );
+  expect(useExternalRootStore.getState().conflicts[0]).toMatchObject({
+    sceneId,
+    incomingContent: "changed outside",
+  });
+  expect(file).toBe("changed outside");
+  expect(fileWrites).toEqual([]);
+});
+
+/** ファイルがほかで変わり、「ファイルから再読み込み」を選ぶ。 */
+function reloadChangedFile() {
+  file = "changed outside";
+  useExternalRootStore.getState().enqueueConflict({
+    sceneId,
+    rootId: "root-1",
+    relPath: "scene.md",
+    incomingContent: file,
+    incomingMtime: "mtime",
+  });
+  return resolveReloadConflict("reload");
+}
+
+it("choosing the file version replaces the open edit and keeps the closed draft", async () => {
+  await leaveExternalDraft("failure");
+  await reopen("frame");
+  await choice();
+  await click(screen.getByRole("button", { name: openSavedLabel }));
+  await until(() => wide("tree")?.isEditable, "saved body is editable");
+  await input(wide("tree")!, "open edit");
+  await act(reloadChangedFile);
+  fileWrites = [];
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed outside");
+  await expectDraftKept(persisted);
+  await leave("frame");
+  await reopen("frame");
+  await choice();
+});
+
+it("choosing the file version keeps no draft of an open edit whose screen closes while reloading", async () => {
+  linkScene(sourceUri);
+  rememberDiskContent(sceneId, sourceUri, file);
+  const editor = await setup("frame", "tree");
+  failDraft = true;
+  await input(editor, draft);
+  holdRead = true;
+  const reloading = reloadChangedFile();
+  await until(() => reading !== undefined, "file body stored");
+  // 場面の読みは finishRead まで止まる。その間に画面を閉じる。
+  await leave("frame");
+  await act(async () => {
+    finishRead();
+    await reloading;
+  });
+  expect(recovery()).toEqual([]);
+  await expect(flushAllAutoSaves()).resolves.toBeUndefined();
+  expect(stored(sceneId).text).toBe("changed outside");
+});
+
+it("choosing the file version keeps the closed draft and offers it on each open", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed outside");
+  expect(useExternalRootStore.getState().conflicts).toEqual([]);
+  failDraft = false;
+  fileWrites = [];
+  for (let opened = 0; opened < 2; opened++) {
+    await reopen("frame");
+    await choice();
+    await click(screen.getByRole("button", { name: openSavedLabel }));
+    await expectDraftKept(persisted);
+    await leave("frame");
+  }
+  await reopen("frame");
+  await choice();
+  await click(screen.getByRole("button", { name: restoreLabel }));
+  await center("tree").findByTestId("external-edit-conflict");
+  expect(wide("tree")?.getText()).toBe(draft);
+  expect(stored(sceneId)).toEqual(persisted);
+  expect(file).toBe("changed outside");
+  await click(center("tree").getByTestId("external-edit-keep"));
+  await until(
+    () => stored(sceneId).text === draft && recovery().length === 0,
+    "chosen draft saved",
+  );
+  await until(() => fileWrites.length > 0, "file written after the save");
+  expect(file.trim()).toBe(draft);
+});
+
+/** ほかのアプリがファイルを変えた通知が届く。 */
+async function changeFile(text: string) {
+  file = text;
+  useExternalRootStore.setState({
+    roots: [{ id: "root-1", path: "/mount", label: "Mount" }],
+    mutedWrites: [],
+  });
+  await act(() =>
+    handleFileEvent({ rootId: "root-1", relPath: "scene.md", kind: "changed" }),
+  );
+}
+const fileConflicts = () =>
+  useExternalRootStore
+    .getState()
+    .conflicts.map(({ incomingContent }) => incomingContent);
+
+it("after choosing the file version, later file changes come in and the kept draft asks before replacing them", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  await changeFile("changed again");
+  expect(fileConflicts()).toEqual([]);
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed again");
+  expect(recovery()).toEqual([draft]);
+
+  failDraft = false;
+  fileWrites = [];
+  await reopen("frame");
+  await choice();
+  file = "changed before its notice";
+  await click(screen.getByRole("button", { name: restoreLabel }));
+  await center("tree").findByTestId("external-edit-conflict");
+  expect(wide("tree")?.getText()).toBe(draft);
+  expect(stored(sceneId)).toEqual(persisted);
+  await click(center("tree").getByTestId("external-edit-keep"));
+  await until(
+    () => stored(sceneId).text === draft && recovery().length === 0,
+    "chosen draft saved",
+  );
+  await until(() => fileConflicts().length === 1, "file conflict offered");
+  expect(fileConflicts()).toEqual(["changed before its notice"]);
+  expect(file).toBe("changed before its notice");
+  expect(fileWrites).toEqual([]);
+});
+
+it("after choosing the file version, a later file change asks while the scene has unsaved input", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  await reopen("frame");
+  await choice();
+  await click(screen.getByRole("button", { name: openSavedLabel }));
+  await until(() => wide("tree")?.isEditable, "saved body is editable");
+  const persisted = stored(sceneId);
+  delaySave();
+  await input(wide("tree")!, draft);
+  await changeFile("changed again");
+  expect(fileConflicts()).toEqual(["changed again"]);
+  expect(stored(sceneId)).toEqual(persisted);
+  expect(wide("tree")?.getText()).toBe(draft);
+});
+
+it("offers the kept draft again when its file changes before the choice", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  await reopen("frame");
+  const first = await choice();
+  await changeFile("changed again");
+  await until(() => !first.isConnected, "scene is read again");
+  await choice();
+  await expectInputBlocked("tree");
+  await click(screen.getByRole("button", { name: openSavedLabel }));
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed again");
+  fileWrites = [];
+  failDraft = false;
+  await expectDraftKept(persisted);
+});
+
+it.each([true, false])(
+  "offers the external draft after its scene is recreated without a file (restore=%s)",
+  async (restore) => {
+    await leaveExternalDraft("failure");
+    externalWrite(original, sceneId);
+    linkScene(null);
+    await reopen("frame");
+    await choice();
+    const persisted = stored(sceneId);
+    failDraft = false;
+    await click(
+      screen.getByRole("button", {
+        name: restore ? restoreLabel : openSavedLabel,
+      }),
+    );
+    if (!restore) return expectDraftKept(persisted);
+    await until(() => wide("tree")?.getText() === draft, "draft restored");
+    await center("tree").findByTestId("external-edit-conflict");
+    expect(stored(sceneId)).toEqual(persisted);
+    await click(center("tree").getByTestId("external-edit-keep"));
+    await until(
+      () => stored(sceneId).text === draft && recovery().length === 0,
+      "restored scene saved",
+    );
+    await flushAllWriteBacksStrict();
+    expect(fileWrites).toEqual([]);
+    await expect(flushAllAutoSaves()).resolves.toBeUndefined();
+  },
+);
+
 it("scene frame waits for the detached save, then opens the saved text", async () => {
   const before = await setup("frame", "tree");
   delaySave();
@@ -890,3 +1228,71 @@ it.each([true, false])(
     expect(stored(entryId)).toEqual({ version: 1, text: "updated entry body" });
   },
 );
+
+it("項目の本文のビートは未配置に移せず、本文と DB に残る", async () => {
+  const beat = {
+    type: "sceneBeat",
+    attrs: { id: "beat-1", beatType: "free", pov: null, collapsed: false },
+    content: [{ type: "text", text: "beat text" }],
+  };
+  const content = JSON.parse(doc(original));
+  content.content.push(beat);
+  db.run("UPDATE codex_entries SET content = ? WHERE id = ?", [
+    JSON.stringify(content),
+    entryId,
+  ]);
+  await resize(1400);
+  useLayoutStore.getState().setEditorOpen(true);
+  openTab("codex");
+  render(<EditorFrame />);
+  await until(
+    () => wide()?.isEditable && wide()?.getText().includes("beat text"),
+    "beat in the body",
+  );
+
+  await userEvent.click(center().getByTestId("beat-menu-btn"));
+  expect(await screen.findByTestId("beat-menu-unplace")).toBeDisabled();
+  await act(async () => {
+    wide()!.commands.insertContentAt(1, "edited ");
+  });
+  await act(async () => flushAllAutoSaves());
+
+  expect(wide()!.getText()).toContain("beat text");
+  expect(stored().text).toBe(`edited ${original}`);
+  expect(String(row().content)).toContain("beat text");
+});
+
+it("restoring the kept draft waits while a file write holds the scene, then offers the choice again", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  // 取り込みの書込みが場面を押さえている間（排他の印）。
+  const lease = acquireExclusiveDocumentMutationLease({
+    kind: "tree",
+    id: sceneId,
+    storage: "file",
+  });
+  try {
+    await reopen("frame");
+    await choice();
+    await click(screen.getByRole("button", { name: restoreLabel }));
+    // 書込みの間は、下書きを戻さない。下書きは残り、本文は戻らない。
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(wide("tree")?.getText()).not.toBe(draft);
+    expect(recovery()).toEqual([draft]);
+  } finally {
+    lease.release();
+  }
+  // 書込みが終わっても、すぐには戻さない。選ぶ画面を出し直すまで、確認なしに本文を替えない。
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(wide("tree")?.getText()).not.toBe(draft);
+  expect(recovery()).toEqual([draft]);
+  // 書込みが終わったら、選ぶ画面を出し直す。もう一度選ぶと戻る。
+  // 書込みが終わると選ぶ画面を出し直す。出し直す前の画面のボタンは何もしないので、届くまで押す。
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (wide("tree")?.getText() === draft) break;
+    const button = screen.queryByRole("button", { name: restoreLabel });
+    if (button) await click(button);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  await until(() => wide("tree")?.getText() === draft, "draft restored");
+});

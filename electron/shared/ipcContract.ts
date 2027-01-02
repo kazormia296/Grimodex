@@ -34,6 +34,10 @@ import {
   type RelatedScenesBeginResponse,
 } from "./relatedScenesSearchWire.js";
 import {
+  MAX_REMOVED_FORESHADOW_ID_LENGTH,
+  MAX_REMOVED_FORESHADOW_MARKS,
+} from "./removedForeshadowMarks.js";
+import {
   containsAgentSettingKey,
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
@@ -1696,6 +1700,8 @@ export interface NapiBackendLike {
   plotThreadPlanCreate?(payload: unknown): Promise<string>;
   plotThreadPlanUpdate?(payload: unknown): Promise<string>;
   plotThreadPlanDelete?(payload: unknown): Promise<string>;
+  plotThreadPlanAttach?(payload: unknown): Promise<string>;
+  plotThreadPlanDetach?(payload: unknown): Promise<string>;
   plotThreadPlanDeleteSnapshot?(payload: unknown): Promise<string>;
   plotThreadPlanRestoreSnapshot?(payload: unknown): Promise<string>;
   plotThreadLinkCreate(payload: unknown): Promise<string>;
@@ -3153,7 +3159,8 @@ function requirePlanFields(
       "note",
       "phaseType",
       "sortOrder",
-      ...(history ? ["afterNodeId", "version", "createdAt", "updatedAt"] : []),
+      "afterNodeId",
+      ...(history ? ["version", "createdAt", "updatedAt"] : []),
     ],
     "plan.",
     command,
@@ -3174,12 +3181,21 @@ function requirePlanFields(
     requireNonEmptyString(plan, "createdAt", command);
     requireNonEmptyString(plan, "updatedAt", command);
     nullableString(plan, "afterNodeId", command);
+  } else if (plan.afterNodeId != null) {
+    requireNonEmptyString(plan, "afterNodeId", command);
   }
 }
 
 function requirePlanPayload(
   args: CommandArgs,
-  op: "create" | "update" | "delete" | "delete_snapshot" | "restore_snapshot",
+  op:
+    | "create"
+    | "update"
+    | "delete"
+    | "attach"
+    | "detach"
+    | "delete_snapshot"
+    | "restore_snapshot",
 ): CommandArgs {
   const command = `plot_thread_plan_${op}`;
   const payload = requireRecord(args, "payload", command);
@@ -3211,6 +3227,10 @@ function requirePlanPayload(
       requireNonNegativeSafeInteger(payload, "baseVersion", command);
     if (op === "delete") requireNonEmptyString(payload, "id", command);
     else requirePlanFields(requireRecord(payload, "plan", command), command);
+    if (op === "attach" || op === "detach")
+      requireNonEmptyString(payload, "nodeId", command);
+    if (op === "detach")
+      requireNonEmptyString(payload, "attachRequestId", command);
   }
   return payload;
 }
@@ -6410,6 +6430,18 @@ function requireTreeNodeCreatePayload(args: CommandArgs): CommandArgs {
     if (Object.hasOwn(payload, key))
       requireNullableStringField(payload, key, command);
   }
+  if (Object.hasOwn(payload, "contextMode")) {
+    const mode = requireString(payload, "contextMode", command);
+    if (
+      nodeType !== "note" ||
+      Object.hasOwn(payload, "restoreState") ||
+      !["hidden", "suppress", "mentioned", "always"].includes(mode)
+    ) {
+      throw new Error(
+        `invalid args \`contextMode\` for command \`${command}\`: expected hidden, suppress, mentioned, or always for a new note`,
+      );
+    }
+  }
   if (Object.hasOwn(payload, "restoreState")) {
     requireTreeNodeRestoreState(payload, command);
   }
@@ -7703,6 +7735,45 @@ function requireNullableSceneBundleString(
   }
 }
 
+function requireRemovedForeshadowMarks(
+  payload: CommandArgs,
+  command: string,
+): void {
+  if (payload.removedForeshadowMarks === undefined) return;
+  const reject = (key: string, expected: string): never => {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${command}\`: expected ${expected}`,
+    );
+  };
+  if (
+    command !== "save_scene_body_bundle" ||
+    payload.origin !== "human" ||
+    payload.includeSidecars !== true
+  ) {
+    reject("removedForeshadowMarks", "only on the author's own scene saves");
+  }
+  const removed = requireRecord(payload, "removedForeshadowMarks", command);
+  requireExactKeys(removed, ["setupIds", "foreshadowIds"], command);
+  for (const key of ["setupIds", "foreshadowIds"] as const) {
+    const ids = requireArray(removed, key, command);
+    if (
+      ids.length > MAX_REMOVED_FORESHADOW_MARKS ||
+      new Set(ids).size !== ids.length ||
+      !ids.every(
+        (id) =>
+          typeof id === "string" &&
+          id.length > 0 &&
+          id.length <= MAX_REMOVED_FORESHADOW_ID_LENGTH,
+      )
+    ) {
+      reject(
+        `removedForeshadowMarks.${key}`,
+        "a bounded list of distinct non-empty ids",
+      );
+    }
+  }
+}
+
 function requireSceneBodyBundlePayload(
   payload: CommandArgs,
   command:
@@ -7744,6 +7815,7 @@ function requireSceneBodyBundlePayload(
     });
   }
   requireBoolean(payload, "includeSidecars", command);
+  requireRemovedForeshadowMarks(payload, command);
   requireNonEmptyString(payload, "updatedAt", command);
   if (payload.baseVersion !== undefined && payload.baseVersion !== null) {
     const baseVersion = requireNumber(payload, "baseVersion", command);
@@ -13570,6 +13642,26 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         )(requirePlanPayload(a, "delete")),
       ),
   },
+  plot_thread_plan_attach: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanAttach,
+          "plotThreadPlanAttach",
+        )(requirePlanPayload(a, "attach")),
+      ),
+  },
+  plot_thread_plan_detach: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.plotThreadPlanDetach,
+          "plotThreadPlanDetach",
+        )(requirePlanPayload(a, "detach")),
+      ),
+  },
   plot_thread_plan_delete_snapshot: {
     run: async (b, a) =>
       parseWire(
@@ -13945,6 +14037,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     // Option<String> — reinsert 時のみ new_id、その他 null（parseWire で復元）。
     run: async (b, a) => {
       const payload = requireRecord(a, "payload", "foreshadow_resolve_orphan");
+      const action = requireString(
+        payload,
+        "action",
+        "foreshadow_resolve_orphan",
+      );
+      if (!["delete", "discard", "reanchor", "reinsert"].includes(action)) {
+        throw new Error(
+          "invalid args `action` for command `foreshadow_resolve_orphan`: expected delete, discard, reanchor or reinsert",
+        );
+      }
       requireForeshadowBaseVersion(payload, "foreshadow_resolve_orphan");
       requireForeshadowMutationIdentity(payload, "foreshadow_resolve_orphan");
       requireForeshadowRendererAuthority(payload, "foreshadow_resolve_orphan", [

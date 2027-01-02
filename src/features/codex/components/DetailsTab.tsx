@@ -1439,9 +1439,11 @@ export function DetailsTab({
                     summaryOwner,
                     request.canSend,
                   );
+                  if (blockIfPolicyOff("bodyWrite")) return;
                   request.receive(generated);
                 } catch {
-                  toast.error(t("codex.detail.aiSummaryFailed"));
+                  if (!blockIfPolicyOff("bodyWrite"))
+                    toast.error(t("codex.detail.aiSummaryFailed"));
                 } finally {
                   setIsGenerating(false);
                 }

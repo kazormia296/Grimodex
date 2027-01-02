@@ -19,7 +19,7 @@ import {
   installCompositionIdleListener,
   isEditorComposing,
 } from "./pendingForeshadowRefresh";
-import { applyPeerDocument } from "./document/applyPeerDocument";
+import { applyHandedOffBody } from "./document/applyHandedOffBody";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 
 type FieldActive = (forAi?: boolean) => boolean;
@@ -185,11 +185,7 @@ export function subscribeSceneBodyHandoff(
     const finish = beginExternalUpdate();
     try {
       runProgrammatic(() => {
-        applyPeerDocument(editor, JSON.parse(contentJson) as object, {
-          strict: true,
-          resetUndo: false,
-          asSent: true,
-        });
+        applyHandedOffBody(editor, JSON.parse(contentJson) as object);
         target.commit({ version: to, contentJson, unplacedBeatsDoc });
         discardPendingForeshadowRefresh(editor);
         deferForeshadowRefresh(editor, foreshadowRows ?? []);

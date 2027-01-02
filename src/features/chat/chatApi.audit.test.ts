@@ -212,6 +212,28 @@ describe("chat and Agent audit contracts", () => {
           pathId,
         }),
       }),
+      expect.anything(),
+    );
+  });
+
+  it("引数を読めなかった印は、道具の入口にだけ渡し、監査に残さない", async () => {
+    const call = { type: "tool_use", id: "bad", name: "search", input: {} };
+    invokeMock.mockResolvedValueOnce({
+      blocks: [{ ...call, inputUnreadable: true }, call],
+      stopReason: "tool_use",
+      inputTokens: 1,
+      outputTokens: 1,
+    } as never);
+    const response = await sendAgentMessage([], [], {
+      projectId: "project",
+      pathId: "chat_agent_main",
+    });
+    expect(response.blocks).toEqual([{ ...call, inputUnreadable: true }, call]);
+    expect(completeMock).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        response: expect.objectContaining({ blocks: [call, call] }),
+      }),
     );
   });
 
@@ -239,6 +261,7 @@ describe("chat and Agent audit contracts", () => {
     await vi.waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith(
         "send_agent_message",
+        expect.anything(),
         expect.anything(),
       ),
     );
@@ -449,6 +472,7 @@ describe("chat and Agent audit contracts", () => {
               ? { payload: { cli: "codex", prompt } }
               : { messages: messages(system), ...context },
           ),
+          ...(command === "send_agent_message" ? [expect.anything()] : []),
         );
         const [audit] = beginMock.mock.calls[index];
         expect(audit.request).toEqual(

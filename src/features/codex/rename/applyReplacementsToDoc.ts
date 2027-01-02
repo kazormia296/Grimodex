@@ -8,6 +8,8 @@ import { flattenDocForCodex } from "@/features/editor/codexDocFlatten";
 export interface FlatSpan {
   from: number;
   to: number;
+  /** 親文字全体が旧名なら、確認画面に出したその行の読み。 */
+  rubyReading?: string;
 }
 
 export interface ApplyResult {
@@ -72,7 +74,7 @@ function marksForReplacement(
 /**
  * Rewrite the given old-name spans to `newName` inside a ProseMirror doc,
  * deciding the new text's marks as described below, and never touching anything that
- * isn't a plain text run.
+ * isn't a plain text run or a ruby whose whole base is the old name.
  *
  * Contract (shared with the matcher via {@link flattenDocForCodex}):
  *  - `from`/`to` are flat offsets into the doc's flattened text.
@@ -84,8 +86,9 @@ function marksForReplacement(
  *    the range has none. When an author mark is added, marks that cannot
  *    coexist with it (inline code, per the schema's excludes) are dropped
  *    (see marksForReplacement).
- *  - Ruby atoms: a span overlapping a ruby base can't be expressed as a text
- *    edit (the base lives in an attr), so it is skipped and counted.
+ *  - Ruby atoms: a span covering exactly one ruby base rewrites the ruby when
+ *    `rubyReading` is given (an empty reading drops the ruby and leaves text).
+ *    Any other span overlapping a ruby base is skipped and counted.
  *  - Mentions: structurally unreachable — mention atoms contribute no flat
  *    offsets, so no span can land inside one.
  *  - Non-contiguous spans (a match that crosses a block boundary, which
@@ -95,6 +98,7 @@ export function applyReplacementsToDoc(
   doc: ProseMirrorNode,
   spans: FlatSpan[],
   newName: string,
+  rubyReading?: string,
 ): ApplyResult {
   if (spans.length === 0 || newName.length === 0) {
     return { doc, applied: 0, skipped: 0 };
@@ -118,7 +122,7 @@ export function applyReplacementsToDoc(
       continue;
     }
 
-    // Ruby overlap → not rewritable as text.
+    // Ruby overlap → rewritable only as the whole ruby node.
     let ruby = false;
     for (let i = from; i < to; i++) {
       if (flatIsRuby[i]) {
@@ -127,7 +131,33 @@ export function applyReplacementsToDoc(
       }
     }
     if (ruby) {
-      skipped++;
+      const pos = flatPmPos[from]!;
+      const node = doc.nodeAt(pos);
+      const reading = rubyReading ?? span.rubyReading;
+      const whole =
+        reading !== undefined &&
+        node?.type.name === "ruby" &&
+        flatPmPos[to - 1] === pos &&
+        flatPmPos[from - 1] !== pos &&
+        flatPmPos[to] !== pos;
+      if (!whole) {
+        skipped++;
+        continue;
+      }
+      // 親文字を書き換えるので、文字ごとの印の控えは捨て、まとめた印だけを継ぐ。
+      const annotation = reading.trim();
+      tr.replaceWith(
+        pos,
+        pos + node.nodeSize,
+        annotation
+          ? node.type.create(
+              { base: newName, annotation, baseAuthorship: null },
+              null,
+              node.marks,
+            )
+          : schema.text(newName, node.marks),
+      );
+      applied++;
       continue;
     }
 

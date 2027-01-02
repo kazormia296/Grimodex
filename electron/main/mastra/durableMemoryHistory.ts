@@ -1,6 +1,7 @@
 import type { ModelMessage } from "ai";
 import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
 import { AGENT_RUN_TOOL_EXPOSURE } from "../../shared/agentRunToolExposure.js";
+import { RESEARCH_SUBAGENT_TOOL } from "../../shared/researchToolDefinitions.js";
 import { SESSION_PLAN_READ_TOOL_NAME } from "../../shared/sessionPlanTools.js";
 import type { AgentWireToolUse } from "./agentWire.js";
 import type {
@@ -26,22 +27,27 @@ export const durableReadTools: ReadonlySet<string> = new Set<string>([
   SESSION_PLAN_READ_TOOL_NAME,
 ]);
 
-const codexReads = new Set<string>(
-  M4_READ_TOOL_NAMES.filter(
+// 調べ役（run_research）は子の読みの版を和集合で返す。版が分からない時は書込みを止めるので、ここにだけ足す。
+// durableReadTools と M4_READ_TOOL_NAMES には足さない（子が自分を呼べない・履歴の置換の対象を変えない）。
+const codexReads = new Set<string>([
+  ...M4_READ_TOOL_NAMES.filter(
     (name) => AGENT_RUN_TOOL_EXPOSURE[name] === "codex",
   ),
-);
+  RESEARCH_SUBAGENT_TOOL,
+]);
 
-// 空配列は「露出した項目なし」。成功した読みで欄が欠けた時だけ版が不明。
+// 空配列は「露出した項目なし」。欄が欠けた成功の読みと、調べ役の失敗は版が分からない。
+// 調べ役の失敗は子が読んだ内容を返せないので、失敗の値（error-text）でも欄が無ければ版が分からない（DR-A3R-32 決定 3）。
+// ほかの読みの失敗の値は内容を出していないので、数えない。
 export function missingCodexExposure(
   name: string,
   result: unknown,
   exposure: MemoryStepFill["exposure"],
 ) {
   return (
-    typeof result === "string" &&
     codexReads.has(name) &&
-    !Array.isArray(exposure)
+    !Array.isArray(exposure) &&
+    (typeof result === "string" || name === RESEARCH_SUBAGENT_TOOL)
   );
 }
 

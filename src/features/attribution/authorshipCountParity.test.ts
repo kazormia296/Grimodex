@@ -10,6 +10,7 @@ import {
   countDoc,
 } from "@/../electron/shared/authorshipCount";
 import { countSceneBodyCharsFromJson } from "@/features/editor/charCountForBody";
+import { RubyNode } from "@/features/editor/RubyNode";
 import { AuthorshipMark } from "./AuthorshipMark";
 import { computeAttributionStats } from "./attributionStats";
 
@@ -34,10 +35,11 @@ const outsideSchema = new Set([
   // model-number と non-string-text は mark 属性・text の正規入力ではない。
   "model-number",
   "non-string-text",
-  // scene-beat-excluded、scene-beat-with-outside-text、generated-prose-included のノード型は schema に無い。
+  // scene-beat-excluded、scene-beat-with-outside-text、generated-prose-included、ruby-in-scene-beat のノード型は schema に無い。
   "scene-beat-excluded",
   "scene-beat-with-outside-text",
   "generated-prose-included",
+  "ruby-in-scene-beat",
   // code-block-marked: 現行 schema の codeBlock は mark を許さない。
   "code-block-marked",
   // doc-no-content、doc-empty-content、doc-non-array-content は doc の block+ を満たさない。
@@ -45,7 +47,7 @@ const outsideSchema = new Set([
   "doc-empty-content",
   "doc-non-array-content",
 ]);
-const schema = getSchema([StarterKit, AuthorshipMark]);
+const schema = getSchema([StarterKit, AuthorshipMark, RubyNode]);
 
 it.each(docs.filter(({ name }) => !outsideSchema.has(name)))(
   "computeAttributionStats: $name",

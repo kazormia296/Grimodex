@@ -13,6 +13,7 @@ import net from "node:net";
 import tls from "node:tls";
 
 import { createMastraEnvPin } from "../mastraEnv.js";
+import type { MastraSummaryRoleInput } from "./agentRuntime.js";
 import type {
   AgentAuditCompletion,
   AgentAuditHandle,
@@ -159,11 +160,10 @@ export function installNetworkGuard(): NetworkGuard {
     throw blocked("tls.connect");
   }) as typeof tls.connect);
   for (const fn of ["lookup", "resolve", "resolve4", "resolve6"] as const) {
+    const original = dns[fn] as (...args: unknown[]) => unknown;
     patch(dns, fn, ((host: string, ...rest: unknown[]) => {
-      if (record(`dns.${fn}`, String(host))) {
-        const original = dns[fn] as (...args: unknown[]) => unknown;
+      if (record(`dns.${fn}`, String(host)))
         return original.call(dns, host, ...rest);
-      }
       const callback = rest.find((value) => typeof value === "function") as
         | ((error: Error) => void)
         | undefined;
@@ -280,6 +280,54 @@ export function createRecordingAudit(
         executionId: handle.auditContext.executionId,
         error,
       });
+    },
+  };
+}
+
+/**
+ * 要約が働く回の偽の保存先と役。昔の行を DB から送る動きを見る試験で使う。
+ * 観察の送信が起きる長さにはしない（起きたら失敗にする）。
+ */
+export function summaryMemoryFixture({
+  route,
+  audit,
+}: Pick<MastraSummaryRoleInput, "route" | "audit">) {
+  const records = new Map<string, Record<string, unknown>>();
+  const role: MastraSummaryRoleInput = {
+    admittedAtTurnStart: true,
+    route,
+    audit,
+    send: async () => {
+      throw new Error("unexpected summary call");
+    },
+    assertSendAllowed: () => undefined,
+  };
+  return {
+    summary: { language: "ja" as const, observer: role, reflector: role },
+    backend: {
+      memoryObservationalMemoryRead: async ({
+        operation,
+      }: {
+        operation: string;
+      }) => {
+        const all = [...records.values()];
+        return JSON.stringify(operation === "history" ? all : (all[0] ?? null));
+      },
+      memoryObservationalMemoryWrite: async (payload: {
+        operation: string;
+        id?: string;
+        record?: Record<string, unknown>;
+        fields?: Record<string, unknown>;
+      }) => {
+        if (payload.operation !== "save" && payload.operation !== "update")
+          throw new Error(`unexpected observation write: ${payload.operation}`);
+        const record = payload.record ?? {
+          ...records.get(payload.id!),
+          ...payload.fields,
+        };
+        records.set(String(record.id), record);
+        return JSON.stringify(record);
+      },
     },
   };
 }

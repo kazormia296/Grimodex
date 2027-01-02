@@ -216,6 +216,7 @@ test("標本から cell の採否まで：Anthropic への接続だけなら採�
     sampler.tick();
     return {
       ipc: { commandNames: [], commandCounts: { send_chat_message: 1 } },
+      mastraRoundTrips: 1,
       egress: sampler.snapshot(),
       buildProvenance: { head: "a".repeat(40), stableAfterCell: true },
     };

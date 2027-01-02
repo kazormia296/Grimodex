@@ -35,9 +35,10 @@ import {
   buildAiAuditCompletedEvents,
   buildAiAuditDispatchedEvent,
 } from "../shared/aiAuditEvents.js";
-import type {
-  MastraAgentTurnStartRequest,
-  MastraAgentTurnStartResult,
+import {
+  RESERVE_REPLY_ROW,
+  type MastraAgentTurnStartRequest,
+  type MastraAgentTurnStartResult,
 } from "../shared/mastraAgentTurnWire.js";
 import type { NetworkGuard } from "./mastra/agentModel.testSupport.js";
 import {
@@ -654,6 +655,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       secrets: { resolveApiKeyForRequest: () => "synthetic" },
       appVersion: "0.0.0-test",
       loadRuntime: () => import("./mastra/agentRuntime.js"),
+      loadReadBindings: () => import("./mastraTurnReadBindings.js"),
       // 単発の経路（断られた後の別の経路）も、同じ runtime の実体を読む（bundle の場所に依らない）。
       singleShotRoundTrip: (input) =>
         import("./mastra/agentRuntime.js").then((m) => m.runRoundTrip(input)),
@@ -718,6 +720,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
   // is kept last in this suite.
   beforeEach(() => {
     expect(gate.restricted, "a test after the activating one").toBe(false);
+    sender.send.mockImplementation(answerReplyRow);
   });
   afterAll(async () => {
     const { BrowserWindow } = await import("electron");
@@ -742,6 +745,146 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         "SELECT id,source_chat_message_id FROM codex_entries WHERE project_id=? AND name='Fixture character'",
     },
   ] as const;
+  it("返事をしない送り先への送信は、停止で接続が閉じ、回が取り消しで終わる", async () => {
+    const projectId = randomUUID();
+    const chatSessionId = randomUUID();
+    await db
+      .prepare(
+        "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
+      )
+      .run(projectId, "Silent destination", sampleProjectId);
+    await db
+      .prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)")
+      .run(chatSessionId, projectId);
+    const server = createServer();
+    await new Promise<void>((resolve, reject) =>
+      server.once("error", reject).listen(0, "127.0.0.1", resolve),
+    );
+    const savedSettings = JSON.parse(await native.getAiSettings!());
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string")
+        throw new Error("missing test port");
+      const ollamaEndpoint = `http://127.0.0.1:${address.port}`;
+      await native.saveAiSettings!({ ...savedSettings, ollamaEndpoint });
+      send = (...args) => native.sendAgentMessage!(...args);
+      const received = once(server, "request", {
+        signal: AbortSignal.timeout(30_000),
+      });
+      const base = startRequest();
+      const request = startRequest({
+        projectId,
+        chatSessionId,
+        route: {
+          ...base.route,
+          provider: "ollama",
+          model: "synthetic",
+          expectedOllamaEndpoint: ollamaEndpoint,
+          resolvedToolProtocol: "native",
+        },
+      });
+      const turn = invoke(request);
+      const [incoming, response] = (await Promise.race([
+        received,
+        turn.then((answer) => {
+          throw new Error(`no request: ${JSON.stringify(answer)}`);
+        }),
+      ])) as [IncomingMessage, ServerResponse];
+      const closed = once(response, "close", {
+        signal: AbortSignal.timeout(30_000),
+      });
+      incoming.resume();
+      expect(incoming.url).toBe("/v1/chat/completions");
+      expect(response.destroyed).toBe(false);
+
+      const settled = expect(turn).rejects.toThrow(
+        "MASTRA_AGENT_TURN_CANCELLED",
+      );
+      expect(
+        ok(
+          (await route("mastra_agent_turn_cancel", {
+            turnId: request.turnId,
+          })) as Envelope,
+        ),
+      ).toMatchObject({ status: "ok", found: true });
+      await closed;
+      await settled;
+      expect(response.writableEnded).toBe(false);
+      const kinds = (await ledger(native, workspacePath, projectId)).map(
+        ({ eventType }) => eventType,
+      );
+      expect(kinds).toContain("transport.attempt.started");
+      expect(kinds.filter((type) => type.startsWith("execution."))).toEqual([
+        "execution.started",
+        "execution.cancelled",
+      ]);
+      expect(kinds).not.toContain("response.completed");
+      expect(owner.slotsInUse()).toBe(0);
+    } finally {
+      await native.saveAiSettings!(savedSettings);
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("調べ役を呼んだ実行から子をたどれ、親子の終端が監査に一つずつ記録される", async () => {
+    const sent: AgentWireArgs[] = [];
+    send = async (args) => {
+      sent.push(args as AgentWireArgs);
+      return JSON.stringify(
+        sent.length === 1
+          ? {
+              stopReason: "tool_use",
+              blocks: [
+                {
+                  type: "tool_use",
+                  id: "research",
+                  name: "run_research",
+                  input: { task: "lookup" },
+                },
+              ],
+            }
+          : {
+              stopReason: "end_turn",
+              blocks: [
+                { type: "text", content: sent.length === 2 ? "found" : "done" },
+              ],
+            },
+      );
+    };
+    const answer = await invoke(
+      startRequest({
+        projectId: sampleProjectId,
+        tools: ["run_research"],
+        loop: {
+          ...startRequest().loop,
+          research: { instructions: "read", limitMessage: "limit" },
+        },
+      }),
+    );
+    expect(answer.status).toBe("completed");
+    expect(sent).toHaveLength(3);
+    expect(sent[2]!.messages.at(-1)).toMatchObject({
+      role: "tool_result",
+      content: JSON.stringify({ findings: "found", toolCalls: 0 }),
+    });
+    const ids = sent.map(({ auditContext }) => auditContext.executionId);
+    expect(new Set(ids).size).toBe(3);
+    const rows = await ledger(native, workspacePath, sampleProjectId);
+    for (const [index, id] of ids.entries()) {
+      const events = rows.filter((row) => row.executionId === id);
+      expect(
+        events
+          .filter((row) => row.eventType.startsWith("execution."))
+          .map((row) => row.eventType),
+      ).toEqual(["execution.started", "execution.succeeded"]);
+      for (const row of events) {
+        expect(row.parentExecutionId).toBe(index === 1 ? ids[0] : null);
+        if (index === 1) expect(row.pathId).toBe("agent_research_subagent");
+      }
+    }
+  });
+
   it("発行後に knowledgeWrite が無効になると書込みと履歴を作らない", async () => {
     const { name, input, query } = writers[0];
     const projectId = randomUUID();
@@ -977,6 +1120,29 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     ).rows;
   const noop = () => undefined;
   const never = () => false;
+  /** 画面の代わりに、返答の行を用意したと答える。行そのものは各試験が置く。 */
+  function answerReplyRow(
+    _channel: string,
+    event: string,
+    payload: { requestId: string; toolCallId: string; toolName: string },
+  ): boolean {
+    if (
+      event !== "mastra:agent-turn-question" ||
+      payload.toolName !== RESERVE_REPLY_ROW
+    )
+      return false;
+    void route("mastra_agent_turn_answer", {
+      requestId: payload.requestId,
+      result: {
+        toolCallId: payload.toolCallId,
+        name: RESERVE_REPLY_ROW,
+        content: null,
+        summary: "",
+        tokensUsed: 0,
+      },
+    });
+    return true;
+  }
 
   /** Drives one send: the attempt, then the loop when the attempt returns a fallback. */
   async function sendChat(
@@ -1032,7 +1198,8 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       grimodex: { invoke: route, listen: () => noop },
     };
     let requests = 0;
-    sender.send.mockImplementation((_channel, event, payload) => {
+    sender.send.mockImplementation((channel, event, payload) => {
+      if (answerReplyRow(channel, event, payload)) return;
       if (event !== "mastra:agent-turn-question") return;
       requests++;
       policy.armed = true;

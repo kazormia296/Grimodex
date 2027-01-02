@@ -86,7 +86,7 @@ async function openChatMessageStream(
   messages: { role: string; content: string }[],
   thinkingParams: ThinkingParams | undefined,
   callbacks: StreamCallbacks,
-  { sendSources, onRebuilt, ...auditContext }: ChatSendContext,
+  { sendSources, onSendAccepted, ...auditContext }: ChatSendContext,
   systemCacheSegments?: string[],
   apiVariant?: string | null,
   systemVolatileTail?: string,
@@ -130,9 +130,30 @@ async function openChatMessageStream(
       callbacks,
       context,
       attempt,
-      onRebuilt,
+      onSendAccepted,
     ),
   );
+}
+
+function allowCheckedSend(
+  attempt: SendAttempt<ChatSystem>,
+  executionId: string,
+  onSendAccepted: ChatSendContext["onSendAccepted"],
+): boolean {
+  if (!attempt.allow()) return false;
+  try {
+    onSendAccepted?.(attempt.replacement, executionId);
+    return true;
+  } catch (error) {
+    // 停止・切替も guard の拒否として未送信の監査を閉じる。
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      error.code === AGENT_TOOL_STOP_CODE
+    )
+      return false;
+    throw error;
+  }
 }
 
 async function startAuditedChatStream(
@@ -140,7 +161,7 @@ async function startAuditedChatStream(
   callbacks: StreamCallbacks,
   auditContext: AiAuditTransportContext,
   attempt?: SendAttempt<ChatSystem>,
-  onRebuilt?: ChatSendContext["onRebuilt"],
+  onSendAccepted?: ChatSendContext["onSendAccepted"],
 ) {
   const route = resolveChatAuditRoute(args);
   const routeCoverage = chatAuditRouteCoverage(route);
@@ -392,15 +413,25 @@ async function startAuditedChatStream(
     releaseListeners();
     return notDispatched;
   }
-  if (attempt?.replacement) onRebuilt?.(attempt.replacement, streamId);
-  // Fire-and-forget the stream command (events arrive via listeners above)
+  // IPC 待ち中の停止で cleanup が先に購読を外すと、未送信の終端が回に届かない。
+  let accepted!: () => void;
+  const admission =
+    attempt &&
+    new Promise<void>((resolve) => {
+      accepted = resolve;
+    });
   const dispatch = attempt
     ? invoke<void | typeof notDispatched>("send_chat_message_stream", args, {
-        allow: attempt.allow,
+        allow: () => {
+          if (!allowCheckedSend(attempt, streamId, onSendAccepted))
+            return false;
+          accepted();
+          return true;
+        },
         cancelledValue: notDispatched,
       })
     : invoke<void>("send_chat_message_stream", args);
-  void dispatch.then(
+  const settled = dispatch.then(
     async (result) => {
       if (result !== notDispatched || transportTerminal) return;
       transportTerminal = true;
@@ -420,7 +451,7 @@ async function startAuditedChatStream(
         execution.delivery((subscriber) => subscriber.onError(message)),
       );
     },
-    (error: unknown) => {
+    async (error: unknown) => {
       // Error is also emitted as chat:stream-error from Rust, but handle here too
       if (transportTerminal) return;
       transportTerminal = true;
@@ -458,9 +489,12 @@ async function startAuditedChatStream(
           );
         },
       );
+      // 監査の書込み中に停止されても、終端が届く前に呼出し元が購読を外さない。
+      await execution.handle.result;
     },
   );
 
+  if (admission) await Promise.race([admission, settled]);
   return execution;
 }
 
@@ -504,31 +538,37 @@ export async function sendAgentRequest(
   signal?: AbortSignal,
   allowDispatch?: () => boolean,
   attempt?: SendAttempt<ChatSystem>,
-  onRebuilt?: ChatSendContext["onRebuilt"],
+  onSendAccepted?: ChatSendContext["onSendAccepted"],
 ): Promise<AgentLLMResponse | typeof notDispatched> {
   const command = "send_agent_message";
   const cancelledValue = Symbol("send-authority-lost");
   type Result = AgentLLMResponse | typeof cancelledValue | typeof notDispatched;
   let excludedBeforeDispatch = false;
+  let dispatched = !attempt;
   const response = await runStoppableAgentSend<Result>(
     signal,
     audit,
     async () => {
       if (attempt && !(await attempt.confirm(audit))) return notDispatched;
-      if (attempt?.replacement)
-        onRebuilt?.(attempt.replacement, audit.executionId);
       return allowDispatch || attempt
         ? invoke<Result>(command, request, {
             allow: () => {
               if (!(allowDispatch?.() ?? true)) return false;
-              const visible = attempt?.allow() ?? true;
-              if (!visible) excludedBeforeDispatch = true;
-              return visible;
+              if (!attempt) return true;
+              if (signal?.aborted) return false;
+              dispatched = allowCheckedSend(
+                attempt,
+                audit.executionId,
+                onSendAccepted,
+              );
+              excludedBeforeDispatch = !dispatched;
+              return dispatched;
             },
             cancelledValue,
           })
         : invoke<AgentLLMResponse>(command, request);
     },
+    () => dispatched,
   );
   if (response === cancelledValue) {
     if (excludedBeforeDispatch) {
@@ -556,9 +596,11 @@ export async function runStoppableAgentSend<T>(
   signal: AbortSignal | undefined,
   audit: AiAuditExecutionHandle,
   send: () => Promise<T>,
+  canAbort: () => boolean = () => true,
 ): Promise<T> {
   let aborting: ReturnType<typeof abortChatStream> | undefined;
   const requestAbort = (): void => {
+    if (!canAbort()) return;
     aborting ??= abortChatStream(audit.executionId).then((receipt) => {
       if (!receipt.abortCommandAcknowledged) {
         debugLog.warn(

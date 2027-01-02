@@ -1,3 +1,4 @@
+import { bumpAiVisibilityVersion } from "@/features/ai-context/aiVisibilityVersion";
 import i18next from "i18next";
 import { toast } from "sonner";
 import { getNode } from "./api";
@@ -32,7 +33,11 @@ const pendingExclusions = new Set<{ id: string }>();
 export function beginNoteExclusion(id: string) {
   const change = { id };
   pendingExclusions.add(change);
-  return () => pendingExclusions.delete(change);
+  bumpAiVisibilityVersion();
+  return () => {
+    bumpAiVisibilityVersion();
+    return pendingExclusions.delete(change);
+  };
 }
 
 export function isNoteExclusionPending(id: string) {

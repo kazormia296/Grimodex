@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import { useTranslation } from "react-i18next";
 import { paragraphOrdinalAtPos } from "@/features/editor/beat/beatDocQueries";
+import { extractBeatTextFromNode } from "./beat/listPlacedBeats";
 
 interface PlacedBeatEntry {
   id: string;
@@ -21,7 +22,7 @@ function collectPlacedBeats(editor: Editor | null): PlacedBeatEntry[] {
   const beats: PlacedBeatEntry[] = [];
   editor.state.doc.descendants((node, pos) => {
     if (node.type.name === "sceneBeat") {
-      const preview = node.textContent.slice(0, 40);
+      const preview = extractBeatTextFromNode(node, () => "").slice(0, 40);
       beats.push({
         id: node.attrs.id as string,
         pos,

@@ -133,6 +133,12 @@ fn mutate_commit(
         let mut check_surfaces = false;
         let receipt = with_immediate_transaction(conn, |conn| {
             let commit = resolve_commit(conn, payload)?;
+            let plot_aggregate: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM narrative_apply_operations WHERE commit_id=?1 AND operation_kind=?2)",
+                params![commit.commit_id, super::plot_thread_operations::OP_KIND_PLOT_THREAD_AGGREGATE_CREATE],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(!plot_aggregate, "NEX_PLOT_AGGREGATE_REPLAY_UNSUPPORTED: plot aggregate undo and redo are not supported");
             let request_hash = payload_fingerprint(
                 direction.idempotency_domain(),
                 &json!({

@@ -1,6 +1,6 @@
 import { replaceChatSystem, type ChatSendContext } from "./chatSendContext";
-import type { AiAuditJsonObject } from "@/features/ai-audit/types";
 import { db } from "@/db/client";
+import { beginVisibilityGate } from "@/features/ai-context/sendVisibilityGuard";
 import {
   chatSessions,
   chatMessages,
@@ -22,7 +22,6 @@ import {
   gte,
   and,
   or,
-  max,
 } from "drizzle-orm";
 import type {
   ChatSession,
@@ -35,7 +34,6 @@ import {
   recordChatMessagesDeleteFrom,
 } from "@/features/timelapse/captureChat";
 import type { CodexEntry } from "@/features/codex/api";
-import { prosemirrorToSceneText } from "@/lib/prosemirror";
 import type { LayerBreakdown } from "./contextBuilder";
 import { scheduleChatIndex } from "@/features/semantic-search/scheduler";
 import type { TurnToolProtocol } from "@/features/ai-context/finalizeTurnPayload";
@@ -158,6 +156,7 @@ import type {
 } from "./agent/agentTypes";
 import type { ThinkingParams } from "./agent/modelLimits";
 import {
+  auditedAgentResponse,
   toChatMessageResult,
   type ChatMessageResult,
 } from "./chatMessageResult";
@@ -167,7 +166,12 @@ export type { ChatMessageResult };
 export async function sendAgentMessage(
   messages: AgentMessagePayload[],
   tools: AgentToolDefinition[],
-  { sendSources, onRebuilt, ...auditContext }: ChatSendContext,
+  {
+    sendSources,
+    onSendAccepted,
+    visibilityGuard,
+    ...auditContext
+  }: ChatSendContext,
   thinkingParams?: ThinkingParams,
   systemCacheSegments?: string[],
   apiVariant?: string | null,
@@ -210,6 +214,8 @@ export async function sendAgentMessage(
     sendSources,
     auditContext,
     async (context, attempt) => {
+      // 送信の度に見せ方を控える（最初の送信が出るまで）。組み直しの送信は組み直した後の見せ方で比べる。
+      const vis = beginVisibilityGate(visibilityGuard, allowDispatch);
       const request = replaceChatSystem(args, messages, attempt?.replacement);
       const route = auditRuntime.resolveChatAuditRoute(request);
       const audit = await auditRuntime.beginAiAuditExecution({
@@ -222,17 +228,19 @@ export async function sendAgentMessage(
         audit,
         auditRuntime.beforeIpcDispatchDetails("send_agent_message"),
       );
-      const response = await auditRuntime.sendAgentRequest(
-        request,
-        audit,
-        signal,
-        allowDispatch,
-        attempt,
-        onRebuilt,
-      );
+      const response = await auditRuntime
+        .sendAgentRequest(
+          request,
+          audit,
+          signal,
+          vis.allow,
+          attempt,
+          onSendAccepted,
+        )
+        .catch(vis.mapError);
       if (typeof response === "symbol") return response;
       await auditRuntime.completeAiAuditExecution(audit, {
-        response: response as unknown as AiAuditJsonObject,
+        response: auditedAgentResponse(response),
         usage: {
           inputTokens: response.inputTokens ?? null,
           outputTokens: response.outputTokens ?? null,
@@ -917,6 +925,7 @@ export async function listPinnedStickyEntries(
     .filter((id): id is string => id !== null);
   if (ids.length === 0) return [];
 
+  const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
   const entries = await db
     .select()
     .from(mapStickies)
@@ -1123,7 +1132,7 @@ export async function listSummaries(sessionId: string): Promise<ChatSummary[]> {
     .select()
     .from(chatSummaries)
     .where(eq(chatSummaries.sessionId, sessionId))
-    .orderBy(chatSummaries.createdAt);
+    .orderBy(chatSummaries.generation, chatSummaries.createdAt);
   if (rows.length === 0) return [];
 
   const summaryIds = rows.map((r) => r.id);
@@ -1153,16 +1162,6 @@ export async function listSummaries(sessionId: string): Promise<ChatSummary[]> {
     lastMsgId: row.lastMsgId ?? null,
     createdAt: row.createdAt,
   }));
-}
-
-/** Returns the next generation number for a new summary (max + 1, or 1). */
-export async function getSummaryGeneration(sessionId: string): Promise<number> {
-  const rows = await db
-    .select({ maxGen: max(chatSummaries.generation) })
-    .from(chatSummaries)
-    .where(eq(chatSummaries.sessionId, sessionId));
-  const current = rows[0]?.maxGen ?? 0;
-  return (current ?? 0) + 1;
 }
 
 export async function addSummary(

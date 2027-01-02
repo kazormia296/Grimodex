@@ -29,7 +29,7 @@ import type { TrashItemData, TrashSubKind } from "./types";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { codexNamesForTrashInsert } from "./insertNames";
-import { scheduleMentionBackfillAfterCreate } from "@/features/codex/mentionBackfill";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useMapStore } from "@/features/map/mapStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
@@ -95,8 +95,9 @@ export async function dispatchDrop(
   }
   if (simpleStructuralRestore) {
     const restored = await restoreStructuralTrashItem(item, {});
-    if (item.subKind === "codex-entry") {
-      scheduleMentionBackfillAfterCreate(projectId);
+    // 項目の名前と場面の本文のどちらが増えても、言及を走査して揃える。
+    if (item.subKind === "codex-entry" || item.subKind === "scene") {
+      scheduleMentionBackfill(projectId);
     }
     return { ok: true, ...restored };
   }
@@ -295,7 +296,15 @@ export async function pickupAndDispatch(
       target.kind === "snippets-panel" ||
       target.kind === "foreshadow-panel"
     ) {
-      await reloadRestoredLinks(item.projectId);
+      const originalId =
+        target.kind === "foreshadow-panel" &&
+        item.payload &&
+        "originalId" in item.payload &&
+        item.payload.originalId;
+      await reloadRestoredLinks(
+        item.projectId,
+        originalId ? { originalId, newId: result.newId } : undefined,
+      );
     }
   }
   return result;

@@ -14,7 +14,7 @@ import type {
   LinkSnapshot,
 } from "../../../electron/shared/ipcContract.js";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
@@ -534,6 +534,7 @@ export function captureMapStickyDeletion(opts: CaptureMapStickyOpts): void {
 export interface CaptureForeshadowOpts {
   projectId: string;
   foreshadow: ForeshadowRow;
+  linkCount?: number;
   tempId: string;
 }
 
@@ -544,7 +545,8 @@ export function captureForeshadowDeletion(opts: CaptureForeshadowOpts): void {
     foreshadow.payoffFromPos != null && foreshadow.payoffToPos != null;
   if (
     allBlank(foreshadow.intent, foreshadow.notes, foreshadow.payoffSceneId) &&
-    !hasPayoffRange
+    !hasPayoffRange &&
+    (opts.linkCount ?? 0) <= 0
   )
     return;
   const previewText = truncate(

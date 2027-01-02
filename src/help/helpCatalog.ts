@@ -88,7 +88,7 @@ export interface HelpSettingsCategory {
   label: string;
 }
 
-/** 設定画面に出るカテゴリ。License は CategoryNav と同じく licensing 有効のときだけ。 */
+/** お礼だけのタブはヘルプのツールに含めず、個別の認証履歴を伝えない。 */
 export function settingsCategoryList(): HelpSettingsCategory[] {
   const licensingEnabled = useLicenseStore.getState().licensingEnabled;
   return SETTINGS_CATEGORIES.filter(

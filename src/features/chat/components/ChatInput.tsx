@@ -107,6 +107,7 @@ import {
 } from "./useChatInputDraftPersistence";
 
 interface ChatSendOptions {
+  _onSendCheck?: AgentRunSendOptions["_onSendCheck"];
   _onCliNoResponse?: AgentRunSendOptions["_onCliNoResponse"];
   overrideAgentMode?: boolean;
   /** @ で指定された場面・ノートの ID（送信準備で木の種類を確認する） */
@@ -468,7 +469,15 @@ export function ChatInput({
   const [submittedIds, setSubmittedIds] = useState<ReadonlySet<string | null>>(
     new Set(),
   );
-  const isSubmitting = submittedIds.has(activeSessionId);
+  // 新しいチャットの送信中は、そのために作られた会話でも編集と二重送信を止める。
+  const [knownSessions, setKnownSessions] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
+  const isSubmitting =
+    submittedIds.has(activeSessionId) ||
+    (submittedIds.has(null) &&
+      activeSessionId !== null &&
+      !knownSessions.has(activeSessionId));
   const submissionPendingRef = useRef(false);
   // 書きかけの保存先。送信の受付で消せるよう、submitDraft から参照する。
   const draftDiscardRef = useRef<ChatInputDraftController | null>(null);
@@ -487,7 +496,13 @@ export function ChatInput({
       options?: Omit<ChatSendOptions, "commandInstruction">,
     ): Promise<void> => {
       const sessionId = useChatStore.getState().activeSessionId;
-      if (inputBlocked || pendingSubmissions.current.has(sessionId)) return;
+      if (
+        inputBlocked ||
+        isSubmitting ||
+        pendingSubmissions.current.has(sessionId) ||
+        draftDiscardRef.current?.isChecking()
+      )
+        return;
       const editor = draftDiscardRef.current?.editor;
       if (
         useChatStore.getState().isStreaming &&
@@ -497,17 +512,51 @@ export function ChatInput({
         return;
       pendingSubmissions.current.add(sessionId);
       submissionPendingRef.current = true;
-      setSubmittedIds(new Set(pendingSubmissions.current));
+      setSubmittedIds((ids) => new Set(ids).add(sessionId));
+      if (sessionId === null)
+        setKnownSessions(
+          new Set(useChatStore.getState().sessions.map(({ id }) => id)),
+        );
+      const unlock = () =>
+        setSubmittedIds((ids) => {
+          const next = new Set(ids);
+          next.delete(sessionId);
+          return next;
+        });
       const commandId = pendingCommandRef.current;
       const commandInstruction = buildPendingCommandInstruction(commandId);
       const draftCapture = draftDiscardRef.current?.captureForSend() ?? null;
+      const clearSentDraft = () => {
+        if (
+          !draftCapture &&
+          useChatStore.getState().activeSessionId !== sessionId
+        )
+          return;
+        const controller = draftDiscardRef.current;
+        if (
+          controller?.discardAfterSend(draftCapture) &&
+          isEditorViewReady(controller.editor)
+        ) {
+          if (pendingCommandRef.current === commandId)
+            pendingCommandRef.current = null;
+          controller.editor.commands.clearContent();
+        }
+      };
       let failed = false;
+      let accepted = false;
+      let finishCheck: ((accepted: boolean) => void) | undefined;
       try {
         const cancelled = useChatStore.getState().cancelRateLimitRetry();
-        const accepted = await onSend(markdown, {
+        accepted = await onSend(markdown, {
           ...options,
           ...(editor && collectMentionIds(editor)),
           commandInstruction,
+          _onSendCheck: (id) => {
+            if (!draftCapture || finishCheck) return;
+            clearSentDraft();
+            finishCheck = draftCapture.waitForAcceptance(id, markdown);
+            unlock();
+          },
           _onCliNoResponse: (sessionId, returnAs) => {
             if (!draftCapture) return false;
             if (returnAs)
@@ -518,34 +567,18 @@ export function ChatInput({
             return draftCapture.returnInput(sessionId, markdown);
           },
         });
-        if (!accepted || failed) return;
-        if (
-          !draftCapture &&
-          useChatStore.getState().activeSessionId !== sessionId
-        )
-          return;
-        // 送信を受け付けたら書きかけの保存を消す（失敗時は残して再送できるようにする）。
-        // 返り値は「入力欄を空にしてよいか」。準備中に別の会話へ移り、入力欄がその会話の
-        // 下書きに入れ替わっていたら空にしない。
-        const controller = draftDiscardRef.current;
-        if (
-          controller?.discardAfterSend(draftCapture) &&
-          isEditorViewReady(controller.editor)
-        ) {
-          if (pendingCommandRef.current === commandId)
-            pendingCommandRef.current = null;
-          controller.editor.commands.clearContent();
-        }
+        if (accepted && !failed && !finishCheck) clearSentDraft();
       } catch {
         return;
       } finally {
         pendingSubmissions.current.delete(sessionId);
         submissionPendingRef.current = pendingSubmissions.current.size > 0;
+        if (finishCheck) finishCheck(accepted);
+        else unlock();
         draftDiscardRef.current?.receive();
-        setSubmittedIds(new Set(pendingSubmissions.current));
       }
     },
-    [buildPendingCommandInstruction, inputBlocked, onSend],
+    [buildPendingCommandInstruction, inputBlocked, isSubmitting, onSend],
   );
 
   // キーマップは editor 作成時のままなので、送信先と入力可否は最新の回を使う。

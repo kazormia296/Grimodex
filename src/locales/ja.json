@@ -295,7 +295,9 @@
     "done": "完了",
     "more": "他 {{count}} 件",
     "unitScenes": "シーン",
-    "unitCodex": "Codex"
+    "unitCodex": "Codex",
+    "unreadableScenes": "本文を読み取れないため、次の場面は確認していません：{{scenes}}",
+    "unreadableScene": "この場面の本文を読み取れないため、確認できません"
   },
   "mobileWorkspace": {
     "navigation": {
@@ -479,6 +481,8 @@
     "doneSuccess": "すべてのエントリのインポートが完了しました。",
     "errorTitle": "一部のエントリでエラーが発生しました",
     "failed": "インポートを完了できませんでした。途中まで取り込まれている可能性があるため、内容を確認してから再試行してください。",
+    "stoppedBySwitch": "取り込みの途中で作品が切り替わったため、止めました。途中までの分は「{{title}}」に入っています。",
+    "createdNotOpened": "新しい作品「{{title}}」は作りましたが、切り替えられなかったため、取り込みませんでした。空の作品が一覧に残っています。",
     "cancel": "キャンセル",
     "close": "閉じる",
     "noFile": "ファイルが選択されていません",
@@ -793,6 +797,9 @@
       "showStickiesDesc": "本文の上に置いた表示専用付箋を表示します。本文・エクスポート・AIコンテキストには影響しません。",
       "codexCompletion": "Codex入力補完",
       "codexCompletionDesc": "Codexの項目名と別名を入力中に候補表示し、Tabで確定します。IME変換中は動作しません。",
+      "rubySection": "ルビ",
+      "autoRuby": "自動ルビ",
+      "autoRubyDesc": "読みの登録された Codex の項目名・別名を本文で打つと、そのシーンで最初の所にルビを付けます。貼り付けた文や AI の文には付けません。作品ごとの設定です。",
       "codexReadingPrompt": "手動ルビを Codex の読みとして登録するか確認",
       "codexReadingPromptDesc": "Codexの項目名・別名に読みがない場合、手動で設定したルビを読みとして登録するか確認します。",
       "codexPopoverOnCaret": "キャレットで Codex ポップオーバーを表示",
@@ -1436,7 +1443,6 @@
         "description": "規約ではない、開発者からの言葉"
       },
       "licensingEnabled": "ライセンス機構あり",
-      "licensingDisabled": "ライセンス機構なし（ベータ）",
       "npmPackages": "npm パッケージ",
       "rustCrates": "Rust クレート"
     },
@@ -1678,6 +1684,7 @@
     }
   },
   "kouetsu": {
+    "emptySceneNotSent": "この場面には本文が無いため、AI に送りませんでした",
     "triage": {
       "openSuffix": "件の指摘がOpenです",
       "noOpen": "Open の指摘はありません",
@@ -1773,6 +1780,7 @@
       "donePartial": "完了（一部シーン失敗）— 指摘 {{count}} 件",
       "cached": "キャッシュから再利用 — 前回から内容が変わっていないため送信していません",
       "failed": "失敗: {{error}}",
+      "sendDeadlineExceeded": "AI の返事が 30 分以内に終わらなかったため、打ち切りました",
       "abort": "中止",
       "aborting": "中止中…",
       "abortFailed": "中止要求に失敗しました",
@@ -2363,10 +2371,15 @@
       "childViaParent": "{{name}} 由来",
       "viaIndicator": "↑{{name}}",
       "decisionSummary": "{{count}} 件を非注入",
+      "decisionListHeading": "{{count}} 件を除外・一部省略",
       "decisionSummaryTitle": "コンテキスト選択の詳細",
       "decisionUnavailable": "取得不可",
       "decisionTrimmed": "予算により除外",
+      "decisionShortened": "予算により前を省略",
       "decisionExcluded": "ポリシーにより対象外",
+      "decisionNotInSummary": "送る要約に入っていません",
+      "olderReplies_one": "古い返答 {{count}} 件",
+      "olderReplies_other": "古い返答 {{count}} 件",
       "decisionMore": "他 {{count}} 件",
       "policyHiddenHint": "AI に渡らない Codex には、「AI から除外」にしたものがあります。量の上限で外れたものもあります。",
       "heading": "コンテキスト"
@@ -2586,6 +2599,7 @@
       "judging": "評価中…",
       "judgeFailed": "AI 評価に失敗しました",
       "judgeNoResult": "AIから有効な評価結果を取得できませんでした。モデル設定を確認して再試行してください。",
+      "judgeNothingToEvaluate": "AI で評価できる候補がありません",
       "acceptAlias": "「{{name}}」の別名として登録",
       "acceptNew": "別名にせず新規エントリとして作成",
       "aliasHint": "「{{name}}」の別名?",
@@ -2932,7 +2946,9 @@
       "ambiguousWarning": "同名または別名が一致する別の Codex 項目が存在します。どの項目を指すか自動判別できないため、既定ではすべてオフにしています。内容を確認のうえ個別に選択してください。",
       "selectAll": "すべて選択",
       "deselectAll": "すべて解除",
-      "rubyExcluded": "（ルビは対象外）",
+      "rubyExcluded": "（名前の一部だけのルビは対象外）",
+      "rubyReading": "ルビの付いた名前のふりがな",
+      "rubyReadingHint": "空にすると、ルビを外して新しい名前だけにします。",
       "selectedCount": "{{selected}} / {{total}} 件を選択中",
       "applyButton": "{{count}} 件を反映",
       "applying": "反映中…",
@@ -3688,6 +3704,7 @@
     },
     "store": {
       "evaluateFailed": "AI評価の取得に失敗しました",
+      "setupsHidden": "この伏線の Setup は「AI から除外」のノートだけにあるため、AI に送りません。AI を使う時は、そのノートの「AI コンテキスト設定」を変えてください。",
       "createSuccess": "伏線として登録しました",
       "updateFailed": "伏線の更新に失敗しました",
       "adoptDone": "採用しました",
@@ -4296,6 +4313,13 @@
       "linearMode": "リニアモード",
       "linearModeUnavailable": "リニアモードは本文タブでのみ使えます"
     },
+    "autoRuby": {
+      "askTitle": "「{{surface}}」のふりがなを登録しますか？",
+      "askOne": "別名の「{{reading}}」を読みとして登録し、ルビを付けます。",
+      "askMany": "読みとして登録し、ルビに使う別名：",
+      "use": "登録する",
+      "decline": "使わない"
+    },
     "contextMenu": {
       "cut": "カット",
       "copy": "コピー",
@@ -4307,6 +4331,10 @@
       "searchSnippet": "スニペットを検索…",
       "noSnippet": "スニペットがありません",
       "setRuby": "ルビを付ける…",
+      "addRuby": "「{{surface}}」にルビを付ける",
+      "addRubyWithReading": "「{{surface}}」にルビを付ける（{{reading}}）",
+      "removeRuby": "「{{surface}}」のルビを外す",
+      "applyReading": "付ける",
       "addToCodex": "コデックスに追加",
       "semanticLink": "既存の Codex エントリにリンク…",
       "registerAsExcludedAlias": "「{{name}}」の除外エイリアスに登録",
@@ -4453,6 +4481,19 @@
       "title": "Synopsis",
       "intentLabel": "狙い（このシーンで達成したいこと）",
       "intentSaveFailed": "狙いの保存に失敗しました",
+      "unsaved": {
+        "quoted": "「{{text}}」",
+        "synopsis": {
+          "choose": "保存できていないあらすじがあります。どちらを使うか選んでください。",
+          "use": "保存できていないあらすじを使う",
+          "keepSaved": "保存済みのあらすじのままにする"
+        },
+        "intent": {
+          "choose": "保存できていない狙いがあります。どちらを使うか選んでください。",
+          "use": "保存できていない狙いを使う",
+          "keepSaved": "保存済みの狙いのままにする"
+        }
+      },
       "intentPlaceholder": "このシーンで読者に届けたいこと・達成したい効果",
       "povLabel": "POV",
       "generateFromBeats": "ビートからSynopsisを生成",
@@ -5405,6 +5446,7 @@
   },
   "externalWrite": {
     "conflictBody": "別の AI セッションまたは MCP がこのコンテンツを変更しました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにこの変更を上書きすることがあります。",
+    "sceneConflictBody": "この場面の本文か未配置ビートが、ほかの場所（別の AI セッション、MCP、ほかの画面）で変更されました。再読み込みすると、本文と未配置ビートの保存していない編集は失われます。編集中の内容を保持すると、保存するときにこの変更を上書きすることがあります。",
     "retiredSaveBody": "前の画面で保存できていなかった変更が、いま保存されました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにその変更を上書きすることがあります。",
     "keepMine": "編集中の内容を保持",
     "reload": "DB から再読み込み",
@@ -5905,6 +5947,7 @@
   "license": {
     "writeBlocked": "ライセンスが有効でないため編集できません（閲覧・検索・エクスポートは引き続き利用できます）",
     "settings": {
+      "betaThanks": "Grimodex のベータテストにご協力いただき、ありがとうございました。",
       "statusLabel": "ライセンス状態",
       "status": {
         "trial": "試用中 — 残り {{days}} 日（使った日だけ数えます）",

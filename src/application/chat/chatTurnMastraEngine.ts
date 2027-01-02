@@ -18,6 +18,8 @@ import {
   type MastraUiToolName,
 } from "@/../electron/shared/mastraUiToolDefinitions";
 import { chatToolAllowed } from "@/../electron/shared/chatFigureTool";
+import { classifyStreamEnd } from "@/../electron/shared/chatStreamEnd";
+import { mastraStartSystemWire } from "./mastraStartSystemWire";
 import {
   isMastraAgentTurnProvider,
   MASTRA_AGENT_WRITE_TOOL_NAMES,
@@ -26,6 +28,12 @@ import {
   type MastraAgentTurnLoopResult,
   type MastraAgentWriteToolName,
 } from "@/../electron/shared/mastraAgentTurnWire";
+import { RESEARCH_SUBAGENT_TOOL } from "@/../electron/shared/researchToolDefinitions";
+import {
+  replaceChatSystem,
+  type ChatSendSources,
+  type ChatSystem,
+} from "@/features/chat/chatSendContext";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { ChatStoreSet, SubscribeChatState } from "./chatStoreActionPorts";
@@ -33,16 +41,19 @@ import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { parseMetadataRecord } from "./chatMessageMetadata";
 import { MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN } from "./mastraAgentTurnProductGate";
+import type { AssistantRowReservation } from "./chatAssistantRowReservation";
 
 const MASTRA_MAIN_TOOL_NAMES = [
   ...M4_READ_TOOL_NAMES,
   ...MASTRA_UI_TOOL_NAMES,
+  RESEARCH_SUBAGENT_TOOL,
   // 書換え一覧には、エディタで採用・却下する本文提案も含む。
   ...(MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN ? MASTRA_AGENT_WRITE_TOOL_NAMES : []),
 ] as const satisfies readonly (
   | M4ReadToolName
   | MastraUiToolName
   | MastraAgentWriteToolName
+  | typeof RESEARCH_SUBAGENT_TOOL
 )[];
 
 export async function loadMastraTurnEngineDependencies() {
@@ -53,6 +64,8 @@ export async function loadMastraTurnEngineDependencies() {
     pendingSceneWrites,
     mastraTurnAuthorityWatcher,
     mastraAgentAiPolicyDamaged,
+    { checkSendExclusions },
+    { AiVisibilityUnconfirmedError },
   ] = await Promise.all([
     import("@/lib/mastraAgentTurn"),
     import("./mastraAgentTurnResponder"),
@@ -60,6 +73,8 @@ export async function loadMastraTurnEngineDependencies() {
     import("@/features/tree/pendingSceneWrites"),
     import("./mastraTurnAuthorityWatcher"),
     import("./mastraAgentAiPolicyDamaged"),
+    import("@/features/ai-context/sendExclusion"),
+    import("@/features/codex/context/codexExclusionCheck"),
   ]);
   return {
     ...mastraAgentTurn,
@@ -68,6 +83,8 @@ export async function loadMastraTurnEngineDependencies() {
     ...pendingSceneWrites,
     ...mastraTurnAuthorityWatcher,
     ...mastraAgentAiPolicyDamaged,
+    checkSendExclusions,
+    AiVisibilityUnconfirmedError,
   };
 }
 
@@ -85,6 +102,7 @@ interface EligibilityInput {
   provider: string | null | undefined;
   apiVariant?: string | null;
   resolvedEndpointId?: string | null;
+  endpointId?: string | null;
   agentOff?: boolean;
   chatSessionId: string | null;
   projectId: string | null;
@@ -126,6 +144,8 @@ export interface MastraTurnExecutionContext {
   assistantMessage: ChatMessage;
   updateAssistant: (patch: Partial<ChatMessage>) => void;
   messages: readonly AgentMessagePayload[];
+  /** 送る文に入れた資料の出所。受付の直前に、除外を保存値で照合する。 */
+  sendSources?: ChatSendSources;
   route: ResolvedChatTurnRoute | null;
   systemCacheSegments:
     | MastraAgentTurnStartRequest["systemCacheSegments"]
@@ -145,6 +165,8 @@ export interface MastraTurnExecutionContext {
   userQuestionRuntime: ChatUserQuestionRuntime;
   dismissNote: string;
   assertAuthority: () => void;
+  /** 出典に使う返答の行（従来の経路の道具の前の段と同じ物）。道具の無い送信では渡さない。 */
+  assistantRow?: Pick<AssistantRowReservation, "before">;
   signal: AbortSignal;
   checkRunningAuthority: () => void;
   subscribeChat: SubscribeChatState;
@@ -154,10 +176,16 @@ export interface MastraTurnExecutionContext {
   isCurrentTurn: () => boolean;
   isAborted: () => boolean;
   isAuthorStopRequested?: () => boolean;
-  onSendAccepted: () => void;
+  /** 照合で文を組み直して送った時は、送った文を渡す。 */
+  onSendAccepted: (rebuilt?: ChatSystem) => void;
   onResponseText: (text: string) => void;
   stream?: import("@/features/chat/chatApi").StreamCallbacks;
   updateContextUsage: (usage: MastraAgentTurnProgressUsage) => void;
+  researchInstructions?: string;
+  researchLimit?: string;
+  recordResearchUsage?: (
+    usage: import("@/../electron/shared/mastraAgentTurnWire").MastraResearchUsage,
+  ) => void;
   cancelBeforeTransport: () => boolean;
   onLegacyFallback: () => void;
   transitionAgentRunning: () => void;
@@ -179,7 +207,7 @@ export type MastraTurnResult =
       response: Readonly<Record<string, unknown>>;
       outputTruncatedForContinuation: boolean;
     }
-  | { kind: "fallback" }
+  | { kind: "fallback"; reason?: "gate-closed" }
   | { kind: "cancelled" };
 
 function shouldUse(input: EligibilityInput): boolean {
@@ -190,7 +218,9 @@ function shouldUse(input: EligibilityInput): boolean {
       input.apiVariant,
       input.agentOff === true,
     ) ||
-    (input.provider === "openai-compatible" && !input.resolvedEndpointId) ||
+    (input.provider === "openai-compatible" &&
+      !input.resolvedEndpointId &&
+      !input.endpointId) ||
     !input.chatSessionId?.trim() ||
     !input.projectId ||
     (input.projectId === "default-project" && !input.projectLoaded) ||
@@ -307,6 +337,10 @@ function toAgentLoopResult(
     outputTruncated:
       typeof response.stopReason === "string" &&
       isTruncatedStopReason(response.stopReason),
+    ...(typeof response.stopReason === "string" &&
+    classifyStreamEnd(response.stopReason) !== "normal"
+      ? { endedEarly: true }
+      : {}),
     stoppedReason: loopResult?.stoppedReason ?? "completed",
   };
 }
@@ -343,6 +377,7 @@ export function createMastraTurnAttempt(
       provider: input.provider,
       apiVariant: input.route?.apiVariant,
       resolvedEndpointId: input.route?.resolvedEndpointId,
+      endpointId: input.route?.endpointId,
       agentOff: input.route?.surface === "chat",
       chatSessionId: input.chatSessionId,
       projectId: input.projectId,
@@ -364,6 +399,9 @@ export function createMastraTurnAttempt(
   let unregisterProgress: (() => void) | null = null;
   let stopWatching: (() => void) | null = null;
   let auditReservation = false;
+  // 調べ役は 1 回ごとに started と finished が 1 組で届く。組の数だけ使用量を記録する。
+  let researchStarts = 0;
+  let researchRecords = 0;
   let startInvoked = false;
   let released = false;
   let admitted = true;
@@ -408,7 +446,7 @@ export function createMastraTurnAttempt(
 
   return {
     preflight,
-    skip: () => dependencies.summaryDeferred(input.projectId),
+    skip: () => !admitted || dependencies.summaryDeferred(input.projectId),
 
     async run(context) {
       if (!admitted) {
@@ -418,10 +456,21 @@ export function createMastraTurnAttempt(
           ? { kind: "cancelled" }
           : { kind: "fallback" };
       }
-      const route = context.route;
+      const { route, assistantRow } = context;
       if (!route)
         throw new Error("Mastra agent turn prerequisites unavailable");
       let shownText = "";
+      let accepted = false;
+      let rowReservation: Promise<unknown> | undefined;
+      const sources = context.sendSources;
+      const omitted = {
+        codex: new Set<string>(),
+        manualOnly: new Set<string>(),
+        notes: new Set<string>(),
+      };
+      const omittedCount = () =>
+        omitted.codex.size + omitted.manualOnly.size + omitted.notes.size;
+      let rebuilt: ChatSystem | undefined;
       const setAssistantContent = (content: string) =>
         context.updateAssistant({ content });
       try {
@@ -456,6 +505,16 @@ export function createMastraTurnAttempt(
                 currentSceneId: context.currentSceneId,
               },
               context.isSessionVisible,
+              assistantRow &&
+                ((tool, toolCallId) => {
+                  const reservation = assistantRow.before(
+                    tool,
+                    toolCallId,
+                    true,
+                  );
+                  rowReservation = reservation.catch(() => undefined);
+                  return reservation;
+                }),
             );
         let unwatchVisibility: (() => void) | undefined;
         let sessionVisible: boolean;
@@ -486,14 +545,44 @@ export function createMastraTurnAttempt(
         unregisterProgress = await dependencies.listenMastraAgentTurnProgress(
           input.turnId,
           (progress) => {
-            if (!context.isCurrentTurn() || context.isAborted()) return;
             const event = progress.event;
+            if (event.kind === "research" && event.phase === "started") {
+              researchStarts += 1;
+            } else if (
+              event.kind === "research" &&
+              event.phase === "finished" &&
+              researchRecords < researchStarts
+            ) {
+              // 記録は表示の判定より前。停止の後や別の会話を表示中でも、組の分だけ残す。
+              researchRecords += 1;
+              context.recordResearchUsage?.(event.usage);
+            }
+            if (!context.isCurrentTurn() || context.isAborted()) return;
+            if (event.kind === "research") {
+              context.set({
+                subAgentProgress:
+                  event.phase === "finished"
+                    ? null
+                    : {
+                        totalCalls: event.totalCalls,
+                        maxCalls: event.maxCalls,
+                        tokensUsed: 0,
+                        tokenBudget: context.tokenBudget,
+                        ...(event.phase === "tool"
+                          ? { currentToolName: event.toolName }
+                          : {}),
+                      },
+              });
+              return;
+            }
             if (event.kind === "stopped") {
               // ask_user の期限切れも Main は停止として通知する。start の決着を待たない。
               unregisterQuestion?.();
               unregisterQuestion = null;
             } else if (event.kind === "send-accepted") {
-              context.onSendAccepted();
+              context.onSendAccepted(rebuilt);
+              accepted = true;
+              if (event.sendIndex === 1 && rebuilt) sources?.announce(omitted);
               // Main の回が存在する初回受理時に、開始待ち中の切替も反映する。
               if (
                 event.sendIndex === 1 &&
@@ -590,6 +679,16 @@ export function createMastraTurnAttempt(
               userQuestionLimitMessage: context.userQuestionLimitMessage,
             },
             fallbackSystem: context.fallbackSystem,
+            ...(context.tools.some(
+              ({ name }) => name === RESEARCH_SUBAGENT_TOOL,
+            )
+              ? {
+                  research: {
+                    instructions: context.researchInstructions ?? "",
+                    limitMessage: context.researchLimit ?? "",
+                  },
+                }
+              : {}),
           },
           tools: context.tools
             .filter(({ name }) =>
@@ -637,21 +736,78 @@ export function createMastraTurnAttempt(
         };
         startInvoked = true;
 
+        let checked = base;
+        let allowSources = () => true;
+        // 監査は Main が持つので、送らずに組み直しても、画面で閉じる要求は無い。
+        const confirmSources = async (sources: ChatSendSources) => {
+          const before = omittedCount();
+          const hidden = omitted.codex.size;
+          const allow = await dependencies
+            .checkSendExclusions(sources, omitted)
+            .catch(() => {
+              throw new dependencies.AiVisibilityUnconfirmedError();
+            });
+          if (omittedCount() === before && omitted.codex.size === hidden) {
+            // 除外以外で公開条件が狭まった時は、組み直さずに止める。
+            if (!allowSources())
+              throw new dependencies.AiVisibilityUnconfirmedError();
+          } else {
+            const system = sources.without(omitted);
+            rebuilt = system;
+            checked = {
+              ...(replaceChatSystem(
+                base,
+                base.messages,
+                system,
+              ) as typeof base),
+              fullyInjectedIds: base.fullyInjectedIds.filter(
+                (id) => !omitted.codex.has(id) && !omitted.manualOnly.has(id),
+              ),
+              // Main は、予算に数える文と先頭の system が同じ時だけ受け付ける。
+              loop: { ...base.loop, fallbackSystem: system.prompt },
+            };
+          }
+          allowSources = allow;
+        };
         let outcome: Awaited<
           ReturnType<typeof dependencies.startMastraAgentTurn>
         >;
         try {
           // 保存や Native の終了は表示側から分からない。未受理の同じ要求だけを再確認する。
+          let sourcesChanged = false;
           for (;;) {
+            if (sources) await confirmSources(sources);
+            const retried = sourcesChanged;
+            sourcesChanged = false;
             // 受付待ちの間にも会話は切り替わる。受理後はこの値との差だけを通知する。
             sessionVisible = context.isSessionVisible();
-            const request = { ...base, sessionVisible };
+            // 後ろの system（前の会話の行）を、提供元ごとの送り方に合わせて組み直す。
+            const wire = mastraStartSystemWire({
+              route: checked.route,
+              messages: checked.messages,
+              systemCacheSegments: checked.systemCacheSegments,
+              systemVolatileTail: checked.systemVolatileTail,
+              fallbackSystem: checked.loop.fallbackSystem,
+            });
+            const request = {
+              ...checked,
+              messages: wire.messages,
+              systemVolatileTail: wire.systemVolatileTail,
+              loop: { ...checked.loop, fallbackSystem: wire.fallbackSystem },
+              sessionVisible,
+            };
             outcome = await dependencies.startMastraAgentTurn(request, () => {
               context.checkRunningAuthority();
               if (context.signal.aborted) return false;
-              dispatched = true;
-              return true;
+              sourcesChanged = !allowSources();
+              dispatched = !sourcesChanged;
+              return dispatched;
             });
+            if (sourcesChanged && !context.signal.aborted) {
+              if (retried)
+                throw new dependencies.AiVisibilityUnconfirmedError();
+              continue;
+            }
             if (
               outcome.kind !== "refused" ||
               shownText ||
@@ -699,8 +855,9 @@ export function createMastraTurnAttempt(
           admitted = false;
           context.onLegacyFallback();
           release();
-          return context.cancelBeforeTransport()
-            ? { kind: "cancelled" }
+          if (context.cancelBeforeTransport()) return { kind: "cancelled" };
+          return outcome.reason === "gate-closed" && !accepted
+            ? { kind: "fallback", reason: outcome.reason }
             : { kind: "fallback" };
         }
         if (outcome.kind === "context-window-exceeded") {
@@ -741,9 +898,7 @@ export function createMastraTurnAttempt(
           result,
           memorySaved: outcome.memorySaved,
           response: outcome.response,
-          // Preserve the existing eligibility for the Continue action.
-          outputTruncatedForContinuation:
-            outcome.response.stopReason === "max_tokens",
+          outputTruncatedForContinuation: result.outputTruncated,
         };
       } catch (error) {
         if (!startInvoked) {
@@ -755,15 +910,15 @@ export function createMastraTurnAttempt(
             ? { kind: "cancelled" }
             : { kind: "fallback" };
         }
-        // Only the author's Stop button keeps the shown text.
-        // Any other failure removes it before the failure is recorded.
+        // 受理後の失敗と作者による停止は、表示した本文を回の確定に渡す。
         if (
           !context.stream &&
           shownText &&
           !(
             context.isCurrentTurn() &&
             context.bindingIsCurrent() &&
-            context.isAuthorStopRequested?.() === true
+            ((accepted && !context.isAborted()) ||
+              context.isAuthorStopRequested?.() === true)
           )
         ) {
           setAssistantContent(context.assistantMessage.content);
@@ -775,6 +930,8 @@ export function createMastraTurnAttempt(
         throw error;
       } finally {
         release();
+        // 停止した回でも、始めた行の用意の結果を見てから保存や後始末へ進む。
+        await rowReservation;
       }
     },
 

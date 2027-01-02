@@ -93,21 +93,17 @@ export declare class Backend {
   plotThreadPlanCreate(payload: any): Promise<string>
   plotThreadPlanUpdate(payload: any): Promise<string>
   plotThreadPlanDelete(payload: any): Promise<string>
+  plotThreadPlanAttach(payload: any): Promise<string>
+  plotThreadPlanDetach(payload: any): Promise<string>
   plotThreadPlanDeleteSnapshot(payload: any): Promise<string>
   plotThreadPlanRestoreSnapshot(payload: any): Promise<string>
   /** workerExit resolves only on actual worker exit, not on cancellation or rejection. */
   preparePostEffectRun(args: { project_id: string; effect_type: string; scope_type: 'scene' | 'folder' | 'project'; scope_target_id?: string | null; model: string; model_override?: string | null; provider_override?: string | null; api_variant_override?: string | null; endpoint_id_override?: string | null; prompt_version: string; input_hash: string; system_prompt: string } & ({ scene_text: string; codex_payload_json: string; persona?: string | null; live?: boolean; scenes?: never } | { scenes: Array<{ scene_id: string; scene_text: string; codex_payload_json: string }>; source_guard?: { kind: 'sqlite_write_clock_v1'; expected_lineage: string; expected_seq: string } | null }), expectedWorkspacePath: string, callerIdentity: { profileId: string; callerId: string; sessionId: string; callerEpoch: number; senderId: number; workspaceId: string | null }, settings: { provider: string; model: string; ollamaEndpoint: string; [setting: string]: unknown }, workerExit: Promise<'exited'>): Promise<{ runId: string; fromCache: true } | { runId: string; fromCache: false; owner: string; route: PostEffectDispatchRoute; scenes: PostEffectScenePlan[] }>
-  /** Consume requires a distinct receipt of actual transport completion/close. */
-  confirmPostEffectSceneDispatch(owner: string, key: PostEffectSceneKey, envelope: { route: PostEffectDispatchRoute; materialRef: string; bodyUtf8: string } | null, caller: Parameters<Backend['preparePostEffectRun']>[2], ...action: [step: { kind: 'issue' }] | [step: { kind: 'consume'; authorization: string }, transportClose: Promise<'closed'>]): Promise<{ kind: 'authorized'; authorization: string } | { kind: 'dispatch_now' } | { kind: 'refresh'; plan: PostEffectScenePlan } | { kind: 'empty' }>
-  recordPostEffectDispatchResult(owner: string, key: PostEffectSceneKey, authorization: string, outcome: { kind: 'success'; rawResponse: string; detectedModel: string } | { kind: 'failure'; message: string }): Promise<{ responseAudited: boolean }>
+  sendPostEffectScene(owner: string, key: PostEffectSceneKey, request: { messages: [{ role: 'system'; content: string }, { role: 'user'; content: string }]; callerIdentity: Parameters<Backend['preparePostEffectRun']>[2]; provider?: string; model?: string; endpointId?: string; apiVariant?: string; requestMaxOutputTokens?: number } | null, caller: Parameters<Backend['preparePostEffectRun']>[2], apiKey: string | null, apiKeyError: string | null): Promise<{ kind: 'empty' } | { kind: 'sent'; rawResponse: string; response: { blocks: Array<{ type: 'text'; content: string } | { type: 'thinking'; content: string; signature?: string; summary?: string } | { type: 'tool_use'; id: string; name: string; input: unknown }>; stopReason: string; inputTokens: number | null; outputTokens: number | null; cacheReadTokens?: number; cacheWriteTokens?: number; citations: Array<{ url: string; title: string; citedText: string; snippet?: string; publishedDate?: string }>; cost: number | null } }>
   recordPostEffectFailure(owner: string, key: PostEffectSceneKey | null, phase: 'assemble' | 'parse' | 'save' | 'worker', message: string): Promise<void>
   savePostEffectDispatchSceneResult(owner: string, key: PostEffectSceneKey, parsed: { effectType: 'review' | 'intent_drift' | 'timeline_consistency'; live: false; data: { findings: Record<string, unknown>[] } } | { effectType: 'pseudo_comment'; live: boolean; data: { comments: Record<string, unknown>[] } } | { effectType: 'typo_detection'; live: false; data: { issues: Record<string, unknown>[] } } | { effectType: 'consistency'; live: false; data: { violations: Record<string, unknown>[] } } | { effectType: 'intra_scene_consistency'; live: false; data: { pairs: Record<string, unknown>[] } } | { effectType: 'impact_review'; live: false; data: { judgments: Record<string, unknown>[] } } | { effectType: 'meta_structure'; live: false; data: { lenses: Record<string, unknown>[] } }): Promise<SavedPostEffectScene>
   finishPostEffectRun(owner: string, abnormal?: { message: string } | null): Promise<{ status: 'completed' | 'failed' | 'cancelled'; annotationCount: number; summary: string | null }>
   requestPostEffectRunAbort(runId: string, projectId: string, caller: Parameters<Backend['preparePostEffectRun']>[2]): Promise<{ changed: boolean }>
-  savePostEffectSceneResult(owner: string, sceneKey: string, parsed: any): Promise<SavedPostEffectScene>
-  finishPostEffectFailure(owner: string, sceneKey: string | undefined | null, kind: string, message: string): Promise<void>
-  appendPostEffectSceneAudit(owner: string, sceneKey: string, responseText: string, detectedModel?: string | undefined | null, failureText?: string | undefined | null): Promise<void>
-  sendPostEffectRequest(owner: string, sceneKey: string, args: any, settings: any, apiKey: string): Promise<string>
   /**
    * `app_data_dir` は Electron main の `app.getPath("userData")` を明示注入
    * (§4.2 / §6.8 — Phase 2 は `GrimodexElectronDev` 名で動かし、Tauri の
@@ -198,15 +194,13 @@ export declare class Backend {
    */
   readLegacyApiKeysForMigration(): Promise<string>
   /**
-   * Main/CI-only build gate. Packaging verifies both release-only features
+   * Main/CI-only build gate. Packaging verifies the release feature set
+   * (`legacy-keyring-migration` on, `licensing` and the eval features off)
    * before electron-builder runs; this method is not registered in renderer
    * IPC and contains no user data.
    */
   getNativeBuildCapabilities(): Promise<string>
-  /**
-   * 常時exportするライセンス状態IPC。feature無効buildでは共有crateが
-   * exact disabled DTOを返し、license.jsonには一切触れない。
-   */
+  /** 認証無効時も、お礼の表示用に端末の認証記録の有無だけを読み取る。 */
   getLicenseState(): Promise<string>
   /** Polar activate → atomic license.json更新。HTTP await中にfile lockは保持しない。 */
   activateLicense(key: string): Promise<string>

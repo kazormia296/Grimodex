@@ -7,7 +7,8 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
-use grimodex_core::summary_document::{is_summary_document, summary_for_ai};
+use grimodex_core::summary_document::{is_summary_document, summary_for_ai, summary_plain};
+use grimodex_db::foreshadow::FORESHADOW_VISIBLE_TO_AI;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -845,102 +846,69 @@ fn keep_ordinary_snippet(query: &str, title: &str, raw: &str, tags: &[String]) -
         })
 }
 
-/// 作品の検索が一度に読む候補の数と、一回の検索で読む候補の上限。
-const CODEX_SEARCH_PAGE: i64 = 200;
+/// 作品の検索が、一回の検索で読む候補の上限。
 const CODEX_SEARCH_SCAN_CAP: i64 = 5_000;
-
-/// 索引か LIKE で取った作品の候補。`field_hit` は名前・別名・概要・タグで当たったことを表す。
-struct CodexCandidate {
-    id: String,
-    name: String,
-    summary: String,
-    content: String,
-    field_hit: bool,
-}
 
 const CODEX_LIKE_FIELD_HIT: &str =
     "(e.name LIKE ?2 OR e.aliases LIKE ?2 OR grimodex_summary_plain(e.summary) LIKE ?2
      OR EXISTS (SELECT 1 FROM codex_entry_tags et JOIN codex_tags t ON t.id = et.tag_id
                  WHERE et.entry_id = e.id AND t.project_id = e.project_id AND t.name LIKE ?2))";
 
-fn read_codex_like_page(
+/// 候補の rowid だけを、読む順に `rows` 件まで取る。本文を運ばず、並べ替えを軽くする。
+fn read_codex_candidates(
     conn: &Connection,
     project_id: &str,
     like_pattern: &str,
-    offset: i64,
-    rows: i64,
-) -> Result<Vec<CodexCandidate>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT e.id, e.name, COALESCE(e.summary, ''), COALESCE(e.content, ''),
-                CASE WHEN {CODEX_LIKE_FIELD_HIT} THEN 1 ELSE 0 END
-         FROM codex_entries e
-         WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}
-           AND ({CODEX_LIKE_FIELD_HIT} OR e.content LIKE ?2)
-         ORDER BY e.rowid LIMIT ?3 OFFSET ?4"
-    ))?;
-    let rows = stmt.query_map(
-        params![project_id, like_pattern, rows, offset],
-        |row| {
-            Ok(CodexCandidate {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                summary: row.get(2)?,
-                content: row.get(3)?,
-                field_hit: row.get::<_, i64>(4)? != 0,
-            })
-        },
-    )?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .context("search codex candidates (like)")
-}
-
-fn read_codex_fts_page(
-    conn: &Connection,
-    project_id: &str,
     match_expr: &str,
-    patterns: &[String],
-    offset: i64,
+    use_like: bool,
     rows: i64,
-) -> Result<Vec<CodexCandidate>> {
+) -> Result<Vec<i64>> {
+    if use_like {
+        // SQL で rowid の順に並べると、ほかの作品も含む表の全体を走査する計画になり得る。
+        let mut stmt = conn.prepare(&format!(
+            "SELECT e.rowid FROM codex_entries e
+             WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+               AND ({CODEX_LIKE_FIELD_HIT} OR e.content LIKE ?2)"
+        ))?;
+        let mut candidates = stmt
+            .query_map(params![project_id, like_pattern], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("search codex candidates (like)")?;
+        candidates.sort_unstable();
+        candidates.truncate(rows as usize);
+        return Ok(candidates);
+    }
     let mut stmt = conn.prepare(&format!(
-        "SELECT e.id, e.name, COALESCE(e.summary, ''), COALESCE(e.content, ''),
-                COALESCE(e.aliases, ''), COALESCE(grimodex_summary_plain(e.summary), ''),
-                COALESCE(e.tags_cache, '')
+        "SELECT e.rowid
          FROM codex_fts
          JOIN codex_entries e ON e.id = codex_fts.entry_id
          WHERE codex_fts MATCH ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
-         ORDER BY rank, e.rowid LIMIT ?3 OFFSET ?4"
+         ORDER BY rank, e.rowid LIMIT ?3"
     ))?;
-    let rows = stmt.query_map(
-        params![match_expr, project_id, rows, offset],
-        |row| {
-            let name: String = row.get(1)?;
-            let aliases: String = row.get(4)?;
-            let summary_plain: String = row.get(5)?;
-            let tags: String = row.get(6)?;
-            // 索引は Unicode の大小を畳むので、比べる時も小文字に揃える。タグは名前だけを見る。
-            let mut fields = vec![
-                name.to_lowercase(),
-                aliases.to_lowercase(),
-                summary_plain.to_lowercase(),
-            ];
-            fields.extend(codex_tag_names(&tags).iter().map(|t| t.to_lowercase()));
-            let field_hit = patterns.iter().any(|p| {
-                fields
-                    .iter()
-                    .any(|f| snippet_like_contains(f.as_str(), p.as_str()))
-            });
-            Ok(CodexCandidate {
-                id: row.get(0)?,
-                name,
-                summary: row.get(2)?,
-                content: row.get(3)?,
-                field_hit,
-            })
-        },
-    )?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
+    let candidates = stmt.query_map(params![match_expr, project_id, rows], |row| row.get(0))?;
+    candidates
+        .collect::<rusqlite::Result<Vec<_>>>()
         .context("search codex candidates")
+}
+
+/// 索引の経路の候補が、名前・別名・概要・タグのどれかで当たったか。
+fn codex_index_field_hit(row: &rusqlite::Row<'_>, patterns: &[String]) -> rusqlite::Result<bool> {
+    let name: String = row.get(1)?;
+    let summary: String = row.get(2)?;
+    let aliases: String = row.get(4)?;
+    let tags: String = row.get(5)?;
+    // 索引は Unicode の大小を畳むので、比べる時も小文字に揃える。タグは名前だけを見る。
+    let mut fields = vec![
+        name.to_lowercase(),
+        aliases.to_lowercase(),
+        summary_plain(&summary).to_lowercase(),
+    ];
+    fields.extend(codex_tag_names(&tags).iter().map(|t| t.to_lowercase()));
+    Ok(patterns.iter().any(|p| {
+        fields
+            .iter()
+            .any(|f| snippet_like_contains(f.as_str(), p.as_str()))
+    }))
 }
 
 /// タグの保存の形（[{"name": …, "color": …}]）から名前だけを取る。読めない形は文字列のまま返す。
@@ -967,20 +935,8 @@ fn codex_visible_text(content: &str) -> String {
     }
 }
 
-/// 作品の候補を読む区切り（一回に読む行）と、全体で読む上限。
-#[derive(Clone, Copy)]
-struct CodexScan {
-    page: i64,
-    cap: i64,
-}
-
-const CODEX_SCAN: CodexScan = CodexScan {
-    page: CODEX_SEARCH_PAGE,
-    cap: CODEX_SEARCH_SCAN_CAP,
-};
-
-/// 候補を区切って読み進め、名前・別名・概要・タグで当たった物と、
-/// AI が読む本文で当たった物だけを残す。保存の形式の語（キーや属性）だけで当たった物は外す。
+/// 候補を順に読み、名前・別名・概要・タグで当たった物と、AI が読む本文で当たった物だけを残す。
+/// 保存の形式の語（キーや属性）だけで当たった物は外す。
 /// 上限で読み切れず、続きの候補が残った時だけ、英語の知らせ（1 文）を返す。
 fn search_codex_hits(
     conn: &Connection,
@@ -989,7 +945,7 @@ fn search_codex_hits(
     match_expr: &str,
     use_like: bool,
     limit: i64,
-    scan: CodexScan,
+    cap: i64,
 ) -> Result<(Vec<SearchResult>, Option<String>)> {
     if limit <= 0 {
         return Ok((Vec::new(), None));
@@ -1004,68 +960,79 @@ fn search_codex_hits(
             .collect()
     };
     let like_pattern = format!("%{query}%");
+    // 続きの有無を見る 1 件まで取る。
+    let candidates = read_codex_candidates(
+        conn,
+        project_id,
+        &like_pattern,
+        match_expr,
+        use_like,
+        cap + 1,
+    )?;
+    // 名前・別名・概要・タグの当たりは、LIKE では SQL で、索引では読んだ列で見る。どちらも読んだ項目だけ。
+    let like_field_hit = if use_like { CODEX_LIKE_FIELD_HIT } else { "0" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.id, e.name, COALESCE(e.summary, ''), COALESCE(e.content, ''),
+                COALESCE(e.aliases, ''), COALESCE(e.tags_cache, ''),
+                CASE WHEN {like_field_hit} THEN 1 ELSE 0 END
+         FROM codex_entries e WHERE e.rowid = ?1"
+    ))?;
+    if use_like {
+        // 1 回だけ束ねる。LIKE の語を束ね直すと、SQLite が 1 件ごとに文を準備し直す。
+        stmt.raw_bind_parameter(2, &like_pattern)?;
+    }
     let mut results = Vec::new();
-    let mut offset = 0i64;
-    loop {
-        let page = if use_like {
-            read_codex_like_page(conn, project_id, &like_pattern, offset, scan.page)?
-        } else {
-            read_codex_fts_page(conn, project_id, match_expr, &patterns, offset, scan.page)?
-        };
-        let read = page.len() as i64;
-        for row in page {
-            let keep = row.field_hit || {
-                let visible = codex_visible_text(&row.content);
-                let visible = if use_like {
-                    visible
-                } else {
-                    visible.to_lowercase()
-                };
-                patterns
-                    .iter()
-                    .any(|p| snippet_like_contains(&visible, p.as_str()))
-            };
-            if keep {
-                let summary = summary_for_ai(Some(&row.summary));
-                results.push(SearchResult {
-                    source_type: "codex".to_string(),
-                    id: row.id,
-                    title: row.name,
-                    excerpt: summary.text.unwrap_or_default(),
-                    summary_unreadable: summary.unreadable,
-                });
-                if results.len() as i64 >= limit {
-                    return Ok((results, None));
-                }
-            }
-        }
-        offset += read;
-        if read < scan.page {
-            return Ok((results, None));
-        }
-        if offset >= scan.cap {
-            // 上限まで読んだ。続きの候補が無ければ（ちょうど上限の件数）知らせない。
-            let more = if use_like {
-                read_codex_like_page(conn, project_id, &like_pattern, offset, 1)?
-            } else {
-                read_codex_fts_page(conn, project_id, match_expr, &patterns, offset, 1)?
-            };
-            if more.is_empty() {
-                return Ok((results, None));
-            }
+    for (read, rowid) in candidates.into_iter().enumerate() {
+        if read as i64 >= cap {
+            // 上限まで読み、続きの候補がある。ちょうど上限の件数なら、ここには来ない。
             let returned = results.len();
             tracing::warn!(
-                scanned = offset,
+                scanned = read,
                 returned,
                 "codex search reached the scan cap; results may be incomplete"
             );
             let notice = format!(
-                "Search stopped at the scan limit after reading {offset} codex entries and returned {returned} codex match(es); \
+                "Search stopped at the scan limit after reading {read} codex entries and returned {returned} codex match(es); \
                  later matches may be missing, so retry with one longer, more distinctive word."
             );
             return Ok((results, Some(notice)));
         }
+        stmt.raw_bind_parameter(1, rowid)?;
+        let mut rows = stmt.raw_query();
+        let row = rows.next()?.context("read a codex candidate")?;
+        let content: String = row.get(3)?;
+        let field_hit = if use_like {
+            row.get(6)?
+        } else {
+            codex_index_field_hit(row, &patterns)?
+        };
+        let keep = field_hit || {
+            let visible = codex_visible_text(&content);
+            let visible = if use_like {
+                visible
+            } else {
+                visible.to_lowercase()
+            };
+            patterns
+                .iter()
+                .any(|p| snippet_like_contains(&visible, p.as_str()))
+        };
+        if keep {
+            let summary: String = row.get(2)?;
+            let summary = summary_for_ai(Some(&summary));
+            results.push(SearchResult {
+                source_type: "codex".to_string(),
+                id: row.get(0)?,
+                title: row.get(1)?,
+                excerpt: summary.text.unwrap_or_default(),
+                summary_unreadable: summary.unreadable,
+            });
+            if results.len() as i64 >= limit {
+                return Ok((results, None));
+            }
+        }
     }
+    Ok((results, None))
 }
 
 /// 検索の結果と、作品の検索が上限で打ち切った時だけの知らせ。
@@ -1076,7 +1043,7 @@ pub fn search_fts_with_notice(
     scope: &str,
     limit: u32,
 ) -> Result<(Vec<SearchResult>, Option<String>)> {
-    search_fts_scan(conn, project_id, query, scope, limit, CODEX_SCAN)
+    search_fts_scan(conn, project_id, query, scope, limit, CODEX_SEARCH_SCAN_CAP)
 }
 
 /// 作品の読み進めの上限を呼び手が決める版（小さい上限の試験に使う）。
@@ -1086,10 +1053,18 @@ fn search_fts_scan(
     query: &str,
     scope: &str,
     limit: u32,
-    scan: CodexScan,
+    codex_cap: i64,
 ) -> Result<(Vec<SearchResult>, Option<String>)> {
     let mut notice = None;
-    let results = search_fts_inner(conn, project_id, query, scope, limit, &mut notice, scan)?;
+    let results = search_fts_inner(
+        conn,
+        project_id,
+        query,
+        scope,
+        limit,
+        &mut notice,
+        codex_cap,
+    )?;
     Ok((results, notice))
 }
 
@@ -1111,7 +1086,7 @@ fn search_fts_inner(
     scope: &str,
     limit: u32,
     notice: &mut Option<String>,
-    scan: CodexScan,
+    codex_cap: i64,
 ) -> Result<Vec<SearchResult>> {
     grimodex_db::fts::register_summary_plain(conn)?;
     let mut results: Vec<SearchResult> = Vec::new();
@@ -1169,7 +1144,7 @@ fn search_fts_inner(
     }
 
     if scope == "all" || scope == "codex" {
-        // Read the dirty check and every candidate page in one snapshot, even across processes.
+        // Read the dirty check, the candidate order, and every body in one snapshot, even across processes.
         let snapshot = if conn.is_autocommit() {
             Some(rusqlite::Transaction::new_unchecked(
                 conn,
@@ -1188,7 +1163,7 @@ fn search_fts_inner(
             &match_expr,
             codex_use_like,
             lim,
-            scan,
+            codex_cap,
         )?;
         results.extend(hits);
         if codex_notice.is_some() {
@@ -1771,6 +1746,7 @@ pub struct CodexTagSummary {
 }
 
 /// Mirrors `toolExecutors.ts` `listCodexTags`.
+/// 付いている項目が全部 AI から見えないタグは、名前も返さない。未使用のタグは返す。
 pub fn list_codex_tags(
     conn: &Connection,
     project_id: &str,
@@ -1784,6 +1760,7 @@ pub fn list_codex_tags(
          LEFT JOIN codex_entries e ON e.id = cet.entry_id AND {CODEX_VISIBLE_WITHOUT_SCENE}
          WHERE ct.project_id = ?1 AND (?2 IS NULL OR ct.type_filter IS NULL OR ct.type_filter LIKE ?2)
          GROUP BY ct.id
+         HAVING COUNT(cet.entry_id) = 0 OR COUNT(e.id) > 0
          ORDER BY usage_count DESC"
     ))?;
     let rows = stmt.query_map(params![project_id, filter_pattern], |row| {
@@ -2292,11 +2269,12 @@ pub fn list_open_foreshadows(
     project_id: &str,
     include_settled: bool,
 ) -> Result<Vec<OpenForeshadowSummary>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, title, intent, load_bearing, payoff_confirmed, abandoned, updated_at, version
-         FROM foreshadows
-         WHERE project_id = ?1 AND abandoned = 0 AND (payoff_confirmed = 0 OR ?2 = 1)",
-    )?;
+         FROM foreshadows f
+         WHERE project_id = ?1 AND abandoned = 0 AND (payoff_confirmed = 0 OR ?2 = 1)
+           AND {FORESHADOW_VISIBLE_TO_AI}"
+    ))?;
     let rows: Vec<OpenForeshadowRow> = stmt
         .query_map(params![project_id, include_settled], |row| {
             Ok((
@@ -2459,8 +2437,10 @@ pub fn get_foreshadow_detail(
     foreshadow_id: &str,
 ) -> Result<Option<ForeshadowDetail>> {
     let row = conn.query_row(
-        "SELECT id, title, intent, notes, load_bearing, payoff_confirmed, abandoned, payoff_scene_id, version
-         FROM foreshadows WHERE id = ?1 AND project_id = ?2",
+        &format!(
+            "SELECT id, title, intent, notes, load_bearing, payoff_confirmed, abandoned, payoff_scene_id, version
+             FROM foreshadows f WHERE id = ?1 AND project_id = ?2 AND {FORESHADOW_VISIBLE_TO_AI}"
+        ),
         params![foreshadow_id, project_id],
         |row| {
             Ok((
@@ -6219,12 +6199,15 @@ pub(crate) mod tests {
                 ('shared', 'p1', 'shared', NULL),
                 ('location', 'p1', 'location', 'location'),
                 ('hidden-only', 'p1', 'hidden-only', 'character'),
+                ('all-hidden', 'p1', 'all-hidden', 'character'),
                 ('unused', 'p1', 'unused', NULL);
              INSERT INTO codex_entry_tags (entry_id, tag_id)
                 SELECT id, 'shared' FROM codex_entries;
              INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES
                 ('no-phase', 'location'),
                 ('hidden-base', 'hidden-only'),
+                ('hidden-base', 'all-hidden'),
+                ('unknown-base', 'all-hidden'),
                 ('hidden-phase', 'hidden-only'),
                 ('unknown-phase', 'hidden-only'),
                 ('unknown-base', 'hidden-only');",
@@ -6270,6 +6253,15 @@ pub(crate) mod tests {
             }
             assert_eq!(counts, expected, "type_filter = {type_filter:?}");
         }
+        let result = crate::tools::codex::search_codex_by_tags(
+            &server,
+            crate::tools::codex::SearchCodexByTagsParams {
+                tags: vec!["all-hidden".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.content[0].as_text().unwrap().text, "[]");
     }
 
     #[tokio::test]
@@ -7932,10 +7924,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         grimodex_db::fts::register_summary_plain(&conn).unwrap();
-        let scan = |cap| CodexScan { page: 1, cap };
-        let run = |cap| {
-            search_codex_hits(&conn, "p1", "studies", "", true, 10, scan(cap)).unwrap()
-        };
+        let run = |cap| search_codex_hits(&conn, "p1", "studies", "", true, 10, cap).unwrap();
         let (hits, notice) = run(2);
         assert_eq!(hits.len(), 2);
         let notice = notice.expect("a candidate remains past the cap");
@@ -7974,7 +7963,7 @@ pub(crate) mod tests {
                 &to_fts_match("studies"),
                 false,
                 10,
-                CodexScan { page: 1, cap },
+                cap,
             )
             .unwrap()
         };
@@ -8000,13 +7989,237 @@ pub(crate) mod tests {
         )
         .unwrap();
         grimodex_db::fts::register_summary_plain(&conn).unwrap();
-        let scan = CodexScan { page: 1, cap: 2 };
-        let (hits, notice) = search_fts_scan(&conn, "p1", "studies", "codex", 2, scan).unwrap();
+        let (hits, notice) = search_fts_scan(&conn, "p1", "studies", "codex", 2, 2).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(notice.is_none(), "the limit was met before the cap");
-        let (hits, notice) = search_fts_scan(&conn, "p1", "studies", "codex", 10, scan).unwrap();
+        let (hits, notice) = search_fts_scan(&conn, "p1", "studies", "codex", 10, 2).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(notice.unwrap().contains("returned 2 codex match(es)"));
+    }
+
+    /// 製品にある名前の索引。簡易の表には無いので、読む順と計画を見る試験で足す。
+    const CODEX_NAME_INDEX: &str =
+        "CREATE INDEX idx_codex_name ON codex_entries(project_id, name);";
+
+    #[test]
+    fn codex_short_word_search_examines_fields_once_and_only_where_needed() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Synthetic");
+        conn.execute_batch(CODEX_NAME_INDEX).unwrap();
+        let body = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"AI"}]}]}"#;
+        for n in 1..=450 {
+            conn.execute(
+                "INSERT INTO codex_entries(rowid, id, project_id, name, content) VALUES(?1, ?2, 'p1', ?2, ?3)",
+                params![n, format!("e{:03}", 450 - n), body],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO codex_entries(id, project_id, name, summary) VALUES('miss', 'p1', 'x', 'miss')",
+            [],
+        )
+        .unwrap();
+        // 名前などを調べた回数を、概要の平文化の呼び出しで数える：[本文で当たる項目, 当たらない項目]。
+        let calls = std::sync::Arc::new([AtomicI64::new(0), AtomicI64::new(0)]);
+        let counter = calls.clone();
+        conn.create_scalar_function(
+            "grimodex_summary_plain",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |ctx| {
+                let miss = ctx.get::<Option<String>>(0)?.is_some();
+                counter[usize::from(miss)].fetch_add(1, Ordering::Relaxed);
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+        let search = |limit| {
+            let (hits, _) = search_codex_hits(&conn, "p1", "AI", "", true, limit, 1_000).unwrap();
+            let [hit, miss] = [0, 1].map(|n| calls[n].swap(0, Ordering::Relaxed));
+            (hits.len(), hit, miss)
+        };
+        // 足りた所で止まる：本文で当たる項目は、読んだ 1 件だけを調べる。
+        assert_eq!(search(1), (1, 1, 1));
+        // 候補が多くても、当たらない項目を調べ直さない。
+        assert_eq!(search(i64::MAX), (450, 450, 1));
+    }
+
+    #[test]
+    fn codex_search_returns_every_id_in_order_up_to_the_cap() {
+        let boundaries = [200, 201, 5_000, 5_001];
+        for (use_like, query) in [(true, "AI"), (false, "studies")] {
+            for candidates in boundaries {
+                let conn = make_simple_db();
+                insert_project(&conn, "p1", "Synthetic");
+                insert_project(&conn, "p2", "Other");
+                grimodex_db::fts::register_summary_plain(&conn).unwrap();
+                let tx = conn.unchecked_transaction().unwrap();
+                tx.execute_batch(CODEX_NAME_INDEX).unwrap();
+                let mut expected = Vec::new();
+                let add = |rowid: i64, project: &str, name: &str, content: &str, mode: &str| {
+                    // id と名前の文字順は rowid の逆にし、並びの取り違えを見分ける。
+                    let id = format!("{:06}", 100_000 - rowid);
+                    let name = format!("{name} {id}");
+                    tx.prepare_cached(
+                        "INSERT INTO codex_entries(rowid, id, project_id, name, content, context_mode)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    )
+                    .unwrap()
+                    .execute(params![rowid, id, project, name, content, mode])
+                    .unwrap();
+                    id
+                };
+                for n in 1..=candidates {
+                    let rowid = n * 10;
+                    // 候補にならない項目（非表示、別の作品）を、件数の境目に挟む。
+                    if boundaries.contains(&n) {
+                        add(rowid - 2, "p1", "AI studies", "{}", "hidden");
+                        add(rowid - 1, "p2", "AI studies", "{}", "mentioned");
+                    }
+                    // 短い語では、境目の候補が保存の形式の語だけで当たり、本文の判定で外れる。
+                    if use_like && n == 200 {
+                        let structure_only = r#"{"type":"doc","AI":1,"content":[]}"#;
+                        add(rowid, "p1", "x", structure_only, "mentioned");
+                        continue;
+                    }
+                    let id = add(rowid, "p1", "AI studies", "{}", "mentioned");
+                    if n <= 5_000 {
+                        expected.push(id);
+                    }
+                }
+                // 最後の候補の後ろに、当たらない項目を置く。これだけでは「続きがある」にならない。
+                add((candidates + 1) * 10, "p1", "unrelated", "{}", "mentioned");
+                tx.commit().unwrap();
+                conn.execute_batch(
+                    "CREATE VIRTUAL TABLE codex_fts USING fts5(
+                         name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='trigram'
+                     );
+                     INSERT INTO codex_fts(name, aliases, summary, tags_cache, content, entry_id)
+                     SELECT name, aliases, summary, tags_cache, content, id FROM codex_entries ORDER BY rowid;",
+                )
+                .unwrap();
+                let match_expr = to_fts_match(query);
+                let (hits, notice) = search_codex_hits(
+                    &conn,
+                    "p1",
+                    query,
+                    &match_expr,
+                    use_like,
+                    i64::MAX,
+                    CODEX_SEARCH_SCAN_CAP,
+                )
+                .unwrap();
+                let ids: Vec<String> = hits.into_iter().map(|hit| hit.id).collect();
+                assert!(
+                    ids == expected,
+                    "{query}, {candidates} candidates: {} ids",
+                    ids.len()
+                );
+                assert_eq!(
+                    notice.is_some(),
+                    candidates > 5_000,
+                    "{query}, {candidates}"
+                );
+                if let Some(notice) = notice {
+                    let counts =
+                        format!("reading 5000 codex entries and returned {}", expected.len());
+                    assert!(notice.contains(&counts), "{notice}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_index_search_orders_by_rank_before_rowid() {
+        let conn = make_simple_db();
+        conn.execute_batch(grimodex_core::workspace_schema::CODEX_FTS_V55_DDL)
+            .unwrap();
+        insert_project(&conn, "p1", "Synthetic");
+        grimodex_db::fts::register_summary_plain(&conn).unwrap();
+        let long_name = format!("studies {}", "unrelated words ".repeat(50));
+        insert_codex_entry(&conn, "weak", "p1", &long_name, "character");
+        insert_codex_entry(&conn, "strong", "p1", "studies", "character");
+        grimodex_db::codex_fts::flush_codex_fts_dirty(&conn).unwrap();
+        let hits = search_fts(&conn, "p1", "studies", "codex", 10).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        assert_eq!(ids, ["strong", "weak"]);
+    }
+
+    #[test]
+    fn codex_search_reads_order_and_bodies_from_one_snapshot() {
+        assert_codex_search_reads_one_snapshot("studies");
+        assert_codex_search_reads_one_snapshot("AI");
+    }
+
+    fn assert_codex_search_reads_one_snapshot(query: &str) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let path = std::env::temp_dir().join(format!("mcp-codex-{}.db", uuid::Uuid::new_v4()));
+        let seed = make_simple_db();
+        seed.execute_batch(grimodex_core::workspace_schema::CODEX_FTS_V55_DDL)
+            .unwrap();
+        insert_project(&seed, "p1", "Synthetic");
+        insert_codex_entry(&seed, "a", "p1", "AI studies", "character");
+        insert_codex_entry(&seed, "b", "p1", "AI studies", "character");
+        grimodex_db::codex_fts::flush_codex_fts_dirty(&seed).unwrap();
+        seed.backup(
+            rusqlite::MAIN_DB,
+            &path,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
+        .unwrap();
+        let mut reader = open_db(&path).unwrap();
+        grimodex_db::fts::register_summary_plain(&reader).unwrap();
+        let titles = |conn: &Connection| -> Vec<(String, String)> {
+            search_fts(conn, "p1", query, "codex", 10)
+                .unwrap()
+                .into_iter()
+                .map(|hit| (hit.id, hit.title))
+                .collect()
+        };
+        let before = titles(&reader);
+        assert_eq!(before.len(), 2);
+
+        // 呼び手が取引の中にいても読め、その取引を閉じない。
+        let tx = reader.unchecked_transaction().unwrap();
+        assert_eq!(titles(&tx), before);
+        assert!(!tx.is_autocommit());
+        tx.commit().unwrap();
+
+        // 読む順を取り終え、項目を読む SELECT（tags_cache を読む唯一の文）を準備する時に、別の接続が書き込む。
+        let writer_path = path.clone();
+        reader
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "codex_entries",
+                    column_name: "tags_cache",
+                } = ctx.action
+                {
+                    Connection::open(&writer_path)
+                        .unwrap()
+                        .execute_batch(
+                            "BEGIN;
+                             UPDATE codex_entries SET name = 'after' WHERE id = 'a';
+                             DELETE FROM codex_entries WHERE id = 'b';
+                             COMMIT;",
+                        )
+                        .unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        let during = titles(&reader);
+        reader
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        let after = titles(&reader);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(during, before, "{query}");
+        assert!(after.is_empty(), "the concurrent write must have landed");
     }
 
     #[test]
@@ -8381,5 +8594,6 @@ pub(crate) mod tests {
 
     // lane E2-c（DR-ARC-2）：archived の場面・folder を読み系 tool から外す試験群。
     pub(crate) mod archived_reads;
+    mod foreshadow_ai_visibility;
     pub(crate) mod phase_hidden_fixture;
 }

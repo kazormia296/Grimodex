@@ -2,32 +2,16 @@ import {
   defaultEventCreatePrecision,
   validEventCreateDates,
 } from "../shared/chronicleEventDate.js";
+import {
+  EVENT_GRANULARITY_VALUES,
+  EVENT_KIND_VALUES,
+  EVENT_PRECISION_VALUES,
+} from "../shared/chronicleEventValues.js";
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
 import { isRecord, MODEL_TOOL_INPUT_SPECS } from "./agentToolInputDigest.js";
 import { runNativeRead, type MainReadHooks } from "./mastraRead/nativeCall.js";
-
-// schema の module を読むと drizzle-orm と temporal-polyfill が main の起動時に載るので、
-// 列挙の値だけを写す。元の定義との一致は agentApprovalEventPreview.test.ts が確かめる。
-export const AGENT_APPROVAL_EVENT_KINDS = [
-  "generic",
-  "birth",
-  "death",
-] as const;
-export const AGENT_APPROVAL_EVENT_PRECISIONS = [
-  "exact",
-  "approx",
-  "unknown",
-] as const;
-export const AGENT_APPROVAL_EVENT_GRANULARITIES = [
-  "none",
-  "season",
-  "year",
-  "month",
-  "day",
-  "time",
-] as const;
 
 type EventTool = "create_event" | "update_event" | "set_event_participants";
 
@@ -64,18 +48,16 @@ function validField(tool: EventTool, key: string, value: unknown): boolean {
         (tool === "create_event" && value === null) || Number.isFinite(value)
       );
     case "kind":
-      return AGENT_APPROVAL_EVENT_KINDS.some((kind) => kind === value);
+      return EVENT_KIND_VALUES.some((kind) => kind === value);
     case "precision":
-      return AGENT_APPROVAL_EVENT_PRECISIONS.some(
-        (precision) => precision === value,
-      );
+      return EVENT_PRECISION_VALUES.some((precision) => precision === value);
     case "startGranularity":
       return (
         (tool === "create_event" || value !== "none") &&
-        AGENT_APPROVAL_EVENT_GRANULARITIES.some((unit) => unit === value)
+        EVENT_GRANULARITY_VALUES.some((unit) => unit === value)
       );
     case "endGranularity":
-      return AGENT_APPROVAL_EVENT_GRANULARITIES.some((unit) => unit === value);
+      return EVENT_GRANULARITY_VALUES.some((unit) => unit === value);
     case "participantCodexIds":
     case "sceneIds":
     case "codexEntryIds":

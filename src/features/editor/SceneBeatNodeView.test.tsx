@@ -12,6 +12,8 @@ import type { CodexEntry } from "@/features/codex/api";
 import { SceneBeatNode } from "./SceneBeatNode";
 import { GeneratedProseBlockNode } from "./GeneratedProseBlockNode";
 import { SceneBeatEditorContextProvider } from "./beat/SceneBeatEditorContext";
+import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
+import type { DocumentKey } from "./document/documentKey";
 import { useAiGate } from "@/features/ai-policy/useAiGate";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { createCodexMentionNodeExtension } from "@/features/codex/CodexMentionExtension";
@@ -77,10 +79,12 @@ function HostEditor({
   attrs,
   expose,
   sceneId,
+  documentKey,
 }: {
   attrs: Record<string, unknown>;
   expose?: (editor: Editor) => void;
   sceneId?: string;
+  documentKey?: DocumentKey | null;
 }) {
   const editor = useEditor({
     extensions: [
@@ -116,7 +120,7 @@ function HostEditor({
   const content = <EditorContent editor={editor} data-testid="editor" />;
   if (!sceneId) return content;
   return (
-    <SceneBeatEditorContextProvider value={{ sceneId }}>
+    <SceneBeatEditorContextProvider value={{ sceneId, documentKey }}>
       {content}
     </SceneBeatEditorContextProvider>
   );
@@ -460,6 +464,64 @@ describe("SceneBeatNodeView", () => {
     });
     expect(beatCount).toBe(0);
   });
+
+  it.each<[string, DocumentKey | null]>([
+    ["設定資料", { kind: "codex", id: "doc-1", phaseId: null }],
+    ["段階", { kind: "codex", id: "doc-1", phaseId: "phase-1" }],
+    ["断片", { kind: "snippet", id: "doc-1" }],
+    ["年表の出来事", { kind: "chronicle-event", id: "doc-1" }],
+    ["読み込みの途中", null],
+  ])(
+    "%s の本文のビートは未配置に移せず、本文に残る",
+    async (_name, documentKey) => {
+      let editorRef: Editor | null = null;
+      useUnplacedBeatsStore.getState().resetForProject();
+      render(
+        <HostEditor
+          attrs={{}}
+          expose={(e) => (editorRef = e)}
+          sceneId="doc-1"
+          documentKey={documentKey}
+        />,
+      );
+      await waitFor(() => screen.getByText("Beat"));
+      await userEvent.click(screen.getByTestId("beat-menu-btn"));
+      const item = await screen.findByTestId("beat-menu-unplace");
+
+      expect(item).toBeDisabled();
+      await userEvent.click(item);
+
+      expect(findBeatById(editorRef!, "b1")).not.toBeNull();
+      expect(useUnplacedBeatsStore.getState().getBeats("doc-1")).toEqual([]);
+    },
+  );
+
+  it.each(["database", "file"] as const)(
+    "場面（%s）の本文のビートは未配置に移せる",
+    async (storage) => {
+      let editorRef: Editor | null = null;
+      useUnplacedBeatsStore.getState().resetForProject();
+      render(
+        <HostEditor
+          attrs={{}}
+          expose={(e) => (editorRef = e)}
+          sceneId="doc-1"
+          documentKey={{ kind: "tree", id: "doc-1", storage }}
+        />,
+      );
+      await waitFor(() => screen.getByText("Beat"));
+      await userEvent.click(screen.getByTestId("beat-menu-btn"));
+      await userEvent.click(await screen.findByTestId("beat-menu-unplace"));
+
+      expect(findBeatById(editorRef!, "b1")).toBeNull();
+      expect(useUnplacedBeatsStore.getState().getBeats("doc-1")).toEqual([
+        expect.objectContaining({
+          id: "b1",
+          content: [{ type: "text", text: "ビート本文" }],
+        }),
+      ]);
+    },
+  );
 
   it("Convert-to-text replaces the beat with a paragraph", async () => {
     let editorRef: Editor | null = null;

@@ -138,12 +138,14 @@ const TEXT_PINS: Record<string, string> = {
   "ja/chatSystem.JA_L3_TRIM_MARKERS": "abdf5ad4b5968a98",
   "ja/chatSystem.JA_TYPE_LABELS": "4e16162e4e02d23a",
   "ja/postEffect.JA_POST_EFFECT": "e0f25fe059f0b19e",
+  "ja/summarization.SUMMARIZATION_OMITTED_JA": "c29eb5edd7929d8a",
   "en/agentControl.EN_AGENT_CONTROL": "ea6a8068ab774e5c",
   "en/chatSystem.EN_CHAT_SYSTEM": "d5e29f365c1b1c37",
   "en/chatSystem.EN_L1_TRIM_MARKERS": "c8bb7571810deeee",
   "en/chatSystem.EN_L3_TRIM_MARKERS": "abdf5ad4b5968a98",
   "en/chatSystem.EN_TYPE_LABELS": "5ca499c44b2e5135",
   "en/postEffect.EN_POST_EFFECT": "9b8e201c4561b89b",
+  "en/summarization.SUMMARIZATION_OMITTED_EN": "10db396975f37566",
 };
 const EXPORT_NAME_PINS: Record<string, string> = {
   "ja/agentControl": "4f53cda18c2baa0c",
@@ -176,8 +178,8 @@ const EXPORT_NAME_PINS: Record<string, string> = {
   "en/summarization": "5b8980a1e9cef104",
 };
 const CATALOG_SHAPE_PINS: Record<string, string> = {
-  ja: "55251e6c6159998f",
-  en: "55251e6c6159998f",
+  ja: "e7b38b782f8bd54b",
+  en: "e7b38b782f8bd54b",
 };
 
 // 組み立てた出力（送信される指示文）の固定。入力は固定の値を使い、出力の digest を比べる。
@@ -387,8 +389,10 @@ const COMPOSED_PINS: Record<string, string> = {
   "ja/inlineAi.user": "96acc1ca62eaa7f2",
   "en/inlineAi.system": "46b0cea71f7c3bbc",
   "en/inlineAi.user": "93416e23cecc3159",
-  "ja/summarization": "024a19ef76755c7c",
-  "en/summarization": "51c057f0a250c670",
+  "ja/summarization": "f5fc484992df75a7",
+  "en/summarization": "abbbfdf3e21394ae",
+  "ja/summarization.first": "8e52f3c33ea5e380",
+  "en/summarization.first": "f0fcd00cd516ac61",
   "ja/mentionRoles": "9948102f0101ff2f",
   "en/mentionRoles": "c2ad5e3206e352e3",
   "ja/systemPrompt": "4ffbd263b0501540",
@@ -426,6 +430,8 @@ function composedOutputs(): Record<string, string> {
       SUMMARY_MESSAGES,
       SUMMARY_OPTS,
     ),
+    "ja/summarization.first": buildSummarizationPromptJa(SUMMARY_MESSAGES),
+    "en/summarization.first": buildSummarizationPromptEn(SUMMARY_MESSAGES),
     "ja/mentionRoles": buildMentionRolesPromptJa(MENTION_INPUT),
     "en/mentionRoles": buildMentionRolesPromptEn(MENTION_INPUT),
     "ja/systemPrompt": buildSystemPrompt({ scene: SCENE }).prompt,

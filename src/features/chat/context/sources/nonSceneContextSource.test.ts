@@ -199,6 +199,127 @@ function request(
 }
 
 describe("collectNonSceneContext", () => {
+  it.each<[string, Partial<CreateNonSceneTurnContextRequestInput>]>([
+    ["作品", {}],
+    [
+      "フォルダ",
+      {
+        scope: { kind: "folder", folderId: "folder-1" },
+        containerScope: "folder",
+        scopeAnchorId: "folder-1",
+      },
+    ],
+    [
+      "項目",
+      {
+        scope: { kind: "codex", entryId: "entry-1" },
+        containerScope: "codex",
+        scopeAnchorId: "entry-1",
+      },
+    ],
+    [
+      "断片",
+      {
+        scope: { kind: "snippet", snippetId: "snippet-1" },
+        containerScope: "snippet",
+        scopeAnchorId: "snippet-1",
+      },
+    ],
+    [
+      "筋",
+      {
+        scope: { kind: "thread", threadId: "thread-1", title: "筋" },
+        containerScope: "scene",
+      },
+    ],
+  ])(
+    "%sの会話でも、履歴に並ばない最新の要約を 1 回だけ渡す",
+    async (_, overrides) => {
+      const summaries = [1, 2].map((generation) => ({
+        id: String(generation),
+        sessionId: "session-1",
+        summary: `${generation} 世代目の要約`,
+        sourceMessageIds: [`source-${generation}`],
+        sourceMsgCount: 1,
+        generation,
+        createdAt: `2026-01-0${generation}T00:00:00.000Z`,
+      }));
+      const listSummaries = vi.fn(async () => summaries);
+      const collect = (
+        markerIds: string[],
+        load: NonSceneContextSourceDeps["listSummaries"] = listSummaries,
+      ) =>
+        collectNonSceneContext(
+          request({
+            ...overrides,
+            sessionId: "session-1",
+            messages: markerIds.map((id) => ({
+              id,
+              sessionId: "session-1",
+              role: "assistant" as const,
+              content: "要約",
+              createdAt: "2026-01-02T00:00:00.000Z",
+            })),
+            sourceSnapshot: {
+              treeNodes: [
+                scene("scene-1", "a0"),
+                { ...scene("folder-1", "a1"), nodeType: "folder" },
+              ],
+              plotThreadIds: ["thread-1"],
+              plotThreadLinks: [{ threadId: "thread-1", nodeId: "scene-1" }],
+            },
+          }),
+          createNonSceneContextSourceDeps({
+            fetchProjectContext: async () => ({ title: "P", language: "ja" }),
+            listCodexEntries: async () => [codexEntry("entry-1")],
+            getSnippet: async () =>
+              ({
+                id: "snippet-1",
+                projectId: "project-1",
+                title: "断片",
+                content: doc("断片の本文"),
+              }) as Snippet,
+            listSummaries: load,
+          }),
+        );
+
+      const { promptInput } = await collect([]);
+      expect(promptInput.conversationSummary).toBe("2 世代目の要約");
+      expect(
+        buildSystemPrompt(promptInput).prompt.split("2 世代目の要約"),
+      ).toHaveLength(2);
+      expect(listSummaries).toHaveBeenCalledExactlyOnceWith("session-1");
+      const withMarker = await collect(["summary-2"]);
+      expect(withMarker.promptInput.conversationSummary).toBeUndefined();
+
+      // 途中で切れた要約が 3 つ続くと、1 つ目の元の返答の数を記録する。送る文は変えない。
+      const cut = await collect([], async () =>
+        [1, 2, 3].map((generation) => ({
+          ...summaries[0]!,
+          id: `cut-${generation}`,
+          summary: `<!-- gen=${generation} source_msg_count=1 last_msg_id=a generated_at=b cut=1 -->\n\n${generation} 番目の要約`,
+          sourceMessageIds: [`source-${generation}`],
+          generation,
+        })),
+      );
+      const { prompt, contextPlan } = buildSystemPrompt(cut.promptInput);
+      expect(contextPlan?.decisions).toContainEqual(
+        expect.objectContaining({ reason: "missing-from-summary", count: 1 }),
+      );
+      expect(prompt).toBe(
+        buildSystemPrompt({ ...cut.promptInput, contextDecisions: [] }).prompt,
+      );
+
+      const unavailable = await collect([], async () => {
+        throw new Error("summaries unavailable");
+      });
+      expect(unavailable.promptInput.conversationSummary).toBeUndefined();
+      expect(unavailable.diagnostics).toContainEqual(
+        expect.objectContaining({ code: "CONVERSATION_SUMMARIES_UNAVAILABLE" }),
+      );
+    },
+  );
+
   it.each(["同じ指定", "項目", "Phase", "取得", "解決"])(
     "読み順と照合の結果を確認する（%s）",
     async (step) => {
@@ -214,6 +335,42 @@ describe("collectNonSceneContext", () => {
       );
     },
   );
+
+  it("要約を読む間に AI から除外された項目を、最後の照合で見つける", async () => {
+    const { deps } = contextReadSequence("同じ指定");
+    const readSnapshot = deps.listCodexContextSnapshot;
+    let hidden = false;
+    const listSummaries = vi.fn(async () => {
+      hidden = true;
+      return [];
+    });
+    await expect(
+      collectNonSceneContext(
+        request({ sessionId: "session-1" }),
+        createNonSceneContextSourceDeps({
+          ...deps,
+          fetchProjectContext: async () => ({ title: "P", language: "ja" }),
+          listSummaries,
+          listCodexContextSnapshot: async () => {
+            const { entries, phases } = await readSnapshot();
+            return hidden
+              ? {
+                  entries: entries.map((entry) => ({
+                    ...entry,
+                    contextMode: "hidden",
+                  })),
+                  phases: phases.map((phase) => ({
+                    ...phase,
+                    contextModeOverride: null,
+                  })),
+                }
+              : { entries, phases };
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(CodexContextReadError);
+    expect(listSummaries).toHaveBeenCalledOnce();
+  });
 
   async function focusInput(
     summary: string | null,

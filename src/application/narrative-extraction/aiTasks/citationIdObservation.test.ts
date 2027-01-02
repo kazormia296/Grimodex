@@ -21,15 +21,18 @@ import {
   CITATION_ID_OBSERVATION_EXPECTED_SHAPE,
   CITATION_ID_OBSERVATION_EVIDENCE_MODE,
   citationBindingAuditMetadata,
+  prepareCitationPresentation,
   validateCitationIdBinding,
 } from "./citationIdObservation";
+import cases from "../sentMentionCases.json";
 import {
   buildObservationExtractionPrompt,
   runObservationExtractionTask,
 } from "./runObservationExtractionTask";
 
+const blockPolicy = vi.hoisted(() => vi.fn(() => false));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
-  blockIfPolicyOff: () => false,
+  blockIfPolicyOff: blockPolicy,
 }));
 vi.mock("@/features/license/gate", () => ({
   blockIfUnlicensed: () => false,
@@ -292,6 +295,39 @@ describe("citation binding audit IPC boundary", () => {
 });
 
 describe("citation-ID observation runtime", () => {
+  it("送信文字が空白だけになった文の ID を外し、窓を送らない", async () => {
+    const { binding } = await fixture("鐘が鳴る。");
+    for (const { text, blank } of cases.whitespace) {
+      const presentation = await prepareCitationPresentation(
+        binding,
+        async () => [text],
+        vi.fn(),
+      );
+      expect(presentation.empty).toBe(blank);
+      expect(presentation.omitted.has(binding.aliases[0]!.alias)).toBe(blank);
+    }
+  });
+  it.each([false, true])(
+    "AI 停止中で段の指定がない観測は依頼文を作らない（差し替え %s）",
+    async (replace) => {
+      const { binding, window } = await fixture();
+      const mentionSendText = vi.fn(
+        async (parts: readonly { text: string }[]) =>
+          parts.map(({ text }) => text),
+      );
+      blockPolicy.mockReturnValueOnce(true);
+      await expect(
+        runObservationExtractionTask({
+          windows: [{ ...window, windowId: "window-002" }],
+          evidenceMode: CITATION_ID_OBSERVATION_EVIDENCE_MODE,
+          evidenceSpanCatalogBinding: binding,
+          ...(replace && { mentionSendText }),
+        }),
+      ).resolves.toEqual([]);
+      expect(mentionSendText).not.toHaveBeenCalled();
+    },
+  );
+
   it("defines the same independent actuality semantics for legacy observations", () => {
     const prompt = buildObservationExtractionPrompt([]);
     expectCitationIdSemanticGuidance(prompt);

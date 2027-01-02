@@ -304,6 +304,13 @@ describe("NIR1 production fetch orchestration", () => {
     expect(h.release).not.toHaveBeenCalled();
   });
 
+  it("JSON でない本文の query は、Native の照合と同じく保存した文字列の末尾にする", async () => {
+    const saved = `<p>${"海".repeat(600)}<span data-type="mention" data-id="e1">@旧名</span></p>`;
+    h.load.mockResolvedValue(saved);
+    await fetchHybrid();
+    expect(h.begin.mock.calls[0][0].query).toBe(saved.slice(-500));
+  });
+
   it("waits for the existing source-content read barrier before beginning inference", async () => {
     const sourceWrite = deferred<string>();
     h.load.mockReturnValue(sourceWrite.promise);

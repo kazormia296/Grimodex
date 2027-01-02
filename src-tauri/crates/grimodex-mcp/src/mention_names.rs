@@ -11,9 +11,10 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{params_from_iter, Connection};
 use serde_json::{json, Value};
 
+use crate::convert::prosemirror_to_markdown;
 use crate::db::{CODEX_BASE_VISIBLE, NODE_AI_VISIBLE};
-use crate::tools::mention_spans::strip_mentions_with;
-use crate::tools::snippets::is_stored_html;
+use crate::tools::mention_spans::{has_mention_span, strip_mentions_with};
+use crate::tools::snippets::{is_stored_html, snippet_html_text_named};
 
 /// 一度に引く id の数（SQL の変数の上限より小さく保つ）。
 const CHUNK: usize = 400;
@@ -71,6 +72,18 @@ impl MentionNames {
         *children = next;
     }
 
+    /// doc JSON は Markdown、旧形式の HTML は断片と同じ平文で読む。
+    pub(crate) fn body_markdown(&self, raw: String) -> String {
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(mut doc) => {
+                self.resolve_doc(&mut doc);
+                prosemirror_to_markdown(&doc)
+            }
+            Err(_) if is_html_body(&raw) => snippet_html_text_named(&raw, Some(self)),
+            Err(_) => raw,
+        }
+    }
+
     /// 保存された HTML の言及を「@今の名前」に替える（替えられない物は空）。
     pub(crate) fn resolve_html(&self, html: &str) -> String {
         strip_mentions_with(
@@ -98,15 +111,20 @@ fn mention_ref(node: &Value) -> Option<(String, bool)> {
     Some((id, scene))
 }
 
+/// ブロックで始まらない本文は、言及の span を含む時だけ HTML。
+fn is_html_body(text: &str) -> bool {
+    is_stored_html(text) || !text.trim_start().starts_with('{') && has_mention_span(text)
+}
+
 /// 文字列の中の言及の (id, 場面か) を集める。doc JSON と保存された HTML の両方を読む。
 fn collect_refs(text: &str, refs: &RefCell<HashSet<(String, bool)>>) {
     if let Ok(value) = serde_json::from_str::<Value>(text) {
         if value.is_object() {
             collect_doc_refs(&value, refs);
-            return;
         }
+        return;
     }
-    if is_stored_html(text) {
+    if is_html_body(text) {
         strip_mentions_with(
             text,
             Some(&|id, scene| {
@@ -130,6 +148,12 @@ fn collect_doc_refs(node: &Value, refs: &RefCell<HashSet<(String, bool)>>) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 名前を引いた問い合わせの数（まとめて引いていることを試験で確かめる）。
+    pub(crate) static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 場面・ノートは tree_nodes、項目は codex_entries から引く。
 fn load_chunk(
     conn: &Connection,
@@ -146,6 +170,8 @@ fn load_chunk(
     if ids.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    QUERIES.with(|count| count.set(count.get() + 1));
     let marks = placeholders(ids.len());
     let sql = if scene {
         format!(
@@ -210,6 +236,75 @@ mod tests {
         format!(
             r#"<p>前<span data-type="mention" data-kind="{kind}" data-id="{id}" data-label="{old}">@{old}</span>後</p>"#
         )
+    }
+
+    #[test]
+    fn doc_body_markdown_keeps_ruby_breaks_and_mentions() {
+        let doc = json!({"type":"doc", "content":[
+            {"type":"paragraph", "content":[
+                {"type":"text", "text":"前"},
+                {"type":"mention", "attrs":{"id":"shown", "label":"旧名"}},
+                {"type":"ruby", "attrs":{"base":"港", "annotation":"みなと"}},
+                {"type":"hardBreak"},
+                {"type":"mention", "attrs":{"id":"scene1", "kind":"scene"}},
+                {"type":"text", "text":"後"}
+            ]},
+            {"type":"paragraph"},
+            {"type":"sceneBeat", "content":[{"type":"text", "text":"拍"}]}
+        ]})
+        .to_string();
+        let names = MentionNames::load(&fixture(), "p1", &[&doc]);
+        assert_eq!(
+            names.body_markdown(doc),
+            "前@今の名{港|みなと}\n@今の場面後\n"
+        );
+        for value in ["2024", "{}"] {
+            assert_eq!(names.body_markdown(value.into()), "");
+        }
+    }
+
+    #[test]
+    fn html_body_markdown_uses_snippet_text_and_current_titles() {
+        let conn = fixture();
+        let html = "  <h2>題</h2><ul><li><ruby>海<rt>うみ</rt></ruby><br>\
+                    <span data-id='marks' data-type = 'mention'>旧</span>\
+                    <SPAN DATA-TYPE='mention' data-kind='scene' data-id='scene1'>旧題</SPAN>\
+                    <span data-type='mention' data-id='hid'>未完</li></ul>";
+        let names = MentionNames::load(&conn, "p1", &[html]);
+        assert_eq!(
+            names.body_markdown(html.into()),
+            "  題\n海\n@A<b>&amp;@今の場面\n"
+        );
+        assert_eq!(names.body_markdown("<p>前<br>後</p>".into()), "前\n後\n");
+        for text in [
+            "<span と書いた",
+            "「<x> は記号」",
+            "<span>mention</span>",
+            "",
+        ] {
+            assert_eq!(names.body_markdown(text.into()), text);
+        }
+    }
+
+    #[test]
+    fn html_body_markdown_hides_mentions_it_cannot_read() {
+        let conn = fixture();
+        let hidden = r#"<span data-type="mention" data-id="hid">@未完</span>"#;
+        for (html, expected) in [
+            (
+                "前<span data-type=mention data-id=hid>@未完</span>後".to_string(),
+                "前",
+            ),
+            (format!("前<span class=mention>x</span>{hidden}後"), "前"),
+            (
+                "前<span x\" data-type=\"mention\" data-id=\"hid\">@未完</span>後".to_string(),
+                "前",
+            ),
+            (format!("前<span title='{hidden}'>x</span>後"), "前x後"),
+        ] {
+            let names = MentionNames::load(&conn, "p1", &[html.as_str()]);
+            assert_eq!(names.body_markdown(html), expected);
+        }
     }
 
     #[test]

@@ -236,6 +236,8 @@ const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
   "plot_thread_plan_create",
   "plot_thread_plan_update",
   "plot_thread_plan_delete",
+  "plot_thread_plan_attach",
+  "plot_thread_plan_detach",
   "plot_thread_plan_delete_snapshot",
   "plot_thread_plan_restore_snapshot",
   "agent_scene_event_set_kind",
@@ -1534,7 +1536,12 @@ export async function recordLegacyAgentResponse(
         !Object.hasOwn(block, "input")
       )
         return false;
-      toolUses.push({ id: block.id, name: block.name, input: block.input });
+      toolUses.push({
+        id: block.id,
+        name: block.name,
+        input: block.input,
+        ...(block.inputUnreadable === true && { inputUnreadable: true }),
+      });
     }
     return (
       (await recorder.recordResponse({
@@ -1591,7 +1598,8 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       ? mastraOwners.get(backend)?.readHooks(turnId)
       : undefined;
   for (const block of responseBlocks(response)) {
-    if (block.type !== "tool_use") continue;
+    // 引数を読めなかった呼び出しは実行しないので、許可も出さない。
+    if (block.type !== "tool_use" || block.inputUnreadable === true) continue;
     const toolCallId = block.id;
     const toolName = block.name;
     const definition =
@@ -2389,9 +2397,9 @@ export function registerIpcRouter(
     secrets,
     profileEgress,
   });
-  // Mastra agent turn (MP-3b, gate L, DR-MP3-17): Main's gate is open only for
-  // the journey seam; it reads the same launch facts, once, as the seam above
-  // and has no Native entry to open.
+  // Mastra agent turn (MP-3b, gate L, DR-MP3-17): Main's gate follows the product
+  // setting or the journey seam; the seam reads the same launch facts, once, as
+  // the seam above. There is no Native entry to open.
   const mastraAgentTurn = createMastraAgentTurnRoute({
     // The owner's own flag when there is one (index.ts reads the seam once and
     // the owner, the loader and this route share that answer).

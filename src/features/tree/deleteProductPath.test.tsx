@@ -5,7 +5,15 @@
  * 削除の本体の細部は treeStore.deleteNode.test.ts で扱う（ここは経路の結びつきだけ）。
  */
 import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import * as api from "./api";
 import { useTreeStore } from "./treeStore";
 import { installDeleteConfirmGate } from "./installDeleteConfirmGate";
@@ -98,6 +106,14 @@ const SCENE = {
   updatedAt: "2026-01-01T00:00:00Z",
 };
 
+// 確認の画面は最初に使う時に読み込む。その時間を、画面を待つ時間に入れない。
+beforeAll(async () => {
+  await Promise.all([
+    import("./deleteRevealGate"),
+    import("./deleteRevealCount"),
+  ]);
+}, 60_000);
+
 beforeEach(() => {
   listEventsMock.mockReset();
   vi.mocked(api.deleteNode).mockReset().mockResolvedValue({
@@ -129,7 +145,10 @@ describe("product delete path (gate, dialog, store)", () => {
     ]);
     const deletion = useTreeStore.getState().deleteNode(SCENE.id);
 
-    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    // 混んだ機械では描画と役割の検索も遅いので、既定の上限より長く待つ。
+    expect(
+      await screen.findByRole("dialog", {}, { timeout: 10_000 }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/1 件あります/)).toBeInTheDocument();
     expect(document.querySelectorAll("[role='dialog']")).toHaveLength(1);
     expect(api.deleteNode).not.toHaveBeenCalled();
@@ -139,7 +158,7 @@ describe("product delete path (gate, dialog, store)", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(api.deleteNode).toHaveBeenCalledTimes(1);
     expect(vi.mocked(api.deleteNode).mock.calls[0]?.[0]).toBe(SCENE.id);
-  });
+  }, 60_000);
 
   it("deletes without a dialog when no event uses the scene", async () => {
     listEventsMock.mockResolvedValue([]);

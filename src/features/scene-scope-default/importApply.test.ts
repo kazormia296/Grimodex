@@ -28,6 +28,8 @@ vi.mock("@/features/workspace/store", () => ({
 
 import { applyScopeDefaultAfterImport } from "./importApply";
 
+const destination = { projectId: "project-1", language: "ja", workspace: null };
+
 describe("applyScopeDefaultAfterImport（SDEF/1 R14、A7）", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -35,10 +37,22 @@ describe("applyScopeDefaultAfterImport（SDEF/1 R14、A7）", () => {
 
   it("does nothing while the check is OFF: the imported Scenes stay unknown", async () => {
     await expect(
-      applyScopeDefaultAfterImport(false, ["s1", "s2"]),
+      applyScopeDefaultAfterImport(destination, false, ["s1", "s2"]),
     ).resolves.toBeNull();
     expect(h.apply).not.toHaveBeenCalled();
     expect(h.success).not.toHaveBeenCalled();
+  });
+
+  it("切替後は選択がある時だけ中断し、別の作品には当てない", async () => {
+    const previous = { ...destination, projectId: "previous" };
+    await expect(
+      applyScopeDefaultAfterImport(previous, false, ["s1"]),
+    ).resolves.toBeNull();
+    await expect(
+      applyScopeDefaultAfterImport(previous, { expectedVersion: 5 }, ["s1"]),
+    ).rejects.toMatchObject({ name: "ImportDestinationChangedError" });
+    expect(h.apply).not.toHaveBeenCalled();
+    expect(h.error).not.toHaveBeenCalled();
   });
 
   it("loops the imported unknown Scenes when ON and shows a partial result", async () => {
@@ -48,7 +62,10 @@ describe("applyScopeDefaultAfterImport（SDEF/1 R14、A7）", () => {
       skipped: 0,
       failed: 1,
     });
-    await applyScopeDefaultAfterImport({ expectedVersion: 5 }, ["s1", "s2"]);
+    await applyScopeDefaultAfterImport(destination, { expectedVersion: 5 }, [
+      "s1",
+      "s2",
+    ]);
     expect(h.apply).toHaveBeenCalledWith({
       workspacePath: "/workspace",
       projectId: "project-1",
@@ -64,7 +81,9 @@ describe("applyScopeDefaultAfterImport（SDEF/1 R14、A7）", () => {
 
   it("does not apply a default that changed after the screen showed it (P3-b)", async () => {
     h.apply.mockResolvedValue({ status: "default-changed" });
-    await applyScopeDefaultAfterImport({ expectedVersion: 5 }, ["s1"]);
+    await applyScopeDefaultAfterImport(destination, { expectedVersion: 5 }, [
+      "s1",
+    ]);
     expect(h.error).toHaveBeenCalledWith("import.sceneScopeApplyChanged");
     expect(h.success).not.toHaveBeenCalled();
   });

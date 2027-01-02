@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context as _;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -56,6 +57,8 @@ pub struct RestoreSceneRevisionResult {
     pub change_event_uid: String,
     pub canonical_sequence: i64,
     pub maintenance_transaction_id: String,
+    /// Foreshadows whose marks moved with the body.
+    pub foreshadow_rows: Vec<Value>,
     pub replayed: bool,
 }
 
@@ -172,6 +175,122 @@ fn scene_snapshot(
     })
 }
 
+const SETUP_LOOKUP_FAILED: &str =
+    "REVISION_CONTENT_RESTORE_SETUP_LOOKUP_FAILED: foreshadow setups could not be read";
+
+// ProseMirror に合わせて、印を外した後に同じ書式で隣り合う文字をまとめる。
+fn join_text(next: &mut Value, previous: &mut Value) -> bool {
+    fn marks(node: &Value) -> &[Value] {
+        node["marks"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+    if previous["type"] != "text"
+        || next["type"] != "text"
+        || previous["attrs"] != next["attrs"]
+        || marks(previous) != marks(next)
+    {
+        return false;
+    }
+    if let (Some(Value::String(text)), Some(suffix)) =
+        (previous.get_mut("text"), next["text"].as_str())
+    {
+        text.push_str(suffix);
+        return true;
+    }
+    false
+}
+
+fn remove_discarded_setups(
+    node: &mut Value,
+    project_id: &str,
+    lookup: &mut rusqlite::Statement<'_>,
+) -> rusqlite::Result<bool> {
+    let Some(fields) = node.as_object_mut() else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    if let Some(Value::Array(marks)) = fields.get_mut("marks") {
+        for i in (0..marks.len()).rev() {
+            let mark = &marks[i];
+            if mark["type"] != "foreshadowSetup" {
+                continue;
+            }
+            let attrs = &mark["attrs"];
+            let (Some(root), Some(setup)) =
+                (attrs["foreshadowId"].as_str(), attrs["setupId"].as_str())
+            else {
+                continue;
+            };
+            let path = format!("/setups/{}", crate::foreshadow::json_pointer_segment(setup));
+            if !setup.is_empty()
+                && lookup.query_row([project_id, root, setup, &path], |row| {
+                    row.get::<_, bool>(0)
+                })?
+            {
+                marks.remove(i);
+                changed = true;
+            }
+        }
+        if changed && marks.is_empty() {
+            fields.remove("marks");
+        }
+    }
+    if let Some(Value::Array(children)) = fields.get_mut("content") {
+        let mut children_changed = false;
+        for child in children.iter_mut() {
+            children_changed |= remove_discarded_setups(child, project_id, lookup)?;
+        }
+        if children_changed {
+            children.dedup_by(join_text);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn restored_body(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    content: String,
+) -> anyhow::Result<String> {
+    if !content.contains("foreshadowSetup") && !content.contains("\\u") {
+        return Ok(content);
+    }
+    let Ok(mut doc) = serde_json::from_str::<Value>(&content) else {
+        return Ok(content);
+    };
+    if doc["type"] != "doc" {
+        return Ok(content);
+    }
+    // 伏線ごとの削除は取り消せる。設置の行は別の場面・伏線に移っていても残す。行が無い設置は、
+    // 最後の記録がその設置だけの処置（破棄）の時に外す。再挿入は新旧 2 つの id を記録する。
+    let mut lookup = conn
+        .prepare(
+            "SELECT EXISTS(SELECT 1 FROM foreshadows WHERE project_id = ?1 AND id = ?2)
+                AND NOT EXISTS(SELECT 1 FROM foreshadow_setups WHERE id = ?3)
+                AND COALESCE((
+                    SELECT json_array_length(feed.changed_paths_json) = 1
+                      FROM change_events event
+                      JOIN narrative_change_events feed
+                        ON feed.project_id = event.project_id
+                       AND feed.canonical_change_event_uid = event.event_uid
+                     WHERE event.project_id = ?1
+                       AND event.domain = 'foreshadow'
+                       AND event.op_type = 'foreshadow.orphan.resolve'
+                       AND event.entity_id = ?2
+                       AND EXISTS(SELECT 1 FROM json_each(feed.changed_paths_json)
+                                   WHERE value = ?4)
+                     ORDER BY event.sequence DESC LIMIT 1), 0)",
+        )
+        .context(SETUP_LOOKUP_FAILED)?;
+    if remove_discarded_setups(&mut doc, project_id, &mut lookup).context(SETUP_LOOKUP_FAILED)? {
+        return Ok(serde_json::to_string(&doc)?);
+    }
+    Ok(content)
+}
+
 pub fn restore_scene_revision(
     db: &Database,
     payload: RestoreSceneRevisionPayload,
@@ -192,6 +311,11 @@ pub fn restore_scene_revision(
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<RestoreSceneRevisionResult> {
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
+                let response = crate::scene_body::replay_foreshadow_receipt(
+                    conn,
+                    &payload.project_id,
+                    response,
+                )?;
                 let mut replay: RestoreSceneRevisionResult = serde_json::from_value(response)?;
                 replay.replayed = true;
                 return Ok(replay);
@@ -240,6 +364,7 @@ pub fn restore_scene_revision(
                 "REVISION_CONTENT_RESTORE_REVISION_CONTENT_MISMATCH: selected content does not match the persisted revision"
             );
 
+            let revision_content = restored_body(conn, &payload.project_id, revision_content)?;
             let occurred = chrono::Utc::now();
             let occurred_at =
                 occurred.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -295,6 +420,17 @@ pub fn restore_scene_revision(
                 &occurred_at,
                 crate::scene_body::SceneWrite::Restore,
             )?;
+            let mut foreshadows = crate::scene_body::ForeshadowRealign::default();
+            foreshadows.scene(
+                conn,
+                &payload.project_id,
+                &payload.entity_id,
+                &before.content,
+                &revision_content,
+                timestamp,
+            )?;
+            let (foreshadow_events, foreshadow_rows) =
+                foreshadows.finish(conn, &payload.project_id, timestamp)?;
             // The restored body is a different body even when the bytes are
             // identical, so the Scene's declaration is cleared in this
             // transaction (CB-1) and announced with its own feed event.
@@ -411,6 +547,7 @@ pub fn restore_scene_revision(
                     events: [content_event]
                     .into_iter()
                     .chain(declaration_clear_events)
+                    .chain(foreshadow_events)
                     .collect(),
                 },
             )?;
@@ -435,13 +572,14 @@ pub fn restore_scene_revision(
                 change_event_uid,
                 canonical_sequence: append.narrative.canonical_sequence,
                 maintenance_transaction_id: append.narrative.transaction_id,
+                foreshadow_rows,
                 replayed: false,
             };
             insert_idempotent_response(
                 conn,
                 &idempotency_request,
                 &payload.project_id,
-                &serde_json::to_value(&response)?,
+                &crate::scene_body::foreshadow_receipt(serde_json::to_value(&response)?),
             )?;
             Ok(response)
         })();

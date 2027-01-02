@@ -102,6 +102,7 @@ export async function inferMentionRoles(
     responseText = result.text;
     // N4: 役割推論呼び出しの usage を台帳に記録する。
     void recordAiUsage({
+      projectId: auditAuthority.projectId,
       surface: "beat_role",
       tokensIn: result.inputTokens,
       tokensOut: result.outputTokens,
