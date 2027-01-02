@@ -185,13 +185,46 @@ describe.each(["typo_anchor", "pseudo_comment"] as const)(
     );
 
     it("初回だけは保存位置が偶然ビートに当たっても本文を優先する", () => {
-      const { editor, apply } = scene(beat(), block(quote));
-      expect(apply(issue(category, 1))).toEqual([second]);
+      const { editor, apply } = scene(beat("go"), block("go"));
+      const a = { ...ann("a1", "go", "do", 1, 3), category };
+      expect(apply(a)).toEqual([second]);
       const tr = editor.state.tr;
       removeAnnotationMarks(tr, "a1");
       editor.view.dispatch(tr);
-      expect(apply(issue(category, 1))).toEqual([]);
-      expect(apply(issue(category, 5))).toEqual([second]);
+      expect(apply(a)).toEqual([]);
+      expect(apply({ ...a, rangeStart: 5, rangeEnd: 7 })).toEqual([second]);
+      editor.destroy();
+    });
+
+    it("日本語の文書位置 [1,3] はビートに残る", () => {
+      const { editor, apply } = scene(beat(), block(quote));
+      expect(apply(issue(category, 1))).toEqual([first]);
+      editor.destroy();
+    });
+
+    it("日本語の指摘は無視して元に戻してもビートに残る", async () => {
+      const { editor, spans } = scene(beat(), block(quote));
+      const a = issue(category, 1);
+      editor.commands.setTextSelection(first);
+      editor.commands.setMark("peAnnotation", { annotationId: a.id, category });
+      const sync = () => {
+        const list = useAnnotationStore
+          .getState()
+          .annotationsByScene.get("s1")!;
+        applyAnnotationsToEditor(editor, list);
+        return spans();
+      };
+      const store = useAnnotationStore.getState();
+      store.setAnnotations("s1", [a]);
+      expect(sync()).toEqual([first]);
+      store.updateAnnotationStatus(a.id, "dismissed");
+      expect(sync()).toEqual([]);
+      store.updateAnnotationStatus(a.id, "open");
+      expect(sync()).toEqual([first]);
+      if (category === "typo_anchor") {
+        expect((await applyTypoFixAndResolve(editor, a)).applied).toBe(true);
+        expect(editor.state.doc.textContent).toBe("合う会う");
+      }
       editor.destroy();
     });
 

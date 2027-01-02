@@ -137,7 +137,11 @@ export function matchingSavedSpan(
   return null;
 }
 
-/** 一度付けた id は、引用が一つだけの時だけ保存位置へ戻す。 */
+/**
+ * 印がない時は引用と一致する保存位置を使い、ビートをまたぐ位置は避ける。
+ * 初回は保存位置が使えない時やビート内のバイト位置なら、本文の一意な一致を探す。
+ * 一度付けた id は探し直さず、引用が一つだけの時だけ保存位置へ戻す。
+ */
 export function placementSpanFor(
   doc: ProseMirrorNode,
   ann: SavedQuote,
@@ -149,8 +153,12 @@ export function placementSpanFor(
   const saved = matchingSavedSpan(doc, ann);
   if (saved) {
     const beat = skipBeats && beatOverlap(doc, saved.from, saved.to);
-    if (beat === "inside" && !inSet) {
-      // 初回のバイト位置が偶然ビートに当たった時だけ、本文の一意な一致を優先する。
+    // 英数字だけの引用は文書位置とバイト位置の長さが同じで区別できないため、初回は本文を優先する。
+    if (
+      beat === "inside" &&
+      !inSet &&
+      saved.to - saved.from === new TextEncoder().encode(quote).byteLength
+    ) {
       const body = allAnnotationOccurrences(doc, quote, true);
       if (body.length === 1) return body[0];
     }
