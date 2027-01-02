@@ -432,6 +432,53 @@ impl SnapshotCopy {
         self.vacuum_into(destination)
     }
 
+    /// The image kept in `backups/` and handed to sync: derived indexes and
+    /// transient run data are removed before the first named file is written.
+    fn write_backup_image(mut self, dest: &Path) -> anyhow::Result<()> {
+        let sqlite_tmp = with_suffix(dest, ".sqlite.tmp");
+        let result = (|| -> anyhow::Result<()> {
+            if sqlite_tmp.exists() {
+                std::fs::remove_file(&sqlite_tmp)?;
+            }
+            // 行を削除する可能性がある写しでは、削除トリガーに元の FTS が必要。
+            let scrub_first = self
+                .0
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mastra_message_parts)
+                      OR EXISTS(SELECT 1 FROM agent_runs WHERE mastra_memory_turn=1 AND checkpoint IS NOT NULL)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(true);
+            if !scrub_first {
+                slim_backup_copy(&self.0)?;
+            }
+            self.scrub(scrub_first)?;
+            if scrub_first {
+                slim_backup_copy(&self.0)?;
+            }
+            self.vacuum_into(&sqlite_tmp)?;
+            if dest.extension().and_then(|e| e.to_str()) == Some("gz") {
+                let gz_tmp = with_suffix(dest, ".tmp");
+                gzip_file(&sqlite_tmp, &gz_tmp)?;
+                std::fs::remove_file(&sqlite_tmp)?;
+                fs_replace::rename_replace_with_retry(&gz_tmp, dest)?;
+                sync_parent_dir(dest);
+            } else {
+                sync_backup_path(&sqlite_tmp)?;
+                fs_replace::rename_replace_with_retry(&sqlite_tmp, dest)?;
+                sync_parent_dir(dest);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            // Clean up staging so a failed backup can't pollute age/rotation.
+            let _ = std::fs::remove_file(&sqlite_tmp);
+            let _ = std::fs::remove_file(with_suffix(dest, ".tmp"));
+        }
+        result
+    }
+
     fn scrub(&mut self, clean_messages: bool) -> anyhow::Result<()> {
         agent_runs::scrub_copy(&mut self.0, clean_messages).map_err(|error| {
             let message = format!("AGENT_RUN_SNAPSHOT_SCRUB_FAILED: {error:#}");
@@ -927,52 +974,11 @@ impl Database {
     ///   live generation in `rotate_backups` (evicting a real one). Temp names end
     ///   in `.tmp`, invisible to `is_backup_file`.
     pub fn backup_to(&self, dest: &Path) -> anyhow::Result<()> {
-        let mut snapshot = {
+        let snapshot = {
             let conn = self.lock_conn()?;
             SnapshotCopy::capture(&conn)?
         };
-        let sqlite_tmp = with_suffix(dest, ".sqlite.tmp");
-        let result = (|| -> anyhow::Result<()> {
-            if sqlite_tmp.exists() {
-                std::fs::remove_file(&sqlite_tmp)?;
-            }
-            // 行を削除する可能性がある写しでは、削除トリガーに元の FTS が必要。
-            let scrub_first = snapshot
-                .0
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM mastra_message_parts)
-                      OR EXISTS(SELECT 1 FROM agent_runs WHERE mastra_memory_turn=1 AND checkpoint IS NOT NULL)",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-                .unwrap_or(true);
-            if !scrub_first {
-                slim_backup_copy(&snapshot.0)?;
-            }
-            snapshot.scrub(scrub_first)?;
-            if scrub_first {
-                slim_backup_copy(&snapshot.0)?;
-            }
-            snapshot.vacuum_into(&sqlite_tmp)?;
-            if dest.extension().and_then(|e| e.to_str()) == Some("gz") {
-                let gz_tmp = with_suffix(dest, ".tmp");
-                gzip_file(&sqlite_tmp, &gz_tmp)?;
-                std::fs::remove_file(&sqlite_tmp)?;
-                fs_replace::rename_replace_with_retry(&gz_tmp, dest)?;
-                sync_parent_dir(dest);
-            } else {
-                sync_backup_path(&sqlite_tmp)?;
-                fs_replace::rename_replace_with_retry(&sqlite_tmp, dest)?;
-                sync_parent_dir(dest);
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            // Clean up staging so a failed backup can't pollute age/rotation.
-            let _ = std::fs::remove_file(&sqlite_tmp);
-            let _ = std::fs::remove_file(with_suffix(dest, ".tmp"));
-        }
-        result
+        snapshot.write_backup_image(dest)
     }
 
     /// Age out append-only audit/debug logs that otherwise grow without bound
@@ -1206,6 +1212,7 @@ pub use state_history::STATE_HISTORY_MAX_CURSOR_BYTES;
 #[cfg_attr(not(test), allow(dead_code))]
 mod authorship_feed;
 pub mod structure_health;
+pub mod sync_snapshot;
 pub mod timelapse;
 pub mod trash_bin;
 mod tree_patch_expectations;
