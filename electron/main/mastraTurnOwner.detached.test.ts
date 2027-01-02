@@ -9,6 +9,11 @@ import {
 } from "../shared/mastraAgentTurnWire.js";
 import { ContextWindowExceededError } from "../shared/turnPayloadFinalizer.js";
 import { deferred } from "../test-fixtures/deferred.js";
+import {
+  ja,
+  refusals,
+  otherFailures,
+} from "../test-fixtures/fieldAuthorityRefusal.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
 import { consumeAndBindAgentAuthorityCapability } from "./ipc.js";
 import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
@@ -119,6 +124,7 @@ function setup(
   settings: {
     omit?: string;
     lateResult?: boolean;
+    resultSummary?: string;
     holdLoop?: boolean;
     allowUpdate?: boolean;
     options?: Partial<MastraTurnOwnerOptions>;
@@ -180,7 +186,12 @@ function setup(
               onToolResult(event) {
                 if (settings.lateResult)
                   deliver = () => input.onToolResult?.(event);
-                else input.onToolResult?.(event);
+                else
+                  input.onToolResult?.(
+                    settings.resultSummary
+                      ? { ...event, summary: settings.resultSummary }
+                      : event,
+                  );
               },
             });
             loopEnd.resolve();
@@ -1175,6 +1186,7 @@ it.each([
     "event relation version conflict: expected cause/effect versions 1/1, related true; found 2/1, related false",
     "failed",
   ],
+  [relation, `lost result: ${refusals.remove_event_relation}`, "unknown"],
   [remove, "unknown", "unknown"],
   [
     remove,
@@ -1204,9 +1216,12 @@ it.each([
         toolCallRecords: [
           {
             resultSummary:
-              outcome === "failed"
-                ? AGENT_RUN_FIXED_TEXT_LOCALES.ja.executionFailed
-                : "MASTRA_AGENT_WRITE_RESULT_INVALID",
+              outcome === "unknown"
+                ? "MASTRA_AGENT_WRITE_RESULT_INVALID"
+                : call === relation &&
+                    message.startsWith("NEX_FIELD_AUTHORITY_DENIED")
+                  ? ja
+                  : AGENT_RUN_FIXED_TEXT_LOCALES.ja.executionFailed,
           },
         ],
       },
@@ -1214,6 +1229,125 @@ it.each([
     expect(h.writer).toHaveBeenCalledOnce();
   },
 );
+
+const sceneLink = { eventId: "e1", sceneId: "scene" };
+const writes = [
+  ["update_codex_entry", { id: "c", name: "new" }, "agentCodexUpdate"],
+  [
+    "update_foreshadow",
+    { id: "h", baseVersion: 1, title: "new" },
+    "agentForeshadowUpdate",
+  ],
+  [update.name, update.input, "agentEventUpdate"],
+  ["stamp_scene_event", sceneLink, "agentSceneEventLink"],
+  ["unstamp_scene_event", sceneLink, "agentSceneEventUnlink"],
+  [
+    "set_event_participants",
+    { eventId: "e1", codexEntryIds: [] },
+    "agentEventSetParticipants",
+  ],
+  ["add_event_relation", relation.input, "agentEventRelationAdd"],
+  [relation.name, relation.input, "agentEventRelationRemove"],
+  [tree.name, tree.input, null],
+] as const;
+
+for (const [name, input, method] of writes) {
+  it.each([refusals[name], ...otherFailures])(
+    `${name}: 行と次の送信を区別する %s`,
+    async (message) => {
+      const h = setup([{ id: "call", name, input }], {
+        omit: "flag",
+        options: {
+          loadReadBindings: async () => ({
+            ...(await import("./mastraTurnReadBindings.js")),
+            canResolveCodexEntries: async () => true,
+            canResolveForeshadow: async () => true,
+          }),
+        },
+      });
+      const read = h.backend.dbExecute;
+      h.backend.dbExecute = async (sql, ...rest) =>
+        sql.includes("SELECT version FROM codex_entries")
+          ? JSON.stringify({ rows: [{ version: 1 }] })
+          : read(sql, ...rest);
+      if (method) {
+        h.writer.mockRejectedValueOnce(new Error(message));
+        Object.assign(h.backend, { [method]: h.writer });
+      }
+      const turn = h.start();
+      if (name === relation.name || name === tree.name) {
+        await h.opened(false);
+        h.answer();
+      }
+      if (!method) {
+        const q = await h.question;
+        await h.owner.answer(h.context, {
+          requestId: q.requestId,
+          result: {
+            name,
+            toolCallId: q.toolCallId,
+            summary: message,
+            error: message,
+            tokensUsed: 0,
+            content: null,
+          },
+        });
+      }
+      const result = await turn;
+      if (method) expect(h.writer).toHaveBeenCalledOnce();
+      const error =
+        (name === "update_event" || name === "set_event_participants") &&
+        message === otherFailures[0]
+          ? "Read event 'e1' with get_event_detail before changing its note or participants, or deleting it."
+          : message;
+      expect(h.model.mock.calls[1]?.[0]).toMatchObject({
+        messages: expect.arrayContaining([
+          {
+            role: "tool_result",
+            toolUseId: "call",
+            isError: true,
+            content: `Error: ${error}`,
+          },
+        ]),
+      });
+      expect(result).toMatchObject({
+        loopResult: {
+          toolCallRecords: [
+            {
+              name,
+              resultSummary: message === refusals[name] ? ja : error,
+              tokensUsed: 0,
+            },
+          ],
+        },
+      });
+    },
+  );
+}
+
+it("成功した出来事の題が権限の符号を含んでも行を保つ", async () => {
+  const title = "題 NEX_FIELD_AUTHORITY_DENIED";
+  // 通常の Native は completed だけを返すので、SDK の行にも題を載せて境界を確かめる。
+  const h = setup([{ ...update, input: { eventId: "e1", title } }], {
+    resultSummary: title,
+  });
+  h.backend.agentEventUpdate = h.writer;
+  await expect(h.start()).resolves.toMatchObject({
+    loopResult: {
+      toolCallRecords: [{ resultSummary: title, undoId: "undo-first" }],
+    },
+  });
+});
+
+it("読み取りの結果に権限の符号があっても行を保つ", async () => {
+  const resultSummary = "NEX_FIELD_AUTHORITY_DENIED";
+  const h = setup([{ id: "plan", name: "get_session_plan", input: {} }], {
+    resultSummary,
+  });
+  await expect(h.start()).resolves.toMatchObject({
+    loopResult: { toolCallRecords: [{ resultSummary }] },
+  });
+});
 
 it("委譲中に承認しても受付から60秒で決着し、後続は委譲の終了まで待つ", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
