@@ -20,7 +20,7 @@ import {
   MASTRA_AGENT_TURN_PROGRESS_EVENT,
   type NapiBackendLike,
 } from "@/../electron/shared/ipcContract";
-import { ensureTokenizer } from "@/features/chat/contextBuilder";
+import * as contextBuilder from "@/features/chat/contextBuilder";
 import * as bridge from "@/lib/tauri";
 import * as engine from "./chatTurnMastraEngine";
 import { holdAgentRows } from "./chatTurnUserRow";
@@ -268,7 +268,7 @@ const events: {
   sendMainEventToWindow(id: number, channel: string, payload: unknown): boolean;
 } = await import(eventsPath);
 // Main の通信検査を有効にする前に renderer のローカル WASM を初期化する。
-await ensureTokenizer();
+await contextBuilder.ensureTokenizer();
 
 beforeAll(async () => {
   engineDependencies = await loadMastraTurnEngineDependencies();
@@ -574,13 +574,13 @@ describe("Mastra turn wiring", () => {
     ).toBeLessThan(source.indexOf("turnRuntime.tryMastraTurn({"));
   });
 
-  it("keeps the legacy agent path for a refused or ineligible Mastra turn", () => {
+  it("Mastra の試行がない回だけ従来の Agent 経路に入れる", () => {
     expect(source).toMatch(/if \(useAgentPath\) \{/);
     expect(source).toMatch(
       /if \(mastraResult\?\.kind === "completed"\)[\s\S]*?else \{[\s\S]*?runAgentLoop\(/,
     );
     expect(source).toMatch(
-      /onLegacyFallback: \(\) => \{\s*mastraTurnAdmitted = false;/,
+      /if \(useAgentPath && !mastraAttempted && !enterLegacy\(\)\) return;/,
     );
     expect(source.match(/runAgentLoop\(\{/g)).toHaveLength(1);
     expect(
@@ -1681,7 +1681,7 @@ describe("Mastra の道具だけの返答の保存", () => {
       });
 
       it.each([false, true])(
-        "公開検索の応答中に別会話を表示したとき、従来経路に戻った回だけ元の会話に付ける（Mastra 採用: %s）",
+        "公開検索の応答中に別会話を表示したとき、従来経路の回だけ元の会話に付ける（Mastra 採用: %s）",
         async (admitted) => {
           useAiSettingsStore.setState({
             settings: {
@@ -1707,10 +1707,9 @@ describe("Mastra の道具だけの返答の保存", () => {
             });
           respond({ finalText: "返事", toolCallRecords: [] });
           if (!admitted)
-            mastraMocks.start.mockResolvedValueOnce({
-              kind: "refused",
-              reason: "busy",
-            });
+            vi.spyOn(engine, "createMastraTurnAttempt").mockReturnValueOnce(
+              null,
+            );
           const release = admitted ? holdReply() : wait.release;
           const sending = chat().sendMessage("質問");
           try {
@@ -1722,7 +1721,9 @@ describe("Mastra の道具だけの返答の保存", () => {
               { timeout: 10_000 },
             );
             expect(
-              mastraMocks.start.mock.calls[0]![0].route.webSearch.enabled,
+              admitted
+                ? mastraMocks.start.mock.calls[0]![0].route.webSearch.enabled
+                : reply.mock.calls[0]![6]?.enabled,
             ).toBe(true);
             await chat().selectSession(other.id);
             expect(chat().messages).toEqual([prior]);
@@ -2039,10 +2040,7 @@ describe("Mastra の道具だけの返答の保存", () => {
           },
         }));
         useAiSettingsStore.setState({ settings: initial });
-        mastraMocks.start.mockResolvedValueOnce({
-          kind: "refused",
-          reason: "busy",
-        });
+        vi.spyOn(engine, "createMastraTurnAttempt").mockReturnValueOnce(null);
         vi.mocked(legacy.runAgentLoop).mockRestore();
         vi.spyOn(chatApi, "sendAgentMessage").mockResolvedValue({
           blocks: [{ type: "text", content: "返事" }],
@@ -2186,17 +2184,14 @@ describe("Mastra の道具だけの返答の保存", () => {
       expect(request.loop.fallbackSystem).toBe("参照の行");
     });
 
-    it("busy から従来経路に移った回の実行中は別の会話を開始せず、終了後は送信できる", async () => {
+    it("従来経路の実行中は別の会話を開始せず、終了後は送信できる", async () => {
       const writing = gate();
       const run = vi.mocked(legacy.runAgentLoop).getMockImplementation()!;
       vi.mocked(legacy.runAgentLoop).mockImplementationOnce(async (options) => {
         await writing.promise;
         return run(options);
       });
-      mastraMocks.start.mockResolvedValueOnce({
-        kind: "refused",
-        reason: "busy",
-      });
+      vi.spyOn(engine, "createMastraTurnAttempt").mockReturnValueOnce(null);
       const sending = chat().sendMessage("質問 A");
       try {
         await vi.waitFor(() =>
@@ -2209,7 +2204,7 @@ describe("Mastra の道具だけの返答の保存", () => {
           ),
         });
         await chat().sendMessage("質問 B");
-        expect(mastraMocks.start).toHaveBeenCalledOnce();
+        expect(mastraMocks.start).not.toHaveBeenCalled();
         expect(legacy.runAgentLoop).toHaveBeenCalledOnce();
         expect(chat().messages).toEqual([prior]);
       } finally {
@@ -2217,7 +2212,7 @@ describe("Mastra の道具だけの返答の保存", () => {
         await sending;
       }
       await chat().sendMessage("質問 B");
-      expect(mastraMocks.start).toHaveBeenCalledTimes(2);
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
     });
 
     it.each(["busy", "対象外"])(
@@ -2261,17 +2256,70 @@ describe("Mastra の道具だけの返答の保存", () => {
       },
     );
 
-    it("手動で上限に達したら再送も旧経路への移行もせずに失敗する", async () => {
-      mastraMocks.start.mockResolvedValueOnce({
-        kind: "refused",
-        reason: "capacity",
+    it("Mastra の準備に失敗した回は要約を送らない", async () => {
+      const messages = Array.from({ length: 12 }, (_, i) => ({
+        ...admission.userMessage,
+        id: `history-${i}`,
+        role: i % 2 ? ("assistant" as const) : ("user" as const),
+        content: `history ${i}`,
+      }));
+      useChatStore.setState({ messages });
+      vi.mocked(chatApi.listMessages).mockResolvedValue(messages);
+      const budgets = contextBuilder.allocateLayerBudgets;
+      vi.spyOn(contextBuilder, "allocateLayerBudgets").mockImplementation(
+        (...args) => ({ ...budgets(...args), l5: 1 }),
+      );
+      const summarize = vi
+        .spyOn(chatApi, "sendChatMessageWithThinking")
+        .mockRejectedValue(new Error("unexpected summary"));
+      mastraMocks.flushSceneWrites.mockRejectedValueOnce(new Error("flush"));
+
+      await chat().sendMessage("質問");
+
+      expect(mastraMocks.flushSceneWrites).toHaveBeenCalledOnce();
+      expect(summarize).not.toHaveBeenCalled();
+      expect(chat().error).toBe(i18next.t("common.error"));
+    });
+
+    it.each(["capacity", "busy", "preflight", "setup"])(
+      "手動送信で Mastra を開始できないときは再送せず汎用の失敗を知らせる: %s",
+      async (reason) => {
+        const error = vi.spyOn(toast, "error").mockReturnValue("test");
+        if (reason === "preflight")
+          mastraMocks.flushSceneWrites.mockRejectedValueOnce(
+            new Error("flush"),
+          );
+        else if (reason === "setup")
+          mastraMocks.listenProgress.mockRejectedValueOnce(
+            new Error("listener"),
+          );
+        else
+          mastraMocks.start.mockResolvedValueOnce({ kind: "refused", reason });
+        await chat().sendMessage("質問");
+        expect(mastraMocks.start).toHaveBeenCalledTimes(
+          reason === "preflight" || reason === "setup" ? 0 : 1,
+        );
+        expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+        expect(chat().error).toBe(i18next.t("common.error"));
+        expect(error).toHaveBeenCalledWith(i18next.t("common.error"));
+        expect(savedAssistants()).toEqual([]);
+        expect(chat().isStreaming).toBe(false);
+        expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
+      },
+    );
+
+    it("開始前に中止した回は再送せず、失敗にも返答にも残さない", async () => {
+      mastraMocks.start.mockImplementationOnce(() => {
+        chat().stopGeneration();
+        return { kind: "cancelled-before-dispatch" };
       });
       await chat().sendMessage("質問");
       expect(mastraMocks.start).toHaveBeenCalledOnce();
       expect(legacy.runAgentLoop).not.toHaveBeenCalled();
-      expect(chat().error).toBeTruthy();
+      expect(chat().error).toBeNull();
       expect(chat().isStreaming).toBe(false);
-      expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
+      expect(chat().messages).toEqual([]);
+      expect(savedAssistants()).toEqual([]);
     });
 
     it("移動後の差分を混ぜず、起点の本文と道具の記録を一度だけ保存してから返す", async () => {
@@ -3079,6 +3127,60 @@ describe("Mastra の道具だけの返答の保存", () => {
     return useChatStore.getState().regenerate(original.id);
   }
 
+  it.each([false, true])(
+    "Agent オフの初回の Web 検索は門が閉じていれば従来経路に入る（受理前に停止: %s）",
+    async (stop) => {
+      // 門の閉鎖を他の試験と共有しない。
+      const fresh = await vi.importActual<typeof engine>(
+        `./chatTurnMastraEngine.ts?closed=${stop}`,
+      );
+      vi.spyOn(engine, "createMastraTurnAttempt").mockImplementationOnce(
+        fresh.createMastraTurnAttempt,
+      );
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+        },
+      });
+      useChatStore.setState({ agentMode: false, ragEnabled: true });
+      mastraMocks.start.mockResolvedValueOnce({
+        kind: "refused",
+        reason: "gate-closed",
+      });
+      vi.mocked(legacy.runAgentLoop).mockRestore();
+      const run = legacy.runAgentLoop;
+      const loop = vi.spyOn(legacy, "runAgentLoop");
+      if (stop)
+        loop.mockImplementationOnce((options) => {
+          useChatStore.getState().stopGeneration();
+          return run(options);
+        });
+      const sendAgent = vi
+        .spyOn(chatApi, "sendAgentMessage")
+        .mockResolvedValue({
+          blocks: [{ type: "text", content: "返事" }],
+          stopReason: "end_turn",
+        });
+      const error = vi.spyOn(toast, "error").mockReturnValue("test");
+      let draft = "質問";
+      await useChatStore.getState().sendMessage(draft, undefined, {
+        _onAccepted: () => {
+          draft = "";
+        },
+      });
+
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      expect(loop).toHaveBeenCalledOnce();
+      expect(sendAgent).toHaveBeenCalledTimes(stop ? 0 : 1);
+      if (!stop) expect(sendAgent.mock.calls[0]![6]?.enabled).toBe(true);
+      expect(draft).toBe(stop ? "質問" : "");
+      expect(error).not.toHaveBeenCalled();
+      expect(useChatStore.getState().error).toBeNull();
+    },
+  );
+
   it.each(["openrouter", "anthropic"] as const)(
     "公開 RAG は開始時の Web 検索設定だけを %s に渡し、検証済みの引用を表示する",
     async (provider) => {
@@ -3823,13 +3925,30 @@ describe("Mastra の道具だけの返答の保存", () => {
     "mastra_agent_turn_start rejected: MASTRA_MEMORY_RUN_MISMATCH",
     "mastra_agent_turn_start rejected: MEMORY_ADMISSION_CLOSED",
     "Error: AGENT_AUDIT_NOT_BEGUN",
-  ])("IPC が包んだ内部符号を表示しない: %s", async (message) => {
+  ])("開始失敗時は再送せず内部符号を表示しない: %s", async (message) => {
     const error = vi.spyOn(toast, "error").mockReturnValue("test");
     mastraMocks.start.mockRejectedValueOnce(new Error(message));
     await send();
+    expect(savedAssistants()).toEqual([]);
     expect(useChatStore.getState().error).toBe(i18next.t("common.error"));
     expect(error).toHaveBeenCalledWith(i18next.t("common.error"));
     expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+  });
+
+  it("開始要求の失敗で途中の返答を保存するときも内部符号を残さない", async () => {
+    respond({}, () => {
+      reply("A");
+      throw new Error("MASTRA_AGENT_TURN_FAILED");
+    });
+    await send();
+    expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+    expect(useChatStore.getState().error).toBe(i18next.t("common.error"));
+    expect(savedAssistants()).toHaveLength(1);
+    const [, , text, extra] = savedAssistants()[0]!;
+    expect(text).toBe("A");
+    expect(JSON.parse(extra!.metadata!)).toEqual({
+      runtime_error: i18next.t("common.error"),
+    });
   });
 
   it("IPC が型付きで返した失敗を内部符号のまま表示しない", async () => {
@@ -3971,7 +4090,7 @@ describe("Mastra の道具だけの返答の保存", () => {
     );
   });
 
-  it("read-only tools なら Mastra-only の busy 応答後も legacy で続き、中断記録を閉じない", async () => {
+  it("読取専用の Mastra-only 送信でも busy なら再送せず、中断記録を閉じない", async () => {
     useChatStore.setState({
       sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
         ({ name }) => name === "get_scene",
@@ -3985,7 +4104,8 @@ describe("Mastra の道具だけの返答の保存", () => {
       .getState()
       .sendMessage("read only", undefined, { _mastraOnly: true });
     expect(mastraMocks.start).toHaveBeenCalledOnce();
-    expect(legacy.runAgentLoop).toHaveBeenCalledOnce();
+    expect(legacy.runAgentLoop).not.toHaveBeenCalled();
+    expect(useChatStore.getState().error).toBe(i18next.t("common.error"));
     expect(mastraMocks.notify).not.toHaveBeenCalled();
   });
 
@@ -4135,7 +4255,7 @@ describe("Mastra の道具だけの返答の保存", () => {
     [true, false, D2A_EGRESS_DENIED_MARKER, MASTRA_REGISTERED_TURN_FAILED],
     [true, false, "send error", "send error"],
   ] as const)(
-    "送信失敗時の表示と旧経路の利用: 登録 %s、書き込み %s、理由 %s",
+    "送信失敗時は旧経路で再送せずエラーを表示する: 登録 %s、書き込み %s、理由 %s",
     async (registered, write, failure, expected) => {
       const { main, recorder } = registered
         ? recordedFixture()
@@ -4179,16 +4299,14 @@ describe("Mastra の道具だけの返答の保存", () => {
         });
       } else {
         await expect(result).rejects.toThrow(expected);
-        expect(useChatStore.getState().error).toBe(
-          expected === "send error" ? expected : i18next.t("common.error"),
-        );
       }
+      expect(useChatStore.getState().error).toBe(
+        expected === "send error" ? expected : i18next.t("common.error"),
+      );
       expect(main.writer).toHaveBeenCalledTimes(Number(write));
       if (registered) expect(recorder!.start).toHaveBeenCalledOnce();
       expect(fallback).toHaveBeenCalledTimes(Number(expected === null));
-      expect(legacy.runAgentLoop).toHaveBeenCalledTimes(
-        Number(expected === null),
-      );
+      expect(legacy.runAgentLoop).not.toHaveBeenCalled();
       if (expected === MASTRA_REGISTERED_TURN_FAILED) {
         const rows = savedAssistants();
         expect(rows).toHaveLength(2);
@@ -4697,18 +4815,21 @@ describe("Mastra の道具だけの返答の保存", () => {
     );
 
     it.each([true, false])(
-      "本文を画面に出した後で拒否されても、旧経路へ進まず失敗で終わる: 本文 %s",
+      "受理後に拒否された回は本文の有無によらず再送せず失敗で終わる: 本文 %s",
       async (shown) => {
         respond({ toolCallRecords: [] }, () => {
           if (shown) reply("A");
           return { kind: "refused", reason: "restricted" };
         });
         await send();
-        expect(legacy.runAgentLoop).toHaveBeenCalledTimes(shown ? 0 : 1);
+        expect(legacy.runAgentLoop).not.toHaveBeenCalled();
         if (shown) {
           expect(useChatStore.getState().error).toBeTruthy();
           expect(lastReply().content).toBe("A");
           expect(savedAssistants().map(([, , text]) => text)).toEqual(["A"]);
+        } else {
+          expect(useChatStore.getState().error).toBe(i18next.t("common.error"));
+          expect(savedAssistants()).toEqual([]);
         }
       },
     );
@@ -5060,13 +5181,12 @@ describe("Mastra の道具だけの返答の保存", () => {
     expect(savedAssistants()).toHaveLength(1);
   });
 
-  it("legacy に切り替えた回は道具だけでは保存しない", async () => {
-    mastraMocks.start.mockResolvedValueOnce({
-      kind: "refused",
-      reason: "unsupported",
+  it("Mastra 対象外の回は従来経路で送り、道具だけでは保存しない", async () => {
+    useAiSettingsStore.setState({
+      settings: { ...DEFAULT_AI_SETTINGS, provider: "openai-compatible" },
     });
     await useChatStore.getState().sendMessage("test");
-    expect(mastraMocks.start).toHaveBeenCalledOnce();
+    expect(mastraMocks.start).not.toHaveBeenCalled();
     expect(legacy.runAgentLoop).toHaveBeenCalledOnce();
     expect(savedAssistants()).toEqual([]);
   });
@@ -5397,7 +5517,7 @@ describe("Mastra attempt terminal cleanup", () => {
     expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
   });
 
-  it("falls back to the legacy path when Main reports Gate L closed", async () => {
+  it("Main が門の閉鎖を返すと試行は fallback を返し、次の試行は作らない", async () => {
     _resetPendingAiAuditExecutionsForTests();
     mastraMocks.start.mockReset().mockResolvedValue({
       kind: "refused",
@@ -5418,7 +5538,10 @@ describe("Mastra attempt terminal cleanup", () => {
     await attempt!.preflight;
     const context = executionContext();
 
-    await expect(attempt!.run(context)).resolves.toEqual({ kind: "fallback" });
+    await expect(attempt!.run(context)).resolves.toEqual({
+      kind: "fallback",
+      reason: "gate-closed",
+    });
     expect(context.onLegacyFallback).toHaveBeenCalledOnce();
     expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
     expect(createMastraTurnAttempt(admission, runtime as never)).toBeNull();

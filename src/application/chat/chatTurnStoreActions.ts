@@ -576,7 +576,7 @@ export function createChatTurnStoreActions(
           mastraTurnAdmitted = false;
         },
       };
-      const mastraAttempted = Boolean(mastraTurnAttempt);
+      let mastraAttempted = Boolean(mastraTurnAttempt);
       const mastraInBackground = createMastraBackgroundCheck(
         () => mastraTurnAdmitted,
         () => ports.get().messages,
@@ -586,7 +586,7 @@ export function createChatTurnStoreActions(
         if (!shouldAbortTurn()) notifyRefusal();
         return failBeforeTransport(fallbackRefusal);
       }
-      // 対象外と Main の拒否のどちらも、従来経路は単独の回だけで実行する。
+      // 門が閉じていた回も試行なしと扱い、従来経路の排他権を取る。
       const enterLegacy = () => {
         if (turnLifecycle.claimForSend(sendControl, true)) return true;
         turnCoordinator.abort(sendControl);
@@ -865,11 +865,7 @@ export function createChatTurnStoreActions(
           // チャットパネルで一時選択したモデル(あれば)。role 未設定時に既定より優先する。
           const chatModelOverride =
             useAiSettingsStore.getState().chatModelOverride;
-          // agent ロールの override を実モデルとして解決し、API variant / トークン予算 /
-          // thinking パラメータ / usage 記録を全て実モデルから導出する。これにより
-          // send_agent_message に渡す override（resolveModelForPath / 一時モデル）と
-          // thinking 等が一致する（未設定なら既定モデル = byte-identical）。
-          // 同じ agent ロールのサブエージェントにも、この provider/endpoint/variant を使う。
+          // 予算・thinking・使用量と同じロールのサブエージェントには、送信時の実モデルを使う。
           const agentRole = resolveRolePathConfig(
             "chat_agent_main",
             undefined,
@@ -1072,8 +1068,11 @@ export function createChatTurnStoreActions(
               agentLoopResult = mastraResult.result;
             } else {
               if (fallbackRefusal) throw fallbackRefusal;
-              if (mastraAttempted && !enterLegacy()) return;
-              mastraTurnAdmitted = false;
+              if (mastraResult?.reason === "gate-closed") {
+                mastraAttempted = false;
+                if (!enterLegacy()) return;
+              }
+              if (mastraAttempted) throw new Error("MASTRA_AGENT_TURN_FAILED");
               const runWithUiLimit = withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({
                 messages: agentMsgs,
@@ -1349,7 +1348,8 @@ export function createChatTurnStoreActions(
               return;
             }
           }
-          const { msg, fixed, kind } = chatFailure(e, mastraTurnAdmitted);
+          // 開始を断られて受理状態が解除されても、試行した回の内部符号は表示・保存しない。
+          const { msg, fixed, kind } = chatFailure(e, mastraAttempted);
           if (!transportStarted) removeOwnedTurnMessages();
           else if (
             (await recovery.preserveFailedTurn(e, fixed ?? msg, {
