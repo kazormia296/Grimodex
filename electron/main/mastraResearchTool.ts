@@ -12,6 +12,7 @@ import type {
 } from "../shared/mastraAgentTurnWire.js";
 import { createMastraUiToolDefinitions } from "../shared/mastraUiToolDefinitions.js";
 import { createResearchExposureUnion } from "../shared/researchExposure.js";
+import { TURN_PAYLOAD_SAFETY_MARGIN_TOKENS } from "../shared/turnPayloadFinalizer.js";
 import {
   RESEARCH_SUBAGENT_TOOL,
   RESEARCH_TOOL_DEFINITION,
@@ -64,8 +65,14 @@ export function createResearchTool(
     createReads,
     ...loop
   } = options;
-  const { tokenBudget, maxToolCalls, maxUserQuestions, research } =
-    request.loop;
+  const {
+    tokenBudget,
+    maxToolCalls,
+    maxUserQuestions,
+    contextWindow,
+    requestMaxOutputTokens,
+    research,
+  } = request.loop;
   if (!research) throw new Error("MASTRA_AGENT_TURN_INVALID");
   const countTokens = (text: string) => readContext.tokenizer.countTokens(text);
   const callBox = { value: 0 };
@@ -165,6 +172,10 @@ export function createResearchTool(
           tokenBudget,
           maxToolCalls,
           maxUserQuestions,
+          inputWindowTokens:
+            contextWindow -
+            requestMaxOutputTokens -
+            TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
           countTokens,
           toolDefinitions,
           bindings,

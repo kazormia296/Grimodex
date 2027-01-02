@@ -100,8 +100,9 @@ export function createLegacyAgentApprovalHold({
       const toolCalls = [];
       for (const block of response.blocks) {
         if (!isRecord(block) || block.type !== "tool_use") continue;
-        const { id, name, input } = block;
+        const { id, name, input, inputUnreadable } = block;
         if (
+          inputUnreadable !== true &&
           nonEmptyString(id) &&
           typeof name === "string" &&
           AGENT_APPROVAL_PROTECTED_TOOLS.has(name) &&

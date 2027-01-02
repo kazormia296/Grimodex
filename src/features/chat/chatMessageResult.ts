@@ -1,3 +1,5 @@
+import type { AiAuditJsonObject } from "@/features/ai-audit/types";
+import type { AgentLLMResponse } from "./agent/agentTypes";
 import type { ChatResponsePayload } from "./singleShotTransport";
 
 export interface ChatMessageResult {
@@ -13,6 +15,18 @@ export interface ChatMessageResult {
   /** Prompt cache reads/writes when the provider reported them. */
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+}
+
+/** 監査に残す応答。引数を読めなかった印は、道具を断るためだけの物なので残さない。 */
+export function auditedAgentResponse(
+  response: AgentLLMResponse,
+): AiAuditJsonObject {
+  const blocks = response.blocks.map((block) => {
+    if (block.type !== "tool_use" || !block.inputUnreadable) return block;
+    const { type, id, name, input } = block;
+    return { type, id, name, input };
+  });
+  return { ...response, blocks } as unknown as AiAuditJsonObject;
 }
 
 /** Project a single-shot response onto the plain-text chat result. */

@@ -1074,18 +1074,31 @@ pub(crate) fn rebind_bulk_event_versions(
     if versions.is_empty() {
         return Ok(());
     }
+    // 1 件だけの時は、その id を含む行だけを読む。履歴の JSON の中と同じ書き方の id で探す。
+    let only = match versions.len() {
+        1 => versions
+            .keys()
+            .next()
+            .map(serde_json::to_string)
+            .transpose()?,
+        _ => None,
+    };
     let rows = conn
         .prepare(
             "SELECT id, before_json, after_json FROM undo_journal
-              WHERE project_id = ?1 AND entity_kind = ?2",
+              WHERE project_id = ?1 AND entity_kind = ?2
+                AND (?3 IS NULL OR instr(before_json, ?3) > 0 OR instr(after_json, ?3) > 0)",
         )?
-        .query_map([project_id, BULK_ENTITY_KIND], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                [row.get_ref(1)?, row.get_ref(2)?]
-                    .map(|value| value.as_str().ok().map(str::to_owned)),
-            ))
-        })?
+        .query_map(
+            rusqlite::params![project_id, BULK_ENTITY_KIND, only],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    [row.get_ref(1)?, row.get_ref(2)?]
+                        .map(|value| value.as_str().ok().map(str::to_owned)),
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (journal_id, sides) in rows {
         for (column, raw) in ["before_json", "after_json"].into_iter().zip(sides) {
