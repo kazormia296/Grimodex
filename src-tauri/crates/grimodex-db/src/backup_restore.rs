@@ -46,8 +46,23 @@ pub struct InstallStagedOptions<'a> {
     /// preflight may rewrite SQLite page layout. Normal backup restores use
     /// this as the exactly-once Epoch identity seed.
     pub restore_source_digest: Option<String>,
+    /// Cloud sync (ADR 017): the stricter terms under which a received
+    /// snapshot may replace the live database.
+    pub(crate) sync: Option<SyncInstallTerms<'a>>,
     #[cfg(feature = "test-failpoints")]
     pub failpoint: Option<RestoreFailpoint>,
+}
+
+/// What a cloud sync install demands on top of a normal restore.
+pub(crate) struct SyncInstallTerms<'a> {
+    /// The live clock the decision to replace was based on. Anything written
+    /// since then stops the install.
+    pub(crate) expected_live: &'a crate::write_clock::DbClock,
+    /// Name prefix of the mandatory copy of the replaced database.
+    pub(crate) copy_prefix: &'static str,
+    /// Filled while the image is prepared, before the live file is touched.
+    pub(crate) installed: &'a mut Option<crate::sync_snapshot::SyncContentState>,
+    pub(crate) displaced: &'a mut Option<PathBuf>,
 }
 
 #[cfg(feature = "test-failpoints")]
@@ -92,6 +107,7 @@ impl<'a> InstallStagedOptions<'a> {
             on_reopened: Some(Box::new(on_reopened)),
             exclusive_lease: None,
             restore_source_digest: None,
+            sync: None,
             #[cfg(feature = "test-failpoints")]
             failpoint: None,
         }
@@ -108,6 +124,7 @@ impl<'a> InstallStagedOptions<'a> {
             on_reopened: Some(Box::new(on_reopened)),
             exclusive_lease: None,
             restore_source_digest: None,
+            sync: None,
             failpoint: Some(failpoint),
         }
     }
@@ -119,6 +136,7 @@ impl<'a> InstallStagedOptions<'a> {
             on_reopened: None,
             exclusive_lease: Some(exclusive_lease),
             restore_source_digest: None,
+            sync: None,
             #[cfg(feature = "test-failpoints")]
             failpoint: None,
         }
@@ -135,6 +153,7 @@ impl<'a> InstallStagedOptions<'a> {
             on_reopened: None,
             exclusive_lease: Some(exclusive_lease),
             restore_source_digest: None,
+            sync: None,
             failpoint: Some(failpoint),
         }
     }
@@ -479,7 +498,7 @@ pub fn create_persistent_live_safety_artifact(
     workspace: &Path,
     db_path: &Path,
 ) -> AppResult<LiveSafetyArtifact> {
-    live_safety_artifact(workspace, db_path, || {})
+    live_safety_artifact(workspace, db_path, RESTORE_COPY_PREFIX, || {})
 }
 
 /// [`create_persistent_live_safety_artifact`] for a caller that holds SQLite
@@ -488,15 +507,19 @@ pub fn create_persistent_live_safety_artifact(
 fn live_safety_artifact(
     workspace: &Path,
     db_path: &Path,
+    copy_prefix: &str,
     before_raw_copy: impl FnOnce(),
 ) -> AppResult<LiveSafetyArtifact> {
     let backups_dir = workspace.join("backups");
     std::fs::create_dir_all(&backups_dir).map_err(anyhow::Error::from)?;
-    let (stamp, _reserved) =
-        reserve_restore_copy_stamp(&backups_dir, next_restore_copy_time(&backups_dir))
-            .map_err(anyhow::Error::from)?;
+    let (stamp, _reserved) = reserve_restore_copy_stamp(
+        &backups_dir,
+        copy_prefix,
+        next_restore_copy_time(&backups_dir, copy_prefix),
+    )
+    .map_err(anyhow::Error::from)?;
 
-    let logical = backups_dir.join(format!("{RESTORE_COPY_PREFIX}{stamp}.db"));
+    let logical = backups_dir.join(format!("{copy_prefix}{stamp}.db"));
     let pending = PendingSnapshot::create(&logical)?;
     let logical_result =
         capture_live_snapshot(db_path).and_then(|snapshot| snapshot.write_scrubbed(&pending.path));
@@ -518,7 +541,7 @@ fn live_safety_artifact(
             tracing::warn!(
                 "restore: source integrity check confirmed corruption after logical snapshot failed ({error}); writing forensic bundle"
             );
-            let dir = backups_dir.join(format!("grimodex-pre-restore-{stamp}.forensic"));
+            let dir = backups_dir.join(format!("{copy_prefix}{stamp}.forensic"));
             std::fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
             before_raw_copy();
             copy_raw_sqlite_forensic_bundle(db_path, &dir)?;
@@ -531,15 +554,16 @@ fn live_safety_artifact(
 /// 復元前の退避の名前に使う日時を、`time_ms` から順に探して 1 つ取る。同じ日時の退避がある時は
 /// 次の 1 ミリ秒へ進み、既にある物を書き換えない。返した `CleanupPath` を持つ間は目印の file があり、
 /// 同時に動くほかの復元は同じ日時を取れない。
-fn reserve_restore_copy_stamp(
+pub(crate) fn reserve_restore_copy_stamp(
     backups_dir: &Path,
+    prefix: &str,
     time_ms: i64,
 ) -> io::Result<(String, CleanupPath)> {
     for time_ms in time_ms..time_ms.saturating_add(1000) {
         let Some(stamp) = restore_copy_stamp(time_ms) else {
             break;
         };
-        let path = |suffix: &str| backups_dir.join(format!("{RESTORE_COPY_PREFIX}{stamp}{suffix}"));
+        let path = |suffix: &str| backups_dir.join(format!("{prefix}{stamp}{suffix}"));
         let reserved = path(".reserved");
         match OpenOptions::new()
             .write(true)
@@ -567,8 +591,11 @@ fn reserve_restore_copy_stamp(
 
 /// 復元の前に書いておいた gzip の控えを、復元前の退避の名前に付け替える。
 fn name_as_restore_copy(backups_dir: &Path, copy: &Path) -> io::Result<()> {
-    let (stamp, _reserved) =
-        reserve_restore_copy_stamp(backups_dir, next_restore_copy_time(backups_dir))?;
+    let (stamp, _reserved) = reserve_restore_copy_stamp(
+        backups_dir,
+        RESTORE_COPY_PREFIX,
+        next_restore_copy_time(backups_dir, RESTORE_COPY_PREFIX),
+    )?;
     let named = backups_dir.join(format!("{RESTORE_COPY_PREFIX}{stamp}.db.gz"));
     crate::fs_replace::rename_replace_with_retry(copy, &named)?;
     crate::sync_parent_dir(&named);
@@ -661,6 +688,92 @@ fn sync_path(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+/// Turns a verified candidate into the exact image that becomes current: a new
+/// restore Epoch and lineage, no author declarations, no transient run data.
+pub(crate) fn prepare_staged_image(
+    staged_plain: &Path,
+    restore_seed: &str,
+    live_c2zc_marker: Option<i64>,
+    record_sync_source: bool,
+    #[cfg(feature = "test-failpoints")] failpoint: Option<RestoreFailpoint>,
+) -> AppResult<(
+    crate::migration_supervisor::InstalledImageToken,
+    Option<crate::sync_snapshot::SyncContentState>,
+)> {
+    if let Err(error) = crate::migration_supervisor::seal_sqlite_image(staged_plain) {
+        return Err(anyhow::anyhow!(
+            "復元候補の seal に失敗したため中止しました（live未置換）: {error}"
+        )
+        .into());
+    }
+    let restore_identity = format!(
+        "restore-image-sha256:{}",
+        restore_seed.strip_prefix("sha256:").unwrap_or(restore_seed)
+    );
+    #[cfg(feature = "test-failpoints")]
+    hit_restore_failpoint(failpoint, RestoreFailpoint::BeforeRestoreEpochMint)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let mut sync_state = None;
+    let installed = {
+        let staged_database = Database::new(staged_plain)
+            .map_err(|error| anyhow::anyhow!("RESTORE_STAGED_DB_OPEN_FAILED: {error}"))?;
+        let staged_c2zc_marker = staged_database
+            .with_conn(Database::read_c2zc_cutover_marker)
+            .map_err(|error| {
+                anyhow::anyhow!("NEX_C2ZC_RESTORE_CANDIDATE_MARKER_READ_FAILED: {error}")
+            })?;
+        ensure_restore_c2zc_authority_not_downgraded(live_c2zc_marker, staged_c2zc_marker)?;
+        // A restore never carries an author's body declaration into the
+        // workspace (CB-1): clear the two declaration columns of every
+        // project before the image can become current.
+        crate::narrative_extraction::scene_body_declaration::clear_all_scene_body_declarations_for_staged_restore(
+            &staged_database,
+        )
+        .map_err(|error| anyhow::anyhow!("RESTORE_DECLARATION_CLEAR_FAILED: {error}"))?;
+        ensure_restore_epochs_for_workspace(&staged_database, &restore_identity)
+            .map_err(|error| anyhow::anyhow!("RESTORE_EPOCH_MINT_FAILED: {error}"))?;
+        // The staged image becomes a different database file for every reader of
+        // the commit sequence, and the sequence can return to a value it held
+        // before. Rotate the lineage here — after `preflight_candidate` migrated
+        // the staged copy (so the clock and lineage tables exist even for an old
+        // backup) and before the live image is replaced — so restoring the same
+        // backup twice still yields a distinct lineage each time (DR-DBC-3).
+        staged_database
+            .with_conn(|conn| crate::write_clock::rotate_db_lineage(conn).map(drop))
+            .map_err(|error| anyhow::anyhow!("RESTORE_LINEAGE_ROTATE_FAILED: {error}"))?;
+        if let Err(error) = staged_database
+            .rebuild_fts_if_stale()
+            .and_then(|()| staged_database.flush_pending_codex_fts())
+        {
+            tracing::warn!("restore: staged FTS refresh after Epoch mint failed: {error}");
+        }
+        if record_sync_source {
+            staged_database
+                .with_conn(|conn| crate::sync_install::record_installed_source(conn, restore_seed))
+                .map_err(|error| anyhow::anyhow!("SYNC_SOURCE_RECORD_FAILED: {error}"))?;
+        }
+        drop(staged_database);
+        // Scrub before sealing the candidate and recording the installed digest.
+        crate::agent_runs::scrub_snapshot_copy(staged_plain)?;
+        // The state the next "was anything written?" check compares against.
+        if record_sync_source {
+            sync_state = Some(crate::sync_snapshot::read_content_state_at(staged_plain)?);
+        }
+        crate::migration_supervisor::seal_sqlite_image(staged_plain)
+            .map_err(|error| anyhow::anyhow!("RESTORE_STAGED_EPOCH_SEAL_FAILED: {error}"))?;
+        crate::migration_supervisor::installed_image_token_from_sealed(
+            staged_plain,
+            grimodex_core::SCHEMA_VERSION,
+            None,
+        )
+        .map_err(|error| anyhow::anyhow!("RESTORE_STAGED_EPOCH_DIGEST_FAILED: {error}"))?
+    };
+    #[cfg(feature = "test-failpoints")]
+    hit_restore_failpoint(failpoint, RestoreFailpoint::AfterRestoreEpochMint)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    Ok((installed, sync_state))
+}
+
 pub fn install_staged_workspace_db(
     ws_state: &WorkspaceState,
     ws_path: &Path,
@@ -698,69 +811,17 @@ pub fn install_staged_workspace_db(
         None => crate::migration_supervisor::digest_sha256_file(staged_plain)
             .map_err(|error| anyhow::anyhow!("RESTORE_CANDIDATE_DIGEST_FAILED: {error}"))?,
     };
-    if let Err(error) = crate::migration_supervisor::seal_sqlite_image(staged_plain) {
-        return Err(anyhow::anyhow!(
-            "復元候補の seal に失敗したため中止しました（live未置換）: {error}"
-        )
-        .into());
+    let (installed, sync_state) = prepare_staged_image(
+        staged_plain,
+        &restore_seed,
+        live_c2zc_marker,
+        options.sync.is_some(),
+        #[cfg(feature = "test-failpoints")]
+        options.failpoint,
+    )?;
+    if let Some(sync) = options.sync.as_mut() {
+        *sync.installed = sync_state;
     }
-    let restore_identity = format!(
-        "restore-image-sha256:{}",
-        restore_seed
-            .strip_prefix("sha256:")
-            .unwrap_or(restore_seed.as_str())
-    );
-    #[cfg(feature = "test-failpoints")]
-    hit_restore_failpoint(options.failpoint, RestoreFailpoint::BeforeRestoreEpochMint)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let installed = {
-        let staged_database = Database::new(staged_plain)
-            .map_err(|error| anyhow::anyhow!("RESTORE_STAGED_DB_OPEN_FAILED: {error}"))?;
-        let staged_c2zc_marker = staged_database
-            .with_conn(Database::read_c2zc_cutover_marker)
-            .map_err(|error| {
-                anyhow::anyhow!("NEX_C2ZC_RESTORE_CANDIDATE_MARKER_READ_FAILED: {error}")
-            })?;
-        ensure_restore_c2zc_authority_not_downgraded(live_c2zc_marker, staged_c2zc_marker)?;
-        // A restore never carries an author's body declaration into the
-        // workspace (CB-1): clear the two declaration columns of every
-        // project before the image can become current.
-        crate::narrative_extraction::scene_body_declaration::clear_all_scene_body_declarations_for_staged_restore(
-            &staged_database,
-        )
-        .map_err(|error| anyhow::anyhow!("RESTORE_DECLARATION_CLEAR_FAILED: {error}"))?;
-        ensure_restore_epochs_for_workspace(&staged_database, &restore_identity)
-            .map_err(|error| anyhow::anyhow!("RESTORE_EPOCH_MINT_FAILED: {error}"))?;
-        // The staged image becomes a different database file for every reader of
-        // the commit sequence, and the sequence can return to a value it held
-        // before. Rotate the lineage here — after `preflight_candidate` migrated
-        // the staged copy (so the clock and lineage tables exist even for an old
-        // backup) and before the live image is replaced — so restoring the same
-        // backup twice still yields a distinct lineage each time (DR-DBC-3).
-        staged_database
-            .with_conn(|conn| crate::write_clock::rotate_db_lineage(conn).map(drop))
-            .map_err(|error| anyhow::anyhow!("RESTORE_LINEAGE_ROTATE_FAILED: {error}"))?;
-        if let Err(error) = staged_database
-            .rebuild_fts_if_stale()
-            .and_then(|()| staged_database.flush_pending_codex_fts())
-        {
-            tracing::warn!("restore: staged FTS refresh after Epoch mint failed: {error}");
-        }
-        drop(staged_database);
-        // Scrub before sealing the candidate and recording the installed digest.
-        crate::agent_runs::scrub_snapshot_copy(staged_plain)?;
-        crate::migration_supervisor::seal_sqlite_image(staged_plain)
-            .map_err(|error| anyhow::anyhow!("RESTORE_STAGED_EPOCH_SEAL_FAILED: {error}"))?;
-        crate::migration_supervisor::installed_image_token_from_sealed(
-            staged_plain,
-            grimodex_core::SCHEMA_VERSION,
-            None,
-        )
-        .map_err(|error| anyhow::anyhow!("RESTORE_STAGED_EPOCH_DIGEST_FAILED: {error}"))?
-    };
-    #[cfg(feature = "test-failpoints")]
-    hit_restore_failpoint(options.failpoint, RestoreFailpoint::AfterRestoreEpochMint)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
     // Detached backup maintenance owns an independent SQLite connection, so
     // `wait_for_sole_owner(old.db)` cannot observe it. Wait for the path-scoped
@@ -812,7 +873,10 @@ pub fn install_staged_workspace_db(
 
         // Best-effort user-visible gzip remains optional; mandatory WAL-preserving
         // safety is created below under exclusive lease before sidecar removal.
-        if let Err(error) = std::fs::create_dir_all(&backups_dir) {
+        // Sync keeps only that mandatory copy, so that receiving does not push
+        // the automatic generations out.
+        if options.sync.is_some() {
+        } else if let Err(error) = std::fs::create_dir_all(&backups_dir) {
             tracing::warn!("restore: cannot create backups dir for safety copy: {error}");
         } else {
             // まず自動の世代の名前で書き、復元が成功した時に退避の名前へ付け替える。断った回の
@@ -906,9 +970,39 @@ pub fn install_staged_workspace_db(
         None
     };
 
+    // The watch refuses every commit from here on, so the clock read through it
+    // is the clock of the image that gets replaced.
+    if let Some(sync) = options.sync.as_ref() {
+        let checked = match live_watch.as_ref() {
+            Some(watch) => crate::write_clock::read_db_clock(watch.connection()).and_then(|live| {
+                anyhow::ensure!(
+                    live == *sync.expected_live,
+                    "SYNC_LIVE_CHANGED: the workspace was written after the check"
+                );
+                Ok(())
+            }),
+            None => Err(anyhow::anyhow!("SYNC_LIVE_UNREADABLE")),
+        };
+        if let Err(error) = checked {
+            drop(live_watch);
+            drop(exclusive_lease);
+            return Err(abort_install(
+                ws_state,
+                &db_path,
+                ws_path,
+                detached_active,
+                error,
+            ));
+        }
+    }
+
     // 2) Persistent WAL-preserving safety artifact (retained after success).
+    let copy_prefix = options
+        .sync
+        .as_ref()
+        .map_or(RESTORE_COPY_PREFIX, |sync| sync.copy_prefix);
     let safety_artifact = if live_exists {
-        match live_safety_artifact(ws_path, &db_path, || drop(live_watch.take())) {
+        match live_safety_artifact(ws_path, &db_path, copy_prefix, || drop(live_watch.take())) {
             Ok(artifact) => Some(artifact),
             Err(error) => {
                 drop(exclusive_lease);
@@ -926,6 +1020,25 @@ pub fn install_staged_workspace_db(
     } else {
         None
     };
+
+    // A refused sync leaves no copy behind: the name may be one that is never
+    // rotated. From the session marker on, the copy is part of the recovery.
+    let mut unused_sync_copy = None;
+    if let (Some(sync), Some(artifact)) = (options.sync.as_mut(), safety_artifact.as_ref()) {
+        if let LiveSafetyArtifact::ForensicBundle { .. } = artifact {
+            drop(exclusive_lease);
+            return Err(abort_install(
+                ws_state,
+                &db_path,
+                ws_path,
+                detached_active,
+                anyhow::anyhow!("SYNC_LIVE_UNREADABLE"),
+            ));
+        }
+        let path = artifact.retained_path().to_path_buf();
+        unused_sync_copy = Some(CleanupPath::new(path.clone()));
+        *sync.displaced = Some(path);
+    }
 
     #[cfg(feature = "test-failpoints")]
     if options.failpoint == Some(RestoreFailpoint::AfterRollbackSnapshot) {
@@ -1004,6 +1117,9 @@ pub fn install_staged_workspace_db(
             installed_digest: installed.digest.clone(),
             workspace_identity: crate::migration_supervisor::workspace_identity(ws_path),
         };
+        if let Some(copy) = unused_sync_copy.as_mut() {
+            copy.disarm();
+        }
         if let Err(error) = write_restore_session_marker(ws_path, &marker) {
             drop(exclusive_lease);
             return Err(abort_install(
@@ -1786,17 +1902,17 @@ fn sidecar(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-struct CleanupPath {
+pub(crate) struct CleanupPath {
     path: PathBuf,
     armed: bool,
 }
 
 impl CleanupPath {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -1936,7 +2052,7 @@ pub(crate) fn verify_materialized_backup_digest(
     Ok(actual)
 }
 
-fn copy_path_into(src: &Path, output: &mut File) -> io::Result<()> {
+pub(crate) fn copy_path_into(src: &Path, output: &mut File) -> io::Result<()> {
     let mut reader = BufReader::new(File::open(src)?);
     io::copy(&mut reader, output)?;
     Ok(())
@@ -3447,10 +3563,12 @@ mod tests {
         std::fs::write(path(1, ".db.gz"), b"gz").expect("gz");
         std::fs::create_dir(path(2, ".forensic")).expect("forensic");
 
-        let (first, held) = reserve_restore_copy_stamp(&dir, time).expect("first");
+        let (first, held) =
+            reserve_restore_copy_stamp(&dir, RESTORE_COPY_PREFIX, time).expect("first");
         assert_eq!(first, "20260101-000000003");
         // 1 つ目を持つ間は、同じ日時を取れない。
-        let (second, _) = reserve_restore_copy_stamp(&dir, time).expect("second");
+        let (second, _) =
+            reserve_restore_copy_stamp(&dir, RESTORE_COPY_PREFIX, time).expect("second");
         assert_eq!(second, "20260101-000000004");
         drop(held);
 
