@@ -153,6 +153,127 @@ function start(overrides: Record<string, unknown> = {}) {
   };
 }
 
+describe("調べ役の要求と進捗", () => {
+  const tools = ["run_research"];
+  const research = { instructions: "read", limitMessage: "limit" };
+  it("道具と二つの文を対にして Agent の回だけで受ける", () => {
+    expect(issueOf(start())).toBeNull();
+    expect(issueOf(start({ tools, loop: loop({ research }) }))).toBeNull();
+    expect(issueOf(start({ tools }))).not.toBeNull();
+    expect(issueOf(start({ loop: loop({ research }) }))).not.toBeNull();
+    expect(
+      issueOf(start({ agentOff: true, tools, loop: loop({ research }) })),
+    ).not.toBeNull();
+    for (const value of [
+      null,
+      undefined,
+      {},
+      { instructions: "read" },
+      { ...research, task: "extra" },
+    ]) {
+      expect(
+        issueOf(start({ tools, loop: loop({ research: value }) })),
+      ).not.toBeNull();
+    }
+  });
+
+  it.each(["instructions", "limitMessage"])(
+    "%s の型と単独・合計の長さを調べる",
+    (key) => {
+      const check = (text: unknown, fallbackSystem = "system") =>
+        issueOf(
+          start({
+            tools,
+            loop: loop({
+              research: { ...research, [key]: text },
+              fallbackSystem,
+            }),
+          }),
+        );
+      const max = "x".repeat(MASTRA_AGENT_TURN_CONTROL_MESSAGE_UTF16_MAX);
+      expect(check(max)).toBeNull();
+      expect(check(0)).not.toBeNull();
+      expect(check(max + "x")).not.toBeNull();
+      const system = "s".repeat(
+        MASTRA_AGENT_TURN_TOTAL_TEXT_UTF16_MAX - max.length,
+      );
+      expect(check("", system)).toBeNull();
+      expect(check(max, system)).not.toBeNull();
+    },
+  );
+
+  it("開始・読み・終了で許された鍵だけを受け、終了だけは使用量を要する", () => {
+    const usage = {
+      tokensIn: 1,
+      tokensOut: null,
+      cost: 0.1,
+      cacheReadTokens: null,
+      cacheWriteTokens: 0,
+      totalTokens: 3,
+      requestCount: 1,
+      normalizedActualInputTokens: 1,
+      estimatedInputTokens: 5,
+      deltaInputTokens: -4,
+    };
+    const started = {
+      kind: "research",
+      phase: "started",
+      totalCalls: 0,
+      maxCalls: 5,
+    };
+    const tool = {
+      ...started,
+      phase: "tool",
+      totalCalls: 1,
+      toolName: "get_ui_state",
+    };
+    const finished = { ...started, phase: "finished", totalCalls: 1 };
+    for (const event of [
+      started,
+      tool,
+      { ...tool, toolName: "get_codex_entry" },
+      { ...finished, usage },
+      {
+        ...finished,
+        usage: {
+          ...usage,
+          normalizedActualInputTokens: null,
+          deltaInputTokens: null,
+        },
+      },
+    ]) {
+      expect(parseMastraAgentTurnProgressPayload(progress(event)).ok).toBe(
+        true,
+      );
+    }
+    for (const event of [
+      { ...started, task: "extra" },
+      { ...started, usage },
+      { ...started, maxCalls: 0 },
+      { ...started, phase: "other" },
+      { ...started, toolName: "get_ui_state" },
+      { ...tool, usage },
+      { ...tool, toolName: "run_research" },
+      { ...tool, toolName: "ask_user" },
+      { ...tool, toolName: "other" },
+      { ...tool, totalCalls: -1 },
+      finished,
+      { ...finished, usage, toolName: "get_ui_state" },
+      { ...finished, usage: { ...usage, text: "extra" } },
+      ...[
+        { tokensIn: -1 },
+        { cost: Infinity },
+        { tokensOut: "1" },
+        { requestCount: null },
+        { totalTokens: 1.5 },
+      ].map((invalid) => ({ ...finished, usage: { ...usage, ...invalid } })),
+    ])
+      expect(parseMastraAgentTurnProgressPayload(progress(event)).ok).toBe(
+        false,
+      );
+  });
+});
+
 it("Agent オフの明示は true と道具なしの組だけ受ける", () => {
   expect(parseMastraAgentTurnStartRequest(start({ agentOff: true })).ok).toBe(
     true,
@@ -1199,13 +1320,28 @@ describe("parseMastraAgentTurnStartRequest", () => {
     }
   });
 
-  it("allows only distinct M4, MP-5 UI and MP-6 write tool names", () => {
+  it("読み・画面・書込み・調べ役の名前は重複なく指定できる", () => {
     expect(issueOf(start({ tools: [...M4_READ_TOOL_NAMES] }))).toBeNull();
     expect(issueOf(start({ tools: [...MASTRA_UI_TOOL_NAMES] }))).toBeNull();
     expect(
       issueOf(start({ tools: [...MASTRA_AGENT_WRITE_TOOL_NAMES] })),
     ).toBeNull();
-    expect(MASTRA_AGENT_TURN_TOOLS_MAX).toBe(43);
+    expect(MASTRA_AGENT_TURN_TOOLS_MAX).toBe(44);
+    expect(
+      issueOf(
+        start({
+          tools: [
+            ...M4_READ_TOOL_NAMES,
+            ...MASTRA_UI_TOOL_NAMES,
+            ...MASTRA_AGENT_WRITE_TOOL_NAMES,
+            "run_research",
+          ],
+          loop: loop({
+            research: { instructions: "read", limitMessage: "limit" },
+          }),
+        }),
+      ),
+    ).toBeNull();
     expect(issueOf(start({ tools: ["get_scene"] }))).toBeNull();
     expect(issueOf(start({ tools: ["not_a_tool"] }))).toBe("tools");
     expect(issueOf(start({ tools: ["get_scene", "get_scene"] }))).toBe("tools");
