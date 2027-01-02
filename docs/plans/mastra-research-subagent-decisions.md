@@ -18,6 +18,7 @@
 | 上限の後 | 文を足し、以後の送信は道具を空にする（親の回と同じ）。chat は道具を残す形だが、新しい方式は親に合わせる |
 | 進み具合 | 道具の呼び出しの前に +1。分母は調べ役の道具の上限 |
 | 道具名の入力（runtime） | 省略時は今と同じ。調べ役は読み取りの 24 件だけを宣言・定義する。wire は今も bindings の定義だけ |
+| 版が分からない読み（2027-01-02 の判断） | 調べ役の結果で版が一つでも分からなければ、以後の書込みを止める。`durableMemoryHistory.ts` の `codexReads` にだけ足す。`M4_READ_TOOL_NAMES`・`durableReadTools` には足さない（子が自分を呼べない・履歴の置換の対象を変えない）。再開の履歴では `MASTRA_MEMORY_REENTRY_UNVERIFIABLE` |
 
 ## owner／lifecycle の表（GDX-PRECHECK-001）
 

@@ -106,7 +106,8 @@ function harness(
         !sql.includes("codex_detail") &&
         !/where .*parent_id/i.test(sql)
       ) {
-        return row({
+        // 読み取りの行は SQL の select の列順に並ぶ（Drizzle は位置で読む）。偽の行も同じ順に組む。
+        const fields: Record<string, unknown> = {
           id: "entry",
           name: "Example",
           type: "character",
@@ -114,7 +115,17 @@ function harness(
           summary: "child-visible",
           version: 7,
           project_id: projectId,
-        });
+        };
+        const columns = [
+          ...(/^select (.*?) from /s.exec(sql)?.[1] ?? "").matchAll(
+            /"([a-z_]+)"/g,
+          ),
+        ].map((match) => match[1]!);
+        return row(
+          Object.fromEntries(
+            columns.map((column) => [column, fields[column] ?? null]),
+          ),
+        );
       }
       return row();
     });
@@ -598,6 +609,19 @@ it.each([true, false])(
       ]);
     else expect(step).not.toHaveProperty("exposure");
     expect(h.writer).toHaveBeenCalledTimes(known ? 1 : 0);
+    // 版が分からない読みの後の書込みは、道具が使えないという固定の文で断る（書込みは呼ばれない）。
+    const writeResult = h.sent
+      .at(-1)!
+      .messages.filter(({ role }) => role === "tool_result")
+      .find(
+        (result) => "toolUseId" in result && result.toolUseId === "write-1",
+      );
+    if (known) expect(writeResult).toMatchObject({ isError: false });
+    else
+      expect(writeResult).toMatchObject({
+        content: "Error: Tool not available this turn: create_foreshadow",
+        isError: true,
+      });
   },
 );
 

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createAgentToolLoop } from "../shared/agentEventReads.js";
 import {
   createM4ReadToolDefinitions,
   M4_READ_TOOL_NAMES,
@@ -46,7 +47,7 @@ type ResearchOptions = Pick<
   createReads: typeof createTurnReadBindings;
   readContext: Omit<
     Parameters<typeof createTurnReadBindings>[0],
-    "request" | "toolDefinitions" | "resultTokenCap"
+    "request" | "toolDefinitions" | "resultTokenCap" | "eventReads"
   >;
 };
 
@@ -117,6 +118,8 @@ export function createResearchTool(
       try {
         const child = (reads ??= await createReads({
           ...readContext,
+          // 調べ役の読みの控えは親の回と分ける（親の書込みの根拠に混ぜない）。
+          eventReads: createAgentToolLoop(),
           request: {
             ...request,
             tools: M4_READ_TOOL_NAMES,

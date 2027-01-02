@@ -1,6 +1,7 @@
 import type { ModelMessage } from "ai";
 import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
 import { AGENT_RUN_TOOL_EXPOSURE } from "../../shared/agentRunToolExposure.js";
+import { RESEARCH_SUBAGENT_TOOL } from "../../shared/researchToolDefinitions.js";
 import { SESSION_PLAN_READ_TOOL_NAME } from "../../shared/sessionPlanTools.js";
 import type { AgentWireToolUse } from "./agentWire.js";
 import type {
@@ -26,11 +27,14 @@ export const durableReadTools: ReadonlySet<string> = new Set<string>([
   SESSION_PLAN_READ_TOOL_NAME,
 ]);
 
-const codexReads = new Set<string>(
-  M4_READ_TOOL_NAMES.filter(
+// 調べ役（run_research）は子の読みの版を和集合で返す。版が分からない時は書込みを止めるので、ここにだけ足す。
+// durableReadTools と M4_READ_TOOL_NAMES には足さない（子が自分を呼べない・履歴の置換の対象を変えない）。
+const codexReads = new Set<string>([
+  ...M4_READ_TOOL_NAMES.filter(
     (name) => AGENT_RUN_TOOL_EXPOSURE[name] === "codex",
   ),
-);
+  RESEARCH_SUBAGENT_TOOL,
+]);
 
 // 空配列は「露出した項目なし」。成功した読みで欄が欠けた時だけ版が不明。
 export function missingCodexExposure(
