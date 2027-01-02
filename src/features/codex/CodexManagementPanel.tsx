@@ -239,7 +239,7 @@ function VirtualizedEntryList({
   }
 
   return (
-    <div ref={parentRef} className="flex-1 overflow-y-auto">
+    <div ref={parentRef} className="flex-1 overflow-y-auto gx-corner-scroll">
       <div
         style={{
           height: `${virtualizer.getTotalSize()}px`,
@@ -464,7 +464,7 @@ function CategoryGroupedList({
   }
 
   return (
-    <div ref={containerRef} className="flex-1 overflow-y-auto">
+    <div ref={containerRef} className="flex-1 overflow-y-auto gx-corner-scroll">
       {groups.map((group) => (
         <div key={group.slug}>
           <CategoryGroupHeader
@@ -1364,7 +1364,7 @@ export function CodexManagementPanel({
       tabIndex={-1}
       data-testid="codex-management-panel"
       data-droptarget-id="codex-panel"
-      className="flex h-full flex-col outline-none data-[trash-drop-hover=true]:ring-2 data-[trash-drop-hover=true]:ring-primary/60 data-[trash-drop-hover=true]:ring-inset"
+      className="flex h-full flex-col outline-none data-[trash-drop-hover=true]:ring-2 data-[trash-drop-hover=true]:ring-primary/60 data-[trash-drop-hover=true]:ring-inset data-[trash-drop-hover=true]:rounded-[calc(var(--gx-panel-radius)-1px)]"
     >
       <AnimatePresence>
         {showCommandPalette && (

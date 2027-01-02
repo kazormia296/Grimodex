@@ -451,7 +451,7 @@ export function SnippetPanel() {
     <div
       ref={setRootRef}
       data-droptarget-id="snippets-panel"
-      className="relative flex h-full flex-col data-[trash-drop-hover=true]:ring-2 data-[trash-drop-hover=true]:ring-primary/60 data-[trash-drop-hover=true]:ring-inset"
+      className="relative flex h-full flex-col data-[trash-drop-hover=true]:ring-2 data-[trash-drop-hover=true]:ring-primary/60 data-[trash-drop-hover=true]:ring-inset data-[trash-drop-hover=true]:rounded-[calc(var(--gx-panel-radius)-1px)]"
       data-testid="snippet-panel"
       tabIndex={0}
       onKeyDown={handleKeyDown}
@@ -544,7 +544,7 @@ export function SnippetPanel() {
               </select>
             </div>
 
-            <div className="flex-1 overflow-y-auto">
+            <div className="flex-1 overflow-y-auto gx-corner-scroll">
               {isLoading && (
                 <GridCardSkeletonList
                   testId="snippet-loading"

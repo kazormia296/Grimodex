@@ -89,7 +89,7 @@ export function CommandCenterResultsPanel({
       </div>
       <CommandCenterFilterBar />
       <div
-        className="flex-1 overflow-y-auto"
+        className="flex-1 overflow-y-auto gx-corner-scroll"
         onMouseLeave={() => setHovered(null)}
       >
         {parsedQuery.trim().length === 0 ? (

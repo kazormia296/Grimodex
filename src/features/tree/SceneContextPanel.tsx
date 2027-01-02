@@ -50,7 +50,7 @@ export function SceneContextPanel({ isActive = true }: SlotPanelProps = {}) {
   const __renderResult = (
     <div className="flex h-full flex-col">
       <PanelHeader panelId="codex-quick" />
-      <div className="flex-1 overflow-y-auto">
+      <div className="flex-1 overflow-y-auto gx-corner-scroll">
         <CollapsibleSection
           title={t("sceneContext.codexSection")}
           open={codexOpen}

@@ -504,7 +504,7 @@ export function SessionsPanel({
         </div>
 
         {/* Session list */}
-        <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
+        <div className="flex-1 overflow-y-auto p-2 space-y-0.5 gx-corner-scroll">
           {isLoadingSessions ? (
             <SessionRowSkeletonList testId="sessions-panel-loading" />
           ) : sessions.length === 0 ? (

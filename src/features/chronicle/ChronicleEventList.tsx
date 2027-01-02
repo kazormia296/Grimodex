@@ -176,7 +176,7 @@ export function ChronicleEventList({
         </select>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto gx-corner-scroll">
         {filtered.length === 0 ? (
           <div className="px-3 py-6 text-center text-[11px] text-muted-foreground">
             {t("chronicle.eventListEmpty", "該当するイベントがありません")}

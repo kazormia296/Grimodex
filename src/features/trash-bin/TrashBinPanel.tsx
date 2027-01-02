@@ -158,7 +158,7 @@ export function TrashBinPanel() {
 
       <div className="flex-1 overflow-hidden">
         {reducedMotion ? (
-          <div className="h-full overflow-y-auto">
+          <div className="h-full overflow-y-auto gx-corner-scroll">
             <TrashBinListView
               items={sortedItems}
               isLoading={isLoading}
