@@ -108,9 +108,13 @@ export function readUiState(
   const settingsContent =
     root?.querySelector("[data-settings-category]") ?? null;
   const categoryAttr = settingsContent?.getAttribute("data-settings-category");
+  // 一覧に無いカテゴリは About と同じ値にする。特定のタブだけの値を作ると、
+  // 端末の認証記録の有無が AI に分かる。
   const settingsCategory =
-    settingsCategoryList().find((category) => category.id === categoryAttr)
-      ?.id ?? null;
+    settingsContent === null
+      ? null
+      : (settingsCategoryList().find((category) => category.id === categoryAttr)
+          ?.id ?? "about");
 
   let layoutPreset: UiStateSnapshot["layoutPreset"] = null;
   if (layout.activePresetId !== null) {

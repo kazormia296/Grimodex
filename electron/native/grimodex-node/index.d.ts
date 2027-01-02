@@ -196,7 +196,8 @@ export declare class Backend {
    */
   readLegacyApiKeysForMigration(): Promise<string>
   /**
-   * Main/CI-only build gate. Packaging verifies both release-only features
+   * Main/CI-only build gate. Packaging verifies the release feature set
+   * (`legacy-keyring-migration` on, `licensing` and the eval features off)
    * before electron-builder runs; this method is not registered in renderer
    * IPC and contains no user data.
    */

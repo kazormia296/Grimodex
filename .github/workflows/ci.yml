@@ -1728,10 +1728,10 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           -p grimodex-db --lib same_path_reopen_does_not_retain_the_previous_active_database
 
-      - name: Build licensed MCP sidecar on Windows
+      - name: Build MCP sidecar on Windows
         run: >-
           cargo build --locked --manifest-path src-tauri/Cargo.toml
-          -p grimodex-mcp --bin grimodex-mcp --features licensing
+          -p grimodex-mcp --bin grimodex-mcp
 
       - name: Test profile leases on Windows
         run: >-
@@ -1802,7 +1802,7 @@ jobs:
           }
 
   electron-macos-codex:
-    name: Electron macOS (Codex launch unit test / licensed MCP build)
+    name: Electron macOS (Codex launch unit test / MCP build)
     needs: [changes]
     if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.windows != 'false' }}
     runs-on: macos-15
@@ -1845,10 +1845,10 @@ jobs:
           workspaces: src-tauri
           key: mcp-macos-profile-lease
 
-      - name: Build licensed MCP sidecar on macOS
+      - name: Build MCP sidecar on macOS
         run: >-
           cargo build --locked --manifest-path src-tauri/Cargo.toml
-          -p grimodex-mcp --bin grimodex-mcp --features licensing
+          -p grimodex-mcp --bin grimodex-mcp
 
   electron-native:
     name: Electron native (N-API / release features / MCP)
@@ -1944,28 +1944,37 @@ jobs:
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-development-tests'"
         run: pnpm --dir electron/native/grimodex-node test
 
-      - name: Check both release-only native features
+      - name: Check the release native configuration
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-static'"
+        run: >-
+          cargo check
+          --manifest-path electron/native/grimodex-node/Cargo.toml
+          --features legacy-keyring-migration
+
+      - name: Clippy the release native configuration
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-static'"
+        run: >-
+          cargo clippy
+          --manifest-path electron/native/grimodex-node/Cargo.toml
+          --all-targets
+          --features legacy-keyring-migration
+          -- -D warnings
+
+      # Distribution builds leave `licensing` off. This compile-only step keeps
+      # the configuration with `licensing` on building.
+      - name: Check the native configuration with licensing
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-static'"
         run: >-
           cargo check
           --manifest-path electron/native/grimodex-node/Cargo.toml
           --features licensing,legacy-keyring-migration
 
-      - name: Clippy both release-only native features
-        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-static'"
-        run: >-
-          cargo clippy
-          --manifest-path electron/native/grimodex-node/Cargo.toml
-          --all-targets
-          --features licensing,legacy-keyring-migration
-          -- -D warnings
-
-      - name: Test both release-only native features
+      - name: Test the release native configuration
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-tests'"
         run: >-
           cargo test
           --manifest-path electron/native/grimodex-node/Cargo.toml
-          --features licensing,legacy-keyring-migration
+          --features legacy-keyring-migration
 
       - name: Test licensed MCP sidecar
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-licensed-mcp'"

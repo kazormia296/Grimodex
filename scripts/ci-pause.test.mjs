@@ -1303,18 +1303,20 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   }
   const nativeCommands = native.steps.filter(({ name }) => [
     "Build the development N-API module", "Test the development N-API module",
-    "Check both release-only native features",
-    "Clippy both release-only native features", "Test both release-only native features",
+    "Check the release native configuration",
+    "Clippy the release native configuration", "Check the native configuration with licensing",
+    "Test the release native configuration",
     "Test licensed MCP sidecar",
   ].includes(name));
-  assert.equal(nativeCommands.length, 6);
+  assert.equal(nativeCommands.length, 7);
   assert.match(nativeCommands[0].run, /else\n[ \t]+pnpm napi:build\n[ \t]*fi(?:\n|$)/u);
   assert.deepEqual(nativeCommands.map((step, index) => index === 0 ? "pnpm napi:build" : step.run.trim()), [
     "pnpm napi:build",
     "pnpm --dir electron/native/grimodex-node test",
+    "cargo check --manifest-path electron/native/grimodex-node/Cargo.toml --features legacy-keyring-migration",
+    "cargo clippy --manifest-path electron/native/grimodex-node/Cargo.toml --all-targets --features legacy-keyring-migration -- -D warnings",
     "cargo check --manifest-path electron/native/grimodex-node/Cargo.toml --features licensing,legacy-keyring-migration",
-    "cargo clippy --manifest-path electron/native/grimodex-node/Cargo.toml --all-targets --features licensing,legacy-keyring-migration -- -D warnings",
-    "cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --features licensing,legacy-keyring-migration",
+    "cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --features legacy-keyring-migration",
     "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-mcp --features licensing",
   ]);
   const buildCommands = nativeCommands.slice(0, 1);
@@ -1322,9 +1324,9 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   // Adjacent unchanged commands use the same job/workspace; implicit success()
   // prevents the unfiltered test command after build/setup failure or cancellation.
   assert.equal(native.steps.indexOf(publicCommands[1]), native.steps.indexOf(publicCommands[0]) + 1);
-  const staticCommands = nativeCommands.slice(2, 4);
-  const releaseCommands = nativeCommands.slice(4, 5);
-  const mcpCommands = nativeCommands.slice(5);
+  const staticCommands = nativeCommands.slice(2, 5);
+  const releaseCommands = nativeCommands.slice(5, 6);
+  const mcpCommands = nativeCommands.slice(6);
   for (const step of native.steps.slice(1)) {
     assert.equal(step["continue-on-error"], undefined);
     assert.equal(step.if, buildCommands.includes(step)
@@ -2742,7 +2744,7 @@ test("Full preparation preserves actual compilation tuples without executing tes
   }
   assert.equal(steps.find((step) => step.id === "c2zc.fixture-build").command.args[0], "build");
   for (const id of ["bootstrap.install", "native.build", "native.tests", "lfm.setup", "electron.build", "rust.c-query-build-worker-seam", "rust.c-query-build-worker-tests", "c2zc.fixture-build"]) assert.ok(steps.some((step) => step.id === id), id);
-  assert.ok(steps.find((step) => step.id === "native.tests").command.args.includes("licensing,legacy-keyring-migration"));
+  assert.ok(steps.find((step) => step.id === "native.tests").command.args.includes("legacy-keyring-migration"));
   const compiled = steps.find((step) => step.id === "migration.supervisor");
   const original = plan.tasks.find((task) => task.id === compiled.id).command;
   assert.deepEqual(compiled.command.args.slice(0, -1), original.args);

@@ -776,7 +776,7 @@ its own development module in that same job/workspace; the earlier standalone
 build result is not transferred or arbitrarily replayed for a receipt. Existing
 success semantics prevent tests after setup/build failure or cancellation.
 Release-feature check/clippy/tests and licensed MCP tests are skipped, not passed.
-Empty/default and reusable calls retain all six original commands in order,
+Empty/default and reusable calls retain all seven commands in order,
 setup, frozen dependencies, cache, features, environment, runner and 90-minute
 timeout. No new input/job/executor, per-file test filter or fixture is added.
 
@@ -791,9 +791,13 @@ maintenance joins, Native lease/reuse/retirement, Windows cleanup, release-featu
 runtime, B/Editor or Full evidence; this connection grants none of those.
 
 For independently admitted release-feature compilation, `canonical_profile=native-release-static`
-selects the **existing `electron-native` owner** and only these unchanged commands:
+selects the **existing `electron-native` owner** and only these commands:
+- `cargo check --manifest-path electron/native/grimodex-node/Cargo.toml --features legacy-keyring-migration`
+- `cargo clippy --manifest-path electron/native/grimodex-node/Cargo.toml --all-targets --features legacy-keyring-migration -- -D warnings`
 - `cargo check --manifest-path electron/native/grimodex-node/Cargo.toml --features licensing,legacy-keyring-migration`
-- `cargo clippy --manifest-path electron/native/grimodex-node/Cargo.toml --all-targets --features licensing,legacy-keyring-migration -- -D warnings`
+
+The first two use the distributed configuration, where `licensing` is off. The
+third is compile-only and keeps the configuration with `licensing` on building.
 
 The development N-API build/public tests, release-feature Rust tests and licensed
 MCP tests are skipped, not passed. Clippy compiles test targets but does not run
@@ -811,11 +815,11 @@ ordinary dispatch; source contracts do not admit unsafe runtime consumers.
 
 For separately admitted release-feature runtime tests, `canonical_profile=native-release-tests`
 selects the same **existing `electron-native` owner** and only the original complete,
-unfiltered `cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --features licensing,legacy-keyring-migration`.
+unfiltered `cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --features legacy-keyring-migration`.
 Cargo builds its own test target in that new job; no development `.node` or earlier
 compile receipt is transferred. Development build/public tests, release-feature
 check/clippy and licensed MCP are skipped, not passed or replayed. Empty/default
-and reusable callers keep all six original commands in order, setup, frozen
+and reusable callers keep all seven commands in order, setup, frozen
 dependencies, cache, environment, features, runner and 90-minute timeout.
 
 Keep product mode `all`, false booleans and empty canonical tuple/options. The

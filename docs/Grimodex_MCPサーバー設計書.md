@@ -1080,12 +1080,12 @@ Tauri 本体の path 例:
 | Linux (deb/rpm) | `/usr/bin/grimodex` |
 | Linux (AppImage) | AppImage ファイル自体（`Grimodex_x.y.z.AppImage`） |
 
-Electron sidecar は release packaging 前に必ず licensing feature 付きで build する。
+配布する Electron sidecar は、release packaging 前に licensing feature なしで release build する。
 
 ```bash
-# dev / beta（licensing feature なし）
+# dev（licensing feature なし、debug build）
 pnpm mcp:build
-# Electron product sidecar（licensing feature あり）
+# Electron product sidecar（licensing feature なし、release build）
 pnpm mcp:build:release
 # product N-API の feature 検証も含めた配布前 build
 pnpm electron:native:release
@@ -1219,7 +1219,7 @@ mcp_servers:
 dev で standalone bin を直に指す例。`mcp` サブコマンドを**付けない**点は Electron と
 同じだが、Electron product config では main が `--license-file` と `--profile-egress-file` を
 必ず付与する。次の例の 2 つの path は、実在するディレクトリの下の絶対 path にする。
-licensing feature を有効にして product parity を確認する場合は実在する絶対 license path を使う。
+licensing feature を付けた build の write gate を確認する場合は実在する絶対 license path を使う。
 
 ```json
 {
@@ -1341,6 +1341,10 @@ DB スキーマの詳細は `docs/Grimodex_統合DBスキーマ.md` を参照。
 
 ### ライセンスゲート (Phase 2 / 2026-06-11)
 
+このゲートは licensing feature を付けた build だけで働く。配布する MCP は licensing なしで、
+`license.json` の状態によらず書き込みを許す（`--readonly` と AI ポリシーの検査は変わらない）。
+以下は licensing を付けた build の動作を示す。
+
 write 系ツールはライセンス状態でも制限する（`--readonly` とは独立した別ゲート）。
 `GrimodexServer::ensure_license_allows_write()`（`server.rs`）が、14 の write ツール
 （`create_codex_entry` / `update_codex_entry` / `create_snippet` / `propose_scene_body`
@@ -1358,8 +1362,9 @@ write 系ツールはライセンス状態でも制限する（`--readonly` と�
   `--license-file` が絶対 path であることを検証する。Electron product は main が Backend と
   同じ `<userData>/license.json` を明示注入する。Tauri subcommand / dev で省略した場合だけ、
   `dirs::data_dir()` ＋ `grimodex_core::license::APP_IDENTIFIER` の従来 path に fallback する。
-- **fail-soft**: `licensing` feature 無効ビルド（ベータ）、`license.json` の欠損・破損、
-  パス解決不能はいずれも **許可側に倒す**（read は default = 試用初期状態を返すため）。
+- **fail-soft**: `licensing` feature 無効ビルド（無償版・開発版）は常に許可する。licensing を
+  付けた build でも、`license.json` の欠損・破損とパス解決不能は **許可側に倒す**
+  （read は default = 試用初期状態を返すため）。
 - **ゲート順序**: 各 write ツールの処理の中では、`--readonly`（call-time）→ `ensure_license_allows_write()`
   → 各ツールの AI ポリシー（`knowledgeWrite` / `bodyWrite`）の順に検査する。
 - **AI ポリシーを読めない場合**: ポリシーが壊れていれば `AI policy is invalid; write tools are disabled`、
