@@ -8,7 +8,7 @@ import {
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GENERIC_IMPORT_RESPONSE_VERSION as version } from "@/prompts/shared/importMaterial";
-import type { AiImportReply } from "../ai/aiImportRun";
+import { AiImportRun, type AiImportReply } from "../ai/aiImportRun";
 import { AiImportFlow } from "./AiImportFlow";
 
 const mocks = vi.hoisted(() => ({
@@ -208,6 +208,23 @@ describe("AiImportFlow", () => {
       answer(replied({ files: [{ key: "F0001", role: "settings" }] })),
     );
     expect(mocks.extract).not.toHaveBeenCalled();
+  });
+
+  it("結果を候補にまとめられない時は、理由を示して閉じられる", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const result = vi
+      .spyOn(AiImportRun.prototype, "result")
+      .mockImplementationOnce(() => {
+        throw new Error("broken");
+      });
+    await pickFile();
+    click("import.ai.start");
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "import.ai.resultFailed",
+    );
+    expect(screen.getByRole("button", { name: "import.close" })).toBeTruthy();
+    result.mockRestore();
+    log.mockRestore();
   });
 
   it("保存に失敗したら候補に戻り、選び直して再び保存できる", async () => {

@@ -73,12 +73,15 @@ export interface AiImportScene {
   readonly range: AiImportLineRange;
   /** Set when line 1 of the range became the title, so the body starts after it. */
   readonly titleFromFirstLine: boolean;
+  /** The app made the title up; the author's material has none. */
+  readonly untitled?: boolean;
 }
 
 /** A folder holds scenes (chapter / file) or further folders (directories). */
 export interface AiImportFolder {
   readonly id: string;
   readonly title: string;
+  readonly untitled?: boolean;
   readonly children: readonly AiImportTreeItem[];
 }
 

@@ -202,7 +202,11 @@ export function buildImportTree(
       parent.push(
         only.kind === "scene"
           ? { ...only, title: only.title || stem }
-          : { ...withTitles([only], untitled)[0]!, title: only.title || stem },
+          : {
+              ...withTitles([only], untitled)[0]!,
+              title: only.title || stem,
+              untitled: false,
+            },
       );
     } else if (filled.length === 1) {
       parent.push(...withTitles(items, untitled));
@@ -228,11 +232,14 @@ function withTitles(
       return {
         ...item,
         title: item.title || untitled(number + 1),
+        untitled: !item.title,
         children: item.children.map(name),
       };
     }
     number += 1;
-    return item.title ? item : { ...item, title: untitled(number) };
+    return item.title
+      ? item
+      : { ...item, title: untitled(number), untitled: true };
   };
   return items.map(name);
 }

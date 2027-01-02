@@ -609,16 +609,20 @@
       "saved": "Imported: {{scenes}} scenes / {{codex}} Codex / {{notes}} notes / {{snippets}} snippets / {{threads}} threads / {{foreshadows}} foreshadowing",
       "savedNotOpened": "Saved, but the project could not be opened. Open it from the project list.",
       "saveFailed": "Could not save. The unfinished project does not appear in your project list.",
+      "resultFailed": "The analysis could not be turned into candidates. Nothing was saved.",
       "saveUnknown": "Could not confirm whether the import was saved. Restart the app and check the project list before importing again.",
       "encodingCheck": "Check that this reads correctly: {{text}}",
       "skippedByAi": "AI judged it unrelated",
       "story": {
         "placeLinked": "{{phase}}: “{{place}}” → will be linked to the scene “{{scene}}”",
+        "placeExcluded": "{{phase}}: {{place}} (its scene is not being imported; it stays in the description)",
         "placeUnlinked": "{{phase}}: {{place}} (no matching scene; it stays in the description)",
         "placeNone": "no place given",
         "setupLinked": "Setup: will be linked to “{{quote}}” in the scene “{{scene}}”",
+        "setupExcluded": "Setup: the scene with “{{quote}}” is not being imported; it stays in the memo",
         "setupUnlinked": "Setup: “{{quote}}” is not found at exactly one place in the prose; it stays in the memo",
         "payoffLinked": "Payoff: will be linked to “{{quote}}” in the scene “{{scene}}”",
+        "payoffExcluded": "Payoff: the scene with “{{quote}}” is not being imported; it stays in the memo",
         "payoffUnlinked": "Payoff: “{{quote}}” is not found at exactly one place in the prose; it stays in the memo"
       }
     },

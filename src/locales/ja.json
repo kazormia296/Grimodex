@@ -597,16 +597,20 @@
       "saved": "取り込みました: 本文 {{scenes}} / Codex {{codex}} / ノート {{notes}} / スニペット {{snippets}} / スレッド {{threads}} / 伏線 {{foreshadows}}",
       "savedNotOpened": "保存しましたが、作品を開けませんでした。作品の一覧から開いてください。",
       "saveFailed": "保存できませんでした。作りかけの作品は一覧に出ません。",
+      "resultFailed": "解析の結果を候補にまとめられませんでした。何も保存していません。",
       "saveUnknown": "保存の結果を確かめられませんでした。アプリを再起動して作品の一覧を見て、必要なら取り込み直してください。",
       "encodingCheck": "文字化けしていないか確認してください: {{text}}",
       "skippedByAi": "AIが作品外と判定",
       "story": {
         "placeLinked": "{{phase}}: 「{{place}}」→ 場面「{{scene}}」に結びつけます",
+        "placeExcluded": "{{phase}}: {{place}}（結びつける場面を取り込まないため、説明だけに残します）",
         "placeUnlinked": "{{phase}}: {{place}}（結びつける場面が見つかりません。説明には残ります）",
         "placeNone": "場面の指定なし",
         "setupLinked": "仕込み: 場面「{{scene}}」の「{{quote}}」に結びつけます",
+        "setupExcluded": "仕込み: 「{{quote}}」のある場面を取り込まないため、メモだけに残します",
         "setupUnlinked": "仕込み: 「{{quote}}」は本文の 1 か所に決まりません。メモには残ります",
         "payoffLinked": "回収: 場面「{{scene}}」の「{{quote}}」に結びつけます",
+        "payoffExcluded": "回収: 「{{quote}}」のある場面を取り込まないため、メモだけに残します",
         "payoffUnlinked": "回収: 「{{quote}}」は本文の 1 か所に決まりません。メモには残ります"
       }
     },

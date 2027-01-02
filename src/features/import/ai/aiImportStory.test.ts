@@ -6,8 +6,12 @@ import { originalContent } from "./aiImportContent";
 import { listScenes } from "./aiImportPartition";
 import { createAiImportReview, selectedCandidates } from "./aiImportReview";
 import { AiImportRun, type AiImportReply } from "./aiImportRun";
-import { quotePosition } from "./aiImportStory";
-import type { AiImportFile, AiImportRoleChoice } from "./aiImportTypes";
+import { buildForeshadows, buildThreads, quotePosition } from "./aiImportStory";
+import type {
+  AiImportFile,
+  AiImportRoleChoice,
+  AiImportTreeItem,
+} from "./aiImportTypes";
 
 function file(key: string, path: string, lines: string[]): AiImportFile {
   return {
@@ -59,6 +63,17 @@ describe("quotePosition", () => {
     expect(at(markdown, "剣を抜いた")).toBe("剣を抜いた");
     expect(at(markdown, "は 左手 で")).toBe("は 左手 で");
   });
+
+  it.each(["![挿絵](a.png)", "- [ ] 直す"])(
+    "画像や未完了のタスク（%s）のある場面でも位置を返す",
+    (line) => {
+      const text = originalContent(
+        ["# 題", "", line, "", "彼は左手で剣を抜いた。"],
+        "markdown",
+      );
+      expect(quotePosition(text, "左手で剣を抜いた")).not.toBeNull();
+    },
+  );
 
   it("2 か所にある引用と、無い引用は結びつけない", () => {
     const text = originalContent(["剣を抜いた。", "剣を抜いた。"], "text");
@@ -262,5 +277,100 @@ describe.each(Object.entries(CASES))("筋と伏線の候補（%s）", (_, sample
       setup: null,
       payoff: { text: sample.quotes[1] },
     });
+  });
+});
+
+describe("場所の名前", () => {
+  const plan = file("P", "plan.txt", ["筋", "山場"]);
+  const scene = (id: string, title: string, untitled = false) =>
+    ({
+      kind: "scene",
+      id,
+      title,
+      untitled,
+      range: { fileKey: "P", startLine: 1, endLine: 1 },
+      titleFromFirstLine: false,
+    }) as const;
+  const linked = (tree: AiImportTreeItem[], place: string) =>
+    buildThreads(
+      [
+        {
+          fileKey: "P",
+          entry: {
+            name: "筋",
+            startLine: 1,
+            endLine: 1,
+            steps: [{ phase: "turn", place, startLine: 2, endLine: 2 }],
+          },
+        },
+      ],
+      tree,
+      [plan],
+    )[0]!.steps[0]!.sceneId;
+  const chapter = (...children: AiImportTreeItem[]): AiImportTreeItem => ({
+    kind: "folder",
+    id: "c",
+    title: "第三章　帰還",
+    children,
+  });
+
+  it("場面が 1 つの章だけを結び、いくつもある章は選ばない", () => {
+    expect(linked([chapter(scene("a", "朝"))], "第3章")).toBe("a");
+    expect(
+      linked([chapter(scene("a", "朝"), scene("b", "夜"))], "第3章"),
+    ).toBeNull();
+  });
+
+  it("アプリが付けた名前には結ばない", () => {
+    expect(linked([scene("a", "場面 3", true)], "場面3")).toBeNull();
+    expect(linked([scene("a", "場面 3")], "場面3")).toBe("a");
+  });
+
+  it("章の番号と、続く題の数字をつなげない", () => {
+    const tree = [scene("a", "Chapter 1 2 Days Later")];
+    expect(linked(tree, "Chapter 12")).toBeNull();
+    expect(linked(tree, "chapter 1")).toBe("a");
+  });
+});
+
+describe("説明とメモの行", () => {
+  const plan = file("P", "plan.txt", ["一", "「抜いた剣」", "三", "四", "五"]);
+  const entry = (startLine: number, endLine: number, setupQuote = "") => ({
+    fileKey: "P",
+    entry: { title: "剣", startLine, endLine, setupQuote, payoffQuote: "" },
+  });
+  const lines = (found: ReturnType<typeof entry>[]) =>
+    buildForeshadows(found, [], [plan])[0]!.sources.map(
+      ({ startLine, endLine }) => [startLine, endLine],
+    );
+
+  it("重なる範囲は 1 つにまとめ、同じ行を 2 度保存しない", () => {
+    expect(lines([entry(4, 5), entry(2, 3), entry(1, 4)])).toEqual([[1, 5]]);
+  });
+
+  it("引用が項目の行の外にあれば、その行もメモに残す", () => {
+    expect(lines([entry(5, 5, "抜いた剣")])).toEqual([
+      [5, 5],
+      [2, 2],
+    ]);
+  });
+
+  it("結べない引用より、後で見つかった結べる引用を使う", () => {
+    const prose = file("B", "b.txt", ["彼は光る槍を取った。"]);
+    const tree: AiImportTreeItem[] = [
+      {
+        kind: "scene",
+        id: "s",
+        title: "b",
+        range: { fileKey: "B", startLine: 1, endLine: 1 },
+        titleFromFirstLine: false,
+      },
+    ];
+    const [found] = buildForeshadows(
+      [entry(2, 2, "抜いた剣"), entry(3, 3, "光る槍を取った")],
+      tree,
+      [plan, prose],
+    );
+    expect(found!.setup).toEqual({ text: "光る槍を取った", sceneId: "s" });
   });
 });

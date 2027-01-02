@@ -188,6 +188,8 @@ export function AiImportReviewStep({
   /** The name of the scene a link goes to, or null when it is not saved. */
   const linkedScene = (id: string | null): string | null =>
     (id && scenes.get(id)) ?? null;
+  const linkState = (id: string | null) =>
+    id === null ? "Unlinked" : scenes.has(id) ? "Linked" : "Excluded";
 
   const ids = (items: readonly { id: string }[]): string[] =>
     items.map(({ id }) => id);
@@ -271,16 +273,11 @@ export function AiImportReviewStep({
                   const scene = linkedScene(step.sceneId);
                   return (
                     <li key={index}>
-                      {t(
-                        scene === null
-                          ? "import.ai.story.placeUnlinked"
-                          : "import.ai.story.placeLinked",
-                        {
-                          phase: t(`plotThread.phaseType.${step.phase}`),
-                          place: step.place || t("import.ai.story.placeNone"),
-                          scene: scene ?? "",
-                        },
-                      )}
+                      {t(`import.ai.story.place${linkState(step.sceneId)}`, {
+                        phase: t(`plotThread.phaseType.${step.phase}`),
+                        place: step.place || t("import.ai.story.placeNone"),
+                        scene: scene ?? "",
+                      })}
                     </li>
                   );
                 })}
@@ -308,10 +305,10 @@ export function AiImportReviewStep({
                   const scene = linkedScene(quote.sceneId);
                   return (
                     <p key={side}>
-                      {t(
-                        `import.ai.story.${side}${scene === null ? "Unlinked" : "Linked"}`,
-                        { quote: quote.text, scene: scene ?? "" },
-                      )}
+                      {t(`import.ai.story.${side}${linkState(quote.sceneId)}`, {
+                        quote: quote.text,
+                        scene: scene ?? "",
+                      })}
                     </p>
                   );
                 })}

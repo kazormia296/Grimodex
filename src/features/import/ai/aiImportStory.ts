@@ -1,4 +1,6 @@
-import { centralSchema } from "@/features/editor/document/readStoredBody";
+import { getSchema } from "@tiptap/core";
+import type { Node as PmNode, Schema } from "@tiptap/pm/model";
+import { getEditorExtensions } from "@/features/editor/extensions";
 import type { PlotPhaseType } from "@/db/schema";
 import { originalContent } from "./aiImportContent";
 import { listScenes, openingHeading, sceneLines } from "./aiImportPartition";
@@ -27,20 +29,31 @@ interface TextBlock {
 /** Ruby, images and line breaks take one position and match no quote. */
 const LEAF = "\ufffc";
 
+// Scenes also have images and task lists, which the central schema lacks.
+let schema: Schema | null = null;
+
+function readScene(content: string): PmNode | null {
+  schema ??= getSchema(getEditorExtensions());
+  try {
+    return schema.nodeFromJSON(JSON.parse(content));
+  } catch {
+    return null;
+  }
+}
+
+/** A body that cannot be read has no position to link to. */
 function textBlocks(content: string): TextBlock[] {
   if (content === "{}") return [];
   const blocks: TextBlock[] = [];
-  centralSchema()
-    .nodeFromJSON(JSON.parse(content))
-    .descendants((node, position) => {
-      if (!node.isTextblock) return true;
-      let text = "";
-      node.forEach((child) => {
-        text += child.isText ? child.text! : LEAF.repeat(child.nodeSize);
-      });
-      blocks.push({ text, start: position + 1 });
-      return false;
+  readScene(content)?.descendants((node, position) => {
+    if (!node.isTextblock) return true;
+    let text = "";
+    node.forEach((child) => {
+      text += child.isText ? child.text! : LEAF.repeat(child.nodeSize);
     });
+    blocks.push({ text, start: position + 1 });
+    return false;
+  });
   return blocks;
 }
 
@@ -71,26 +84,46 @@ export function quotePosition(
 }
 
 const PLACE_NUMBER =
-  /^(?:第\d+[章話節部幕回巻]|(?:chapter|part|scene|episode)\d+)/u;
+  /^\s*(?:第\s*\d+\s*[章話節部幕回巻]|(?:chapter|part|scene|episode)\s*\d+)/iu;
 
-function placeKey(title: string): string {
-  return normalizeName(kanjiNumbersToDigits(title));
+interface PlaceName {
+  readonly key: string;
+  /** The leading `第3章` or `Chapter 3`, and whether nothing follows it. */
+  readonly number: string | null;
+  readonly isNumberOnly: boolean;
+}
+
+function placeName(title: string): PlaceName {
+  const text = kanjiNumbersToDigits(title.normalize("NFKC"));
+  // Read before the spaces go: `Chapter 1 2 Days Later` is not chapter 12.
+  const number = PLACE_NUMBER.exec(text)?.[0];
+  return {
+    key: normalizeName(text),
+    number: number ? normalizeName(number) : null,
+    isNumberOnly:
+      number !== undefined && number.length === text.trimEnd().length,
+  };
 }
 
 /**
  * Resolve a chapter or scene name to the one scene it means. `第3章` also means
- * the chapter titled `第三章 帰還`. Two possible scenes mean none.
+ * the chapter titled `第三章 帰還`. Two possible scenes, or a chapter of several
+ * scenes, mean none. Names the app made up do not count.
  */
 function placeResolver(
   tree: readonly AiImportTreeItem[],
   files: readonly AiImportFile[],
 ): (place: string) => string | null {
-  const named: { key: string; sceneId: string }[] = [];
+  const named: (PlaceName & { sceneId: string | null })[] = [];
+  const add = (title: string, sceneId: string | null): void => {
+    named.push({ ...placeName(title), sceneId });
+  };
   const visit = (items: readonly AiImportTreeItem[]): void => {
     for (const item of items) {
-      const first =
-        item.kind === "scene" ? item.id : listScenes(item.children)[0]?.id;
-      if (first) named.push({ key: placeKey(item.title), sceneId: first });
+      const scenes = item.kind === "scene" ? [item] : listScenes([item]);
+      if (scenes.length > 0 && !item.untitled) {
+        add(item.title, scenes.length === 1 ? scenes[0]!.id : null);
+      }
       if (item.kind === "folder") visit(item.children);
     }
   };
@@ -98,33 +131,57 @@ function placeResolver(
   for (const scene of listScenes(tree)) {
     const file = files.find(({ key }) => key === scene.range.fileKey);
     const heading = file && openingHeading(file, scene);
-    if (heading) named.push({ key: placeKey(heading), sceneId: scene.id });
+    if (heading) add(heading, scene.id);
   }
   return (place) => {
-    const key = placeKey(place);
-    const only = (matches: readonly { sceneId: string }[]): string | null => {
+    const wanted = placeName(place);
+    const only = (
+      matches: readonly { sceneId: string | null }[],
+    ): string | null => {
       const ids = new Set(matches.map(({ sceneId }) => sceneId));
       return ids.size === 1 ? [...ids][0]! : null;
     };
-    const exact = named.filter((item) => item.key === key);
-    if (exact.length > 0) return only(exact);
-    if (PLACE_NUMBER.exec(key)?.[0] !== key) return null;
-    return only(
-      named.filter((item) => PLACE_NUMBER.exec(item.key)?.[0] === key),
+    const exact = named.filter(
+      ({ key, number }) => key === wanted.key && number === wanted.number,
     );
+    if (exact.length > 0) return only(exact);
+    if (!wanted.isNumberOnly) return null;
+    return only(named.filter(({ number }) => number === wanted.number));
   };
 }
 
 type Found<T> = readonly { readonly fileKey: string; readonly entry: T }[];
 
+/** Add a range, joined with those it overlaps, so no line is saved twice. */
 function pushRange(ranges: AiImportLineRange[], range: AiImportLineRange) {
-  const repeated = ranges.some(
-    (other) =>
-      other.fileKey === range.fileKey &&
-      other.startLine <= range.startLine &&
-      other.endLine >= range.endLine,
-  );
-  if (!repeated) ranges.push(range);
+  let joined = range;
+  let at = ranges.length;
+  // Joining can reach an earlier range that the new one alone did not.
+  for (;;) {
+    const index = ranges.findIndex(
+      (other) =>
+        other.fileKey === joined.fileKey &&
+        other.startLine <= joined.endLine &&
+        joined.startLine <= other.endLine,
+    );
+    if (index < 0) break;
+    const [other] = ranges.splice(index, 1);
+    at = Math.min(at, index);
+    joined = {
+      fileKey: joined.fileKey,
+      startLine: Math.min(joined.startLine, other!.startLine),
+      endLine: Math.max(joined.endLine, other!.endLine),
+    };
+  }
+  ranges.splice(at, 0, joined);
+}
+
+/** The first quote, or a later one that can be linked when it cannot. */
+function betterQuote(
+  known: AiImportQuote | null | undefined,
+  next: AiImportQuote | null,
+): AiImportQuote | null {
+  return known && (known.sceneId || !next?.sceneId) ? known : next;
 }
 
 /** Threads with the same name are one thread told in several places. */
@@ -209,12 +266,27 @@ export function buildForeshadows(
     const existing = byTitle.get(key);
     const sources = [...(existing?.sources ?? [])];
     pushRange(sources, range);
+    // The memo keeps the quote, also when it stands outside the entry's lines.
+    for (const quote of [entry.setupQuote, entry.payoffQuote]) {
+      if (!quote) continue;
+      const lines = byKey.get(fileKey)!.lines;
+      const has = ({ startLine, endLine }: AiImportLineRange): boolean =>
+        lines
+          .slice(startLine - 1, endLine)
+          .some((line) => line.includes(quote));
+      if (sources.some((known) => known.fileKey === fileKey && has(known))) {
+        continue;
+      }
+      const line = lines.findIndex((text) => text.includes(quote)) + 1;
+      if (line > 0)
+        pushRange(sources, { fileKey, startLine: line, endLine: line });
+    }
     byTitle.set(key, {
       id: existing?.id ?? crypto.randomUUID(),
       title: existing?.title ?? entry.title,
       sources,
-      setup: existing?.setup ?? locate(entry.setupQuote),
-      payoff: existing?.payoff ?? locate(entry.payoffQuote),
+      setup: betterQuote(existing?.setup, locate(entry.setupQuote)),
+      payoff: betterQuote(existing?.payoff, locate(entry.payoffQuote)),
     });
   }
   return [...byTitle.values()];

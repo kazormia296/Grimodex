@@ -187,6 +187,25 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
     [t],
   );
 
+  const showReview = useCallback(
+    (run: AiImportRun) => {
+      try {
+        setReview(
+          createAiImportReview(
+            run.result((number) => t("import.ai.untitledScene", { number })),
+            chosen,
+          ),
+        );
+        setPhase("review");
+      } catch (cause) {
+        console.error("AI import result could not be built", cause);
+        setError(t("import.ai.resultFailed"));
+        setPhase("stopped");
+      }
+    },
+    [chosen, t],
+  );
+
   const follow = useCallback(
     async (run: AiImportRun, work: () => Promise<void>) => {
       setSnapshot(run.snapshot());
@@ -200,15 +219,9 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
         setPhase("analyzed");
         return;
       }
-      setReview(
-        createAiImportReview(
-          run.result((number) => t("import.ai.untitledScene", { number })),
-          chosen,
-        ),
-      );
-      setPhase("review");
+      showReview(run);
     },
-    [chosen, t],
+    [showReview],
   );
 
   const analyze = useCallback(() => {
@@ -248,14 +261,8 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
   const openReview = useCallback(() => {
     const run = runRef.current;
     if (!run) return;
-    setReview(
-      createAiImportReview(
-        run.result((number) => t("import.ai.untitledScene", { number })),
-        chosen,
-      ),
-    );
-    setPhase("review");
-  }, [chosen, t]);
+    showReview(run);
+  }, [showReview]);
 
   const save = useCallback(async () => {
     const authority = authorityRef.current;
