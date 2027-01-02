@@ -197,14 +197,15 @@ export function buildChronicleTemporalLayout(
   const incoming = new Map(nodes.map(({ id }) => [id, [] as Edge[]]));
   const outgoing = new Map(nodes.map(({ id }) => [id, [] as Edge[]]));
   const disagreements: string[] = [];
-  function addEdge(edge: Edge) {
+  function addEdge(edge: Edge): boolean {
     // 確定日付の厳密な前後だけでは輪にならない。
     if (edge.reason.kind !== "日付" && hasPath(outgoing, edge.to, edge.from)) {
       disagreements.push(edge.id);
-      return;
+      return false;
     }
     incoming.get(edge.to)!.push(edge);
     outgoing.get(edge.from)!.push(edge);
+    return true;
   }
   const dateNodes = nodes.filter(
     (node): node is Node & { date: ChronicleDateInput } =>
@@ -281,6 +282,41 @@ export function buildChronicleTemporalLayout(
       });
   }
 
+  const carriedPairs = new Set(
+    [...outgoing].flatMap(([from, edges]) =>
+      edges.map(({ to }) => `${from}|${to}`),
+    ),
+  );
+  for (const event of events) {
+    const eventNode = byEvent.get(event.id);
+    if (!eventNode) continue;
+    for (const link of [...(event.sceneBindings ?? [])].sort((a, b) =>
+      a.sceneId.localeCompare(b.sceneId),
+    )) {
+      if (link.kind !== "draw") continue;
+      const sceneNode = byScene.get(link.sceneId);
+      if (!sceneNode) continue;
+      const reasonId = `during:event:${event.id}:scene:${link.sceneId}`;
+      const carry = (from: string, to: string) => {
+        const pair = `${from}|${to}`;
+        if (carriedPairs.has(pair)) return;
+        carriedPairs.add(pair);
+        if (
+          !addEdge({
+            id: reasonId,
+            from,
+            to,
+            reason: { kind: "間に起きる", id: reasonId },
+          })
+        )
+          disagreements.push(reasonId);
+      };
+      for (const edge of [...(incoming.get(sceneNode) ?? [])])
+        carry(edge.from, eventNode);
+      for (const edge of [...(outgoing.get(sceneNode) ?? [])])
+        carry(eventNode, edge.to);
+    }
+  }
   const depth = new Map<string, number>();
   const visit = (id: string): number => {
     const cached = depth.get(id);
@@ -329,9 +365,16 @@ export function buildChronicleTemporalLayout(
       continue;
     }
     const reasons = [
-      ...during,
-      ...before.map(({ reason }) => reason),
-      ...after.map(({ reason }) => reason),
+      ...new Map(
+        [
+          ...during,
+          ...before.map(({ reason }) => reason),
+          ...after.map(({ reason }) => reason),
+        ].map((reason) => [
+          `${reason.kind}:${reason.id}:${reason.provisional ?? false}`,
+          reason,
+        ]),
+      ).values(),
     ].sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
     let earliestStage = depth.get(id)!;
     let latestStage = latest.get(id)!;
@@ -396,7 +439,7 @@ export function buildChronicleTemporalLayout(
   return {
     sections,
     storageEventIds: storageEventIds.sort(),
-    disagreements: disagreements.sort(),
+    disagreements: [...new Set(disagreements)].sort(),
     ...(draw.during.size > 0 && { drawConflicts: draw.conflicts }),
   };
 }

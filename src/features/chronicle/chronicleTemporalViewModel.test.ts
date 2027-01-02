@@ -234,7 +234,7 @@ describe("buildChronicleTemporalViewModel", () => {
         calendar,
       );
 
-    it("場面の期間を出来事が借り、前後の線を足さず場面の段に置く", () => {
+    it("場面の期間を出来事が借り、場面の前後の線も引き継ぐ", () => {
       const e = draw("e", null, "s");
       const s = scene("s", 2, 4);
       const snapshot = structuredClone({ e, s });
@@ -244,7 +244,9 @@ describe("buildChronicleTemporalViewModel", () => {
       expect(borrower).toMatchObject({
         stage: 1,
         borrowedSpan: span(2, 4),
-        reasons: [{ kind: "間に起きる" }],
+        reasons: expect.arrayContaining([
+          expect.objectContaining({ kind: "間に起きる" }),
+        ]),
       });
       expect(
         result.sections.find(({ id }) => id === "s")?.reasons,
@@ -327,7 +329,8 @@ describe("buildChronicleTemporalViewModel", () => {
           right: { id: "scene:b", span: span(4) },
         },
       ]);
-      expect(result.storageEventIds).toEqual(["e"]);
+      expect(result.storageEventIds).toEqual([]);
+      expect(result.sections.find(({ id }) => id === "e")?.state).toBe("決定");
       expect(
         layout([draw("e", null, "a", "b")], [...disjoint].reverse()),
       ).toEqual(result);
