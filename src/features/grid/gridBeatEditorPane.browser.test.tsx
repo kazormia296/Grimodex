@@ -2151,7 +2151,9 @@ describe("Grid の未配置ビートの番号", () => {
       db.run("UPDATE tree_nodes SET unplaced_beats_doc = ?", [
         JSON.stringify(beats),
       ]);
-      await userEvent.dblClick(grid.getByText(row === "後方" ? "後方漢字" : "B"));
+      await userEvent.dblClick(
+        grid.getByText(row === "後方" ? "後方漢字" : "B"),
+      );
       expect(store().getBeats(scene.id)).toEqual(beats);
       grid.expectClosed();
     },
