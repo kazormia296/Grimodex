@@ -1,5 +1,7 @@
 //! Atomic narrative apply commit engine (prepare / apply / status).
 
+mod d4_plot;
+
 use chrono::Utc;
 use grimodex_core::narrative_d4::validate_d4_foreshadow_review_payload;
 use grimodex_core::narrative_ir::validate_chronicle_scene_event_proposal_payload;
@@ -11,8 +13,9 @@ use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
 use super::application_contributions::{
-    contribution_target_identity_for_application, record_contribution_in_tx, ContributionField,
-    ContributionProvenance, ContributionTargetState, FieldAuthorityCoordinate,
+    contribution_target_identity_for_application, contribution_target_identity_for_authority_kind,
+    record_contribution_in_tx, ContributionField, ContributionProvenance, ContributionTargetState,
+    FieldAuthorityCoordinate,
 };
 use super::c2zc_canonical_cutover::{
     is_generic_freshness_canonical, write_application_dependencies_in_tx,
@@ -66,12 +69,13 @@ use super::phase_operations::{
     parse_phase_patch_payload, OP_KIND_PHASE_CREATE, OP_KIND_PHASE_PATCH,
 };
 use super::plot_thread_operations::{
-    apply_plot_branch_create_in_tx, apply_plot_marker_create_in_tx, apply_plot_thread_create_in_tx,
-    apply_plot_thread_patch_in_tx, ensure_branch_id_available, ensure_marker_id_available,
-    ensure_thread_id_available, ensure_thread_version, parse_plot_branch_create_payload,
-    parse_plot_marker_create_payload, parse_plot_thread_create_payload,
-    parse_plot_thread_patch_payload, OP_KIND_PLOT_BRANCH_CREATE, OP_KIND_PLOT_MARKER_CREATE,
-    OP_KIND_PLOT_THREAD_CREATE, OP_KIND_PLOT_THREAD_PATCH,
+    apply_plot_aggregate_in_tx, apply_plot_branch_create_in_tx, apply_plot_marker_create_in_tx,
+    apply_plot_thread_create_in_tx, apply_plot_thread_patch_in_tx, ensure_branch_id_available,
+    ensure_marker_id_available, ensure_thread_id_available, ensure_thread_version,
+    parse_plot_aggregate, parse_plot_branch_create_payload, parse_plot_marker_create_payload,
+    parse_plot_thread_create_payload, parse_plot_thread_patch_payload, OP_KIND_PLOT_BRANCH_CREATE,
+    OP_KIND_PLOT_MARKER_CREATE, OP_KIND_PLOT_THREAD_AGGREGATE_CREATE, OP_KIND_PLOT_THREAD_CREATE,
+    OP_KIND_PLOT_THREAD_PATCH,
 };
 use super::reconciliation_envelope::{
     envelope_schema_version, load_read_set_rows, load_source_basis_rows,
@@ -201,7 +205,7 @@ pub fn narrative_extraction_prepare_commit(
 /// semantic Apply authority or create a nested maintenance admission.
 pub fn narrative_extraction_prepare_commit_with_control(
     db: &Database,
-    payload: PrepareCommitPayload,
+    mut payload: PrepareCommitPayload,
     control: Option<&mut dyn GraphWorkControl>,
 ) -> anyhow::Result<Value> {
     let mut lifecycle_control = control;
@@ -211,14 +215,9 @@ pub fn narrative_extraction_prepare_commit_with_control(
                 control.check(GraphWorkStage::Source)?;
             }
             require_narrative_apply_allowed(conn)?;
+            d4_plot::populate_operations(conn, &mut payload)?;
             let mut sealed_plan = sealed_plan_json(&payload)?;
-            let plan_digest = digest_plan(&json!({
-                "operations": payload.operations,
-                "applications": payload.applications,
-                "entityBindings": payload.entity_bindings,
-                "expectedTailOrdinal": payload.expected_tail_ordinal,
-                "expectedCalendarVersion": payload.expected_calendar_version,
-            }));
+            let plan_digest = commit_plan_digest(&payload);
             sealed_plan["planDigest"] = Value::String(plan_digest.clone());
             if let Some(existing) =
                 load_commit_by_request(conn, &payload.project_id, &payload.request_id)?
@@ -340,6 +339,25 @@ pub fn narrative_extraction_prepare_commit_with_control(
             }))
         })
     })
+}
+
+fn commit_plan_digest(payload: &PrepareCommitPayload) -> String {
+    let mut plan = json!({
+        "operations": payload.operations,
+        "applications": payload.applications,
+        "entityBindings": payload.entity_bindings,
+        "expectedTailOrdinal": payload.expected_tail_ordinal,
+        "expectedCalendarVersion": payload.expected_calendar_version,
+    });
+    // 既存の計画の再送判定は変えず、筋の一括作成では呼び出し面も封印する。
+    if payload
+        .operations
+        .iter()
+        .any(|op| op.kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE)
+    {
+        plan["surface"] = json!(payload.surface);
+    }
+    digest_plan(&plan)
 }
 
 fn sealed_plan_json(payload: &PrepareCommitPayload) -> anyhow::Result<Value> {
@@ -542,7 +560,7 @@ fn build_source_contract(
 
         let persisted_source_basis = load_source_basis_rows(validation.connection(), revision_id)?;
         ensure_source_basis_storage_matches(&validated.source_basis, &persisted_source_basis)?;
-        let relax_d4 = d4_foreshadow_cited_digests(
+        let relax_d4 = d4_cited_digests(
             validation.connection(),
             run_id,
             proposal_id,
@@ -705,35 +723,46 @@ fn build_source_contract(
     Ok((contract, flashback_scenes))
 }
 
+fn d4_revision_kind(
+    conn: &Connection,
+    run_id: &str,
+    proposal_id: &str,
+    revision_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT p.kind FROM narrative_proposals p
+            JOIN narrative_proposal_revisions v ON v.proposal_id = p.id AND v.id = ?3
+            JOIN narrative_extraction_runs r ON r.id = ?1
+           WHERE p.id = ?2 AND r.surface_path_id = 'd4.review'
+             AND ((p.kind = 'foreshadow.thread.review' AND json_extract(v.reconciliation_envelope_json, '$.proposalSchemaId') = 'narrative.foreshadow.review')
+               OR (p.kind = 'plot.thread.review' AND json_extract(v.reconciliation_envelope_json, '$.proposalSchemaId') = 'narrative.plot-thread.review'))
+             AND json_extract(v.reconciliation_envelope_json, '$.proposalSchemaVersion') = '1'
+             AND json_extract(v.reconciliation_envelope_json, '$.schemaVersion') = 1",
+        params![run_id, proposal_id, revision_id],
+        |row| row.get(0),
+    ).optional()
+}
+
 fn is_d4_foreshadow_revision(
     conn: &Connection,
     run_id: &str,
     proposal_id: &str,
     revision_id: &str,
 ) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM narrative_proposals p
-            JOIN narrative_proposal_revisions v ON v.proposal_id = p.id AND v.id = ?3
-            JOIN narrative_extraction_runs r ON r.id = ?1
-           WHERE p.id = ?2 AND r.surface_path_id = 'd4.review'
-             AND p.kind = 'foreshadow.thread.review'
-             AND json_extract(v.reconciliation_envelope_json, '$.proposalSchemaId') = 'narrative.foreshadow.review'
-             AND json_extract(v.reconciliation_envelope_json, '$.proposalSchemaVersion') = '1'
-             AND json_extract(v.reconciliation_envelope_json, '$.schemaVersion') = 1)",
-        params![run_id, proposal_id, revision_id],
-        |row| row.get(0),
+    Ok(
+        d4_revision_kind(conn, run_id, proposal_id, revision_id)?.as_deref()
+            == Some("foreshadow.thread.review"),
     )
 }
 
-fn d4_foreshadow_cited_digests(
+fn d4_cited_digests(
     conn: &Connection,
     run_id: &str,
     proposal_id: &str,
     revision_id: &str,
     envelope: &Value,
 ) -> anyhow::Result<Option<HashMap<String, String>>> {
-    if !is_d4_foreshadow_revision(conn, run_id, proposal_id, revision_id)?
+    if d4_revision_kind(conn, run_id, proposal_id, revision_id)?.is_none()
         || envelope.get("citedSceneDigests").is_none()
     {
         return Ok(None);
@@ -922,9 +951,9 @@ fn compensation_strategy(operation_kind: &str) -> anyhow::Result<(&'static str, 
             ("temporal_scene_story_order", "temporal.story-order.retract")
         }
         OP_KIND_PROJECTION_RECORD => ("temporal_projection", "temporal.projection.retract"),
-        OP_KIND_PLOT_THREAD_CREATE | OP_KIND_PLOT_THREAD_PATCH => {
-            ("plot_thread", "plot.thread.retract")
-        }
+        OP_KIND_PLOT_THREAD_CREATE
+        | OP_KIND_PLOT_THREAD_PATCH
+        | OP_KIND_PLOT_THREAD_AGGREGATE_CREATE => ("plot_thread", "plot.thread.retract"),
         OP_KIND_PLOT_MARKER_CREATE => ("plot_thread_marker", "plot.marker.retract"),
         OP_KIND_PLOT_BRANCH_CREATE => ("plot_thread_branch", "plot.branch.retract"),
         OP_KIND_FORESHADOW_AGGREGATE_CREATE | OP_KIND_FORESHADOW_AGGREGATE_PATCH => {
@@ -1133,7 +1162,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                     )
                 })
                 .and_then(|value| serde_json::from_value(value).map_err(Into::into))?;
-            let sealed_plan: PrepareCommitPayload = serde_json::from_value(sealed_plan_value)?;
+            let sealed_plan = PrepareCommitPayload::deserialize(&sealed_plan_value)?;
             let sealed_run_id = sealed_plan.run_id.clone();
             require_narrative_apply_allowed(conn)?;
             let validation_ctx = CommitPlanValidationContext {
@@ -1149,6 +1178,21 @@ pub fn narrative_extraction_apply_commit_with_control(
             // Recheck live title matches under Apply's BEGIN IMMEDIATE, before plan DML.
             validate_current_chronicle_apply_review(conn, &validation_ctx)?;
             let chronicle = validate_commit_plan(conn, validation_ctx)?;
+            if sealed_plan.operations.iter().any(|op| op.kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE) {
+                // 承認版との照合に加え、封印した組とその断片が入れ替わっていないことを確認する。
+                let mut expected = sealed_plan_json(&sealed_plan)?;
+                expected["planDigest"] = json!(existing.plan_digest);
+                expected["sourceContract"] = serde_json::to_value(&sealed_source_contract)?;
+                anyhow::ensure!(
+                    sealed_plan.project_id == payload.project_id
+                        && sealed_plan.request_id == payload.request_id
+                        && sealed_plan.session_id == payload.session_id
+                        && existing.run_id.as_deref() == Some(sealed_run_id.as_str())
+                        && commit_plan_digest(&sealed_plan) == existing.plan_digest
+                        && expected == sealed_plan_value,
+                    "NEX_PROPOSAL_PAYLOAD_MISMATCH: sealed plot plan changed"
+                );
+            }
             let applications = application_pairs(&sealed_plan.applications);
             validate_narrative_apply_authority_in_tx(
                 conn,
@@ -1276,6 +1320,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                     &op.payload,
                     &commit_map,
                 )?;
+                let mut plot_markers = Vec::new();
                 let (entity_kind, entity_id, version, snapshot, before_snapshot, op_kind) = match op
                     .kind
                     .as_str()
@@ -1602,6 +1647,13 @@ pub fn narrative_extraction_apply_commit_with_control(
                         )
                     }
 
+                    OP_KIND_PLOT_THREAD_AGGREGATE_CREATE => {
+                        let (root, markers) = apply_plot_aggregate_in_tx(
+                            conn, &payload.project_id, parse_plot_aggregate(&op.payload)?, &mut commit_map, &now,
+                        )?;
+                        plot_markers = markers;
+                        ("plot_thread", root.entity_id, root.version, root.after_snapshot, root.before_snapshot, root.op_kind)
+                    }
                     OP_KIND_PLOT_THREAD_CREATE => {
                         let thread_payload = parse_plot_thread_create_payload(&op.payload)?;
                         let result = apply_plot_thread_create_in_tx(
@@ -1761,6 +1813,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                 if let Some(before) = before_snapshot {
                     entity_row["beforeSnapshot"] = before;
                 }
+                let first_entity = after_snapshots.len();
                 after_snapshots.push(entity_row);
                 feed_transitions.push(if uses_canonical_feed_state(entity_kind) {
                     Some(FeedTransition {
@@ -1770,14 +1823,26 @@ pub fn narrative_extraction_apply_commit_with_control(
                 } else {
                     None
                 });
-                created.push(json!({
+                let mut result = json!({
                     "operationIndex": index,
                     "entityKind": entity_kind,
                     "entityId": entity_id,
                     "version": version,
                     "proposalId": op.proposal_id,
                     "revisionId": op.revision_id,
-                }));
+                });
+                // 適用は一版一件のまま、履歴と変更事象は通常の作成と同じく対象ごとに残す。
+                if op.kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE {
+                    for marker in plot_markers {
+                        after_snapshots.push(json!({
+                            "entityKind": "plot_thread_marker", "entityId": marker.entity_id,
+                            "version": marker.version, "opKind": marker.op_kind, "snapshot": marker.after_snapshot,
+                        }));
+                        feed_transitions.push(None);
+                    }
+                    result["entities"] = json!(&after_snapshots[first_entity..]);
+                }
+                created.push(result);
             }
 
             for (index, application) in payload.applications.iter().enumerate() {
@@ -1831,7 +1896,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                     |row| row.get(0),
                 )?;
                 let envelope: Value = serde_json::from_str(&envelope_json)?;
-                let relax_d4 = d4_foreshadow_cited_digests(
+                let relax_d4 = d4_cited_digests(
                     conn,
                     &payload.run_id,
                     &application.proposal_id,
@@ -2083,12 +2148,17 @@ pub fn narrative_extraction_apply_commit_with_control(
                     ContributionTargetState::Unchanged
                 };
                 for field in affected_fields(operation, &commit_map)? {
+                    // 一つの適用が書いた複数の印を、筋や他の印の同名欄と区別する。
+                    let marker_identity = (operation.kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE
+                        && field.entity_kind == "plot-marker")
+                        .then(|| contribution_target_identity_for_authority_kind(&field.entity_kind, &field.entity_id))
+                        .transpose()?;
                     record_contribution_in_tx(
                         conn,
                         &payload.project_id,
                         &provenance,
                         &ContributionField {
-                            target_object_identity: &target_object_identity,
+                            target_object_identity: marker_identity.as_deref().unwrap_or(&target_object_identity),
                             field_path: &field.field_path,
                             target_state,
                             // `affected_fields` *is* the Field Authority
@@ -2644,6 +2714,13 @@ fn validate_commit_plan(
             OP_KIND_PROJECTION_RECORD => {
                 let _ = parse_projection_record_payload(&op.payload)?;
             }
+            OP_KIND_PLOT_THREAD_AGGREGATE_CREATE => {
+                let payload = parse_plot_aggregate(&op.payload)?;
+                ensure_thread_id_available(conn, ctx.project_id, &payload.thread_id)?;
+                for marker in payload.markers {
+                    ensure_marker_id_available(conn, &marker.marker_id)?;
+                }
+            }
             OP_KIND_PLOT_THREAD_CREATE => {
                 let payload = parse_plot_thread_create_payload(&op.payload)?;
                 ensure_thread_id_available(conn, ctx.project_id, &payload.thread_id)?;
@@ -2934,14 +3011,12 @@ fn d4_id(prefix: &str, proposal_id: &str, signal_id: &str) -> String {
     format!("{prefix}-{}", hex::encode(&digest[..16]))
 }
 
-fn compile_d4_foreshadow_create(
+fn d4_review_scope(
     conn: &Connection,
     project_id: &str,
     run_id: &str,
-    proposal_id: &str,
-    revision_id: &str,
-    proposal: &Value,
     envelope: &Value,
+    domain: &str,
 ) -> anyhow::Result<Value> {
     let run: (String, String, String) = conn.query_row(
         "SELECT surface_path_id, spec_json, scope_json FROM narrative_extraction_runs
@@ -2955,19 +3030,101 @@ fn compile_d4_foreshadow_create(
     })?;
     let task_matches: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM narrative_extraction_tasks
-          WHERE run_id=?1 AND id=?2 AND task_kind='d4.review.foreshadow')",
-        params![run_id, task_id],
+          WHERE run_id=?1 AND id=?2 AND task_kind=?3)",
+        params![run_id, task_id, format!("d4.review.{domain}")],
         |row| row.get(0),
     )?;
     anyhow::ensure!(
         run.0 == "d4.review"
-            && spec["domain"] == "foreshadow"
-            && envelope["proposalSchemaId"] == "narrative.foreshadow.review"
+            && spec["domain"] == domain
+            && envelope["proposalSchemaId"] == format!("narrative.{domain}.review")
             && envelope["proposalSchemaVersion"] == "1"
             && envelope_schema_version(envelope) == Some(1)
             && task_matches,
-        "NEX_PROPOSAL_KIND_MISMATCH: revision is not the D4 foreshadow review schema"
+        "NEX_PROPOSAL_KIND_MISMATCH: revision is not the D4 {domain} review schema"
     );
+    Ok(serde_json::from_str(&run.2)?)
+}
+
+fn d4_scene_ranks(scope: &Value) -> anyhow::Result<HashMap<&str, usize>> {
+    let scene_ids = scope["sceneIds"].as_array().ok_or_else(|| {
+        anyhow::anyhow!("NEX_PROPOSAL_PAYLOAD_MISMATCH: D4 run scope has no scene order")
+    })?;
+    let mut ranks = HashMap::new();
+    for (index, scene) in scene_ids.iter().enumerate() {
+        let id = scene
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid D4 scene scope"))?;
+        anyhow::ensure!(ranks.insert(id, index).is_none(), "invalid D4 scene scope");
+    }
+    Ok(ranks)
+}
+
+fn d4_evidence_source<'a>(row: &'a Value, ranks: &HashMap<&str, usize>) -> anyhow::Result<&'a str> {
+    let source = row["sourceKey"]
+        .as_str()
+        .and_then(|key| key.strip_prefix("project:scene:"))
+        .ok_or_else(|| anyhow::anyhow!("invalid D4 evidence source"))?;
+    let document = row["documentRef"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid D4 document"))?;
+    anyhow::ensure!(
+        ranks
+            .get(source)
+            .is_some_and(|rank| document == format!("D{:06}", rank + 1)),
+        "NEX_PROPOSAL_PAYLOAD_MISMATCH: D4 evidence is outside run scope"
+    );
+    Ok(source)
+}
+
+fn d4_cited_storage(
+    conn: &Connection,
+    project_id: &str,
+    source: &str,
+    envelope: &Value,
+) -> anyhow::Result<String> {
+    let live = crate::domain_writes::is_live_scene(conn, project_id, source)?;
+    let storage: Option<String> = conn
+        .query_row(
+            "SELECT content FROM tree_nodes WHERE id=?1 AND project_id=?2
+                  AND node_type='scene' AND (context_mode IS NULL OR context_mode <> 'hidden')",
+            params![source, project_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let storage = storage
+        .filter(|_| live)
+        .ok_or_else(|| anyhow::anyhow!("NEX_SOURCE_MISSING: cited D4 scene is unavailable"))?;
+    let source_key = format!("project:scene:{source}");
+    let expected_digest = envelope["citedSceneDigests"][&source_key]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene digest is missing"))?;
+    let current_digest = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(
+            try_scene_canonical_text(&storage).ok_or_else(|| anyhow::anyhow!(
+                "NEX_READ_SET_DRIFT: cited scene body is unreadable"
+            ))?
+        ))
+    );
+    anyhow::ensure!(
+        current_digest == expected_digest,
+        "NEX_SOURCE_BASIS_STALE: cited source '{}' body changed",
+        source_key
+    );
+    Ok(storage)
+}
+
+fn compile_d4_foreshadow_create(
+    conn: &Connection,
+    project_id: &str,
+    run_id: &str,
+    proposal_id: &str,
+    revision_id: &str,
+    proposal: &Value,
+    envelope: &Value,
+) -> anyhow::Result<Value> {
+    let scope = d4_review_scope(conn, project_id, run_id, envelope, "foreshadow")?;
     validate_d4_foreshadow_review_payload(proposal).map_err(|_| {
         anyhow::anyhow!("NEX_PROPOSAL_PAYLOAD_MISMATCH: invalid D4 foreshadow review")
     })?;
@@ -2983,17 +3140,7 @@ fn compile_d4_foreshadow_create(
         "NEX_PROPOSAL_PAYLOAD_MISMATCH: only unblocked create-new D4 candidates can be applied"
     );
 
-    let scope: Value = serde_json::from_str(&run.2)?;
-    let scene_ids = scope["sceneIds"].as_array().ok_or_else(|| {
-        anyhow::anyhow!("NEX_PROPOSAL_PAYLOAD_MISMATCH: D4 run scope has no scene order")
-    })?;
-    let mut ranks = HashMap::new();
-    for (index, scene) in scene_ids.iter().enumerate() {
-        let id = scene
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("invalid D4 scene scope"))?;
-        anyhow::ensure!(ranks.insert(id, index).is_none(), "invalid D4 scene scope");
-    }
+    let ranks = d4_scene_ranks(&scope)?;
     let mut evidence = HashMap::new();
     for row in envelope["evidenceSet"]
         .as_array()
@@ -3002,19 +3149,7 @@ fn compile_d4_foreshadow_create(
         let anchor = row["evidenceRef"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("invalid D4 evidence"))?;
-        let source = row["sourceKey"]
-            .as_str()
-            .and_then(|key| key.strip_prefix("project:scene:"))
-            .ok_or_else(|| anyhow::anyhow!("invalid D4 evidence source"))?;
-        let document = row["documentRef"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("invalid D4 document"))?;
-        anyhow::ensure!(
-            ranks
-                .get(source)
-                .is_some_and(|rank| document == format!("D{:06}", rank + 1)),
-            "NEX_PROPOSAL_PAYLOAD_MISMATCH: D4 evidence is outside run scope"
-        );
+        let source = d4_evidence_source(row, &ranks)?;
         let (Some(from), Some(to)) = (row["fromPos"].as_i64(), row["toPos"].as_i64()) else {
             anyhow::bail!("NEX_PROPOSAL_PAYLOAD_MISMATCH: D4 evidence positions are required");
         };
@@ -3022,35 +3157,7 @@ fn compile_d4_foreshadow_create(
             from >= 0 && to > from,
             "NEX_PROPOSAL_PAYLOAD_MISMATCH: invalid D4 evidence position"
         );
-        let live = crate::domain_writes::is_live_scene(conn, project_id, source)?;
-        let storage: Option<String> = conn
-            .query_row(
-                "SELECT content FROM tree_nodes WHERE id=?1 AND project_id=?2
-                  AND node_type='scene' AND (context_mode IS NULL OR context_mode <> 'hidden')",
-                params![source, project_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let storage = storage
-            .filter(|_| live)
-            .ok_or_else(|| anyhow::anyhow!("NEX_SOURCE_MISSING: cited D4 scene is unavailable"))?;
-        let source_key = format!("project:scene:{source}");
-        let expected_digest = envelope["citedSceneDigests"][&source_key]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene digest is missing"))?;
-        let current_digest = format!(
-            "sha256:{}",
-            hex::encode(Sha256::digest(
-                try_scene_canonical_text(&storage).ok_or_else(|| anyhow::anyhow!(
-                    "NEX_READ_SET_DRIFT: cited scene body is unreadable"
-                ))?
-            ))
-        );
-        anyhow::ensure!(
-            current_digest == expected_digest,
-            "NEX_SOURCE_BASIS_STALE: cited source '{}' body changed",
-            source_key
-        );
+        let storage = d4_cited_storage(conn, project_id, source, envelope)?;
         let projection = try_scene_projection(&storage)
             .ok_or_else(|| anyhow::anyhow!("NEX_READ_SET_DRIFT: cited scene body is unreadable"))?;
         let (from, to) = projection
@@ -3239,8 +3346,13 @@ fn ensure_proposal_approved_and_bound(
     let proposal_kind_base = proposal_kind_base_of(proposal_kind.as_str());
     let d4_foreshadow_operation = proposal_kind_base == "foreshadow.thread.review"
         && operation_kind == OP_KIND_FORESHADOW_AGGREGATE_CREATE;
-    anyhow::ensure!(
+    let allowed_kind = if operation_kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE {
+        proposal_kind == d4_plot::REVIEW
+    } else {
         proposal_kind_allows_operation(proposal_kind_base, operation_kind)
+    };
+    anyhow::ensure!(
+        allowed_kind
             || d4_foreshadow_operation
             || (current_chronicle
                 && proposal_kind_base == "chronicle.create-event"
@@ -3266,7 +3378,13 @@ fn ensure_proposal_approved_and_bound(
         "NEX_REVISION_LEGACY_UNBOUND: proposal '{proposal_id}' revision '{revision_id}' requires re-extract/re-review before Apply"
     );
     let revision_payload: Value = serde_json::from_str(&revision_payload_raw)?;
-    let comparable = if d4_foreshadow_operation {
+    let comparable = if operation_kind == OP_KIND_PLOT_THREAD_AGGREGATE_CREATE {
+        let envelope: Value = serde_json::from_str(envelope_json.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("NEX_REVISION_ENVELOPE_MISSING: D4 proposal has no Envelope")
+        })?)?;
+        d4_plot::validate_sources(conn, ctx, proposal_id, revision_id, &envelope)?;
+        d4_plot::compile(proposal_id, &revision_payload, &envelope)?
+    } else if d4_foreshadow_operation {
         let envelope: Value = envelope_json
             .as_deref()
             .map(serde_json::from_str)

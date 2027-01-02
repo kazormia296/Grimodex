@@ -22,8 +22,9 @@ use super::foreshadow_operations::{
 use super::models::{CommitOperation, HumanFieldLockPayload};
 use super::phase_operations::{parse_phase_create_payload, parse_phase_patch_payload};
 use super::plot_thread_operations::{
-    parse_plot_branch_create_payload, parse_plot_marker_create_payload,
+    parse_plot_aggregate, parse_plot_branch_create_payload, parse_plot_marker_create_payload,
     parse_plot_thread_create_payload, parse_plot_thread_patch_payload,
+    OP_KIND_PLOT_THREAD_AGGREGATE_CREATE,
 };
 use super::semantic_bindings::parse_semantic_binding_upsert_payload;
 use super::temporal_constraints::parse_constraint_create_payload;
@@ -713,19 +714,16 @@ pub(crate) fn affected_fields(
                 ],
             );
         }
+        OP_KIND_PLOT_THREAD_AGGREGATE_CREATE => {
+            let value = parse_plot_aggregate(payload)?;
+            fields = plot_thread_create_fields(&value.thread_id);
+            for marker in value.markers {
+                fields.extend(plot_marker_create_fields(&marker.marker_id));
+            }
+        }
         "plot.thread.create" => {
-            let value = parse_plot_thread_create_payload(payload)?;
-            fields = fields_for(
-                "plot-thread",
-                &value.thread_id,
-                &[
-                    "/name",
-                    "/description",
-                    "/color",
-                    "/sortOrder",
-                    "/hypothesisId",
-                ],
-            );
+            fields =
+                plot_thread_create_fields(&parse_plot_thread_create_payload(payload)?.thread_id);
         }
         "plot.thread.patch" => {
             let value = parse_plot_thread_patch_payload(payload)?;
@@ -743,19 +741,8 @@ pub(crate) fn affected_fields(
             }
         }
         "plot.marker.create" => {
-            let value = parse_plot_marker_create_payload(payload)?;
-            fields = fields_for(
-                "plot-marker",
-                &value.marker_id,
-                &[
-                    "/threadId",
-                    "/sceneId",
-                    "/phaseType",
-                    "/note",
-                    "/semanticKey",
-                    "/hypothesisId",
-                ],
-            );
+            fields =
+                plot_marker_create_fields(&parse_plot_marker_create_payload(payload)?.marker_id);
         }
         "plot.branch.create" => {
             let value = parse_plot_branch_create_payload(payload)?;
@@ -829,6 +816,35 @@ pub(crate) fn affected_fields(
         operation.kind
     );
     Ok(fields)
+}
+
+fn plot_thread_create_fields(id: &str) -> Vec<AffectedField> {
+    fields_for(
+        "plot-thread",
+        id,
+        &[
+            "/name",
+            "/description",
+            "/color",
+            "/sortOrder",
+            "/hypothesisId",
+        ],
+    )
+}
+
+fn plot_marker_create_fields(id: &str) -> Vec<AffectedField> {
+    fields_for(
+        "plot-marker",
+        id,
+        &[
+            "/threadId",
+            "/sceneId",
+            "/phaseType",
+            "/note",
+            "/semanticKey",
+            "/hypothesisId",
+        ],
+    )
 }
 
 fn field(entity_kind: &str, entity_id: &str, field_path: &str) -> AffectedField {
