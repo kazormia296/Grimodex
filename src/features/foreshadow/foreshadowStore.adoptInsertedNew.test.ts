@@ -4,6 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 const {
   mockCreateForeshadowSetup,
   mockDeleteSetup,
+  readVersion,
   readScene,
   writeBody,
   invokeMock,
@@ -19,13 +20,14 @@ const {
   return {
     mockCreateForeshadowSetup: vi.fn(),
     mockDeleteSetup: vi.fn(),
+    readVersion: vi.fn(),
     readScene: vi.fn(),
     writeBody: vi.fn(),
     invokeMock: vi.fn(),
     mockSaveForeshadowAnchors: vi.fn().mockResolvedValue([]),
-    mockSaveSceneContent: vi.fn().mockResolvedValue({ contentVersion: 1 }),
+    mockSaveSceneContent: vi.fn(),
     mockCreateRevision: vi.fn().mockResolvedValue(null),
-    mockLoadSetups: vi.fn().mockResolvedValue(undefined),
+    mockLoadSetups: vi.fn().mockResolvedValue([]),
     editorRef,
   };
 });
@@ -37,7 +39,7 @@ vi.mock("./api", async (importOriginal) => {
     createForeshadowSetup: mockCreateForeshadowSetup,
     deleteSetup: mockDeleteSetup,
     listForeshadows: vi.fn().mockResolvedValue([]),
-    listSetups: vi.fn().mockResolvedValue([]),
+    listSetups: mockLoadSetups,
     auditChapter: vi.fn().mockResolvedValue([]),
   };
 });
@@ -50,6 +52,7 @@ vi.mock("./saveAnchors", async (importOriginal) => ({
 vi.mock("@/features/tree/api", () => ({
   saveSceneContent: mockSaveSceneContent,
   loadSceneFull: readScene,
+  getSceneVersion: readVersion,
   loadSceneContent: vi.fn().mockResolvedValue(null),
   loadSceneContents: vi.fn().mockResolvedValue(new Map()),
 }));
@@ -104,7 +107,18 @@ vi.mock("drizzle-orm", () => ({
   max: vi.fn(),
 }));
 
-import { useForeshadowStore } from "./foreshadowStore";
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("i18next", () => ({
+  default: { t: (key: string, fallback: string) => fallback ?? key },
+}));
+
+import { toast } from "sonner";
+import {
+  useForeshadowStore,
+  publishAuthoritativeForeshadowRows,
+} from "./foreshadowStore";
+import * as sceneBody from "./foreshadowSceneBody";
+import type { SaveSceneBodyBundlePayload } from "@/features/editor/sceneBodyBundleApi";
 import { createBodyTestEditor } from "./foreshadowBody.testSupport";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -117,7 +131,9 @@ beforeEach(() => {
   const editor = createBodyTestEditor();
   editorRef.current = editor;
   history().clear();
+  vi.mocked(toast.error).mockClear();
   let version = 0;
+  readVersion.mockReset().mockImplementation(async () => version);
   readScene.mockReset().mockImplementation(async () => ({
     projectId: "p-1",
     content: JSON.stringify(editor.getJSON()),
@@ -183,6 +199,14 @@ const INSERTED_NEW_CANDIDATE = {
   suggestedInsertionPoint: "段落の末尾",
 };
 
+const adopt = () =>
+  useForeshadowStore.getState().adoptInsertedNewSetup("f-1", 0);
+const bundles = (): SaveSceneBodyBundlePayload[] =>
+  invokeMock.mock.calls
+    .filter(([cmd]) => cmd === "save_scene_body_bundle")
+    .map(([, args]) => args.payload);
+const setupId = () => mockCreateForeshadowSetup.mock.calls[0]![0].id;
+
 describe("adoptInsertedNewSetup", () => {
   beforeEach(() => {
     mockCreateForeshadowSetup.mockClear();
@@ -190,10 +214,10 @@ describe("adoptInsertedNewSetup", () => {
     mockSaveSceneContent.mockClear();
     mockCreateRevision.mockClear();
     mockLoadSetups.mockClear();
-    mockCreateForeshadowSetup.mockResolvedValue({
-      setup: { id: "setup-ai-1" },
-      foreshadow: makeForeshadowItem(1),
-    });
+    mockCreateForeshadowSetup.mockImplementation(async (setup, version) => ({
+      setup,
+      foreshadow: makeForeshadowItem(version + 1),
+    }));
 
     useForeshadowStore.setState({
       items: [makeForeshadowItem()],
@@ -247,23 +271,57 @@ describe("adoptInsertedNewSetup", () => {
     );
   });
 
-  it("saveForeshadowAnchors を呼んでシーンを保存する", async () => {
-    await useForeshadowStore.getState().adoptInsertedNewSetup("f-1", 0);
-
-    expect(mockSaveForeshadowAnchors).toHaveBeenCalledWith(
-      "scene-ai",
-      expect.anything(),
+  it("本文と位置を一度の bundle で保存し、取り消すと著者の範囲が戻る", async () => {
+    const editor = editorRef.current!;
+    editor.commands.setContent("<p>前後</p>");
+    editor
+      .chain()
+      .selectAll()
+      .setMark("authorship", { source: "human" })
+      .setTextSelection(2)
+      .run();
+    const end = 2 + INSERTED_NEW_CANDIDATE.suggestedText.length;
+    await adopt();
+    expect(bundles()).toHaveLength(1);
+    expect(bundles()[0]).toMatchObject({
+      sceneId: "scene-ai",
+      baseVersion: 0,
+      origin: "human",
+      unplacedBeatsDoc: "[]",
+      contentJson: expect.stringContaining(
+        INSERTED_NEW_CANDIDATE.suggestedText,
+      ),
+      removedForeshadowMarks: { setupIds: [], foreshadowIds: [] },
+      foreshadowSetups: [{ id: setupId(), fromPos: 2, toPos: end }],
+      authorshipSpans: [
+        { source: "human", fromPos: 1, toPos: 2 },
+        { source: "ai", fromPos: 2, toPos: end },
+        { source: "human", fromPos: end, toPos: end + 1 },
+      ],
+    });
+    expect(editor.state.selection).toMatchObject({ from: 2, to: end });
+    await history().undo();
+    expect(bundles()[1]).toMatchObject({
+      baseVersion: 1,
+      authorshipSpans: [{ source: "human", fromPos: 1, toPos: 3 }],
+    });
+    await history().redo();
+    expect(bundles()).toHaveLength(3);
+    expect(bundles()[2]).toMatchObject({
+      baseVersion: 2,
+      authorshipSpans: bundles()[0]!.authorshipSpans,
+    });
+    expect(mockSaveForeshadowAnchors).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).not.toContain(
+      "foreshadow_save_anchors_for_scene",
     );
-    expect(mockSaveSceneContent).toHaveBeenCalledWith(
-      "scene-ai",
-      expect.objectContaining({ content: expect.any(String), baseVersion: 0 }),
-    );
+    expect(mockSaveSceneContent).not.toHaveBeenCalled();
   });
 
-  it("saveSceneContent が createRevision より先に呼ばれる", async () => {
+  it("本文の bundle が createRevision より先に呼ばれる", async () => {
     await useForeshadowStore.getState().adoptInsertedNewSetup("f-1", 0);
 
-    const saveOrder = mockSaveSceneContent.mock.invocationCallOrder[0];
+    const saveOrder = writeBody.mock.invocationCallOrder[0];
     const revisionOrder = mockCreateRevision.mock.invocationCallOrder[0];
     expect(saveOrder).toBeLessThan(revisionOrder);
   });
@@ -284,9 +342,7 @@ describe("adoptInsertedNewSetup", () => {
   it("挿入テキストを source='ai' の authorship mark でタグ付けする", async () => {
     await useForeshadowStore.getState().adoptInsertedNewSetup("f-1", 0);
 
-    const [{ content }] = mockSaveSceneContent.mock.calls.map(
-      ([, payload]) => payload,
-    );
+    const content = bundles()[0]!.contentJson;
     const doc = editorRef.current!.schema.nodeFromJSON(JSON.parse(content));
     const inserted = doc.firstChild!.firstChild!;
     expect(inserted.text).toBe(INSERTED_NEW_CANDIDATE.suggestedText);
@@ -308,6 +364,109 @@ describe("adoptInsertedNewSetup", () => {
 
     const results = useForeshadowStore.getState().proposeResults["f-1"] ?? [];
     expect(results).toHaveLength(0);
+  });
+
+  it("準備の直後に版が進んだら設置を作らない", async () => {
+    readVersion.mockResolvedValueOnce(1);
+    await adopt();
+    expect(mockCreateForeshadowSetup).not.toHaveBeenCalled();
+  });
+
+  it.each(["挿入", "保存"])(
+    "%s の失敗で新しい設置だけを消し、候補を残す",
+    async (stage) => {
+      const failure = new Error("拒否");
+      if (stage === "挿入")
+        vi.spyOn(sceneBody, "insertForeshadowText").mockImplementationOnce(
+          () => {
+            throw failure;
+          },
+        );
+      else writeBody.mockRejectedValueOnce(failure);
+      await adopt();
+      expect(mockDeleteSetup.mock.calls).toEqual([[setupId(), 1]]);
+      expect(mockLoadSetups).toHaveBeenCalledWith("f-1");
+      const { items, proposeResults } = useForeshadowStore.getState();
+      expect(items[0]!.version).toBe(2);
+      expect(proposeResults["f-1"]).toEqual([INSERTED_NEW_CANDIDATE]);
+      expect(mockCreateRevision).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith("採用に失敗しました");
+    },
+  );
+
+  it.each([
+    "書込み済み",
+    "版だけ進んだ",
+    "同じ版に印がある",
+    "読めない",
+    "作品の切替",
+  ])("読み直しても設置を消さない：%s", async (reason) => {
+    writeBody.mockImplementationOnce(async () => {
+      readScene.mockImplementationOnce(async () => {
+        if (reason === "作品の切替") publishCurrentProjectId("p-2");
+        const marked = reason === "書込み済み" || reason === "同じ版に印がある";
+        return {
+          projectId: "p-1",
+          version: reason === "書込み済み" || reason === "版だけ進んだ" ? 1 : 0,
+          content: marked
+            ? bundles()[0]!.contentJson
+            : reason === "読めない"
+              ? "{"
+              : JSON.stringify(editorRef.current!.getJSON()),
+        };
+      });
+      throw new Error("拒否");
+    });
+    await adopt();
+    expect(readScene).toHaveBeenCalledTimes(2);
+    expect(mockDeleteSetup).not.toHaveBeenCalled();
+  });
+
+  it.each(["結果不明", "設置の作成失敗", "版の記録失敗", "作品の切替"])(
+    "読み直しも削除もしない：%s",
+    async (reason) => {
+      const failure = new Error("拒否");
+      if (reason === "結果不明")
+        writeBody.mockRejectedValueOnce(
+          Object.assign(new Error("content conflict"), { outcome: "unknown" }),
+        );
+      if (reason === "設置の作成失敗")
+        mockCreateForeshadowSetup.mockRejectedValueOnce(failure);
+      if (reason === "版の記録失敗")
+        mockCreateRevision.mockRejectedValueOnce(failure);
+      if (reason === "作品の切替")
+        writeBody.mockImplementationOnce(async () => {
+          publishCurrentProjectId("p-2");
+          throw failure;
+        });
+      await adopt();
+      expect(toast.error).toHaveBeenCalledWith("採用に失敗しました");
+      expect(readScene).toHaveBeenCalledTimes(1);
+      expect(mockDeleteSetup).not.toHaveBeenCalled();
+    },
+  );
+
+  it("伏線が更新されても作成時の版で削除し、断られても元の失敗を知らせる", async () => {
+    writeBody.mockImplementationOnce(async () => {
+      publishAuthoritativeForeshadowRows([makeForeshadowItem(7)]);
+      throw new Error("保存拒否");
+    });
+    mockDeleteSetup.mockRejectedValueOnce(new Error("版の違い"));
+    await adopt();
+    expect(mockDeleteSetup.mock.calls).toEqual([[setupId(), 1]]);
+    expect(vi.mocked(toast.error).mock.calls).toEqual([["採用に失敗しました"]]);
+  });
+
+  it("redo の保存拒否で作り直した設置を消し、元の例外を履歴に返す", async () => {
+    await adopt();
+    await history().undo();
+    const failure = new Error("保存拒否");
+    writeBody.mockRejectedValueOnce(failure);
+    await expect(history().redo()).rejects.toBe(failure);
+    expect(mockDeleteSetup.mock.calls).toEqual([
+      [setupId(), 1],
+      [setupId(), 3],
+    ]);
   });
 
   it("wrong sceneId のときは何も実行しない", async () => {

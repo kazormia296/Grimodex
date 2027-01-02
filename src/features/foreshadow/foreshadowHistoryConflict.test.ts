@@ -143,6 +143,7 @@ vi.mock("./foreshadowSceneBody", () => ({
     state: { selection: { from: 1 }, doc: {} },
     version: 1,
   })),
+  assertSceneVersionCurrent: vi.fn(),
   insertForeshadowText: vi.fn(() => ({})),
   writeForeshadowBody: vi.fn(async () => {
     await h.saveSceneContent();
