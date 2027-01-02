@@ -160,6 +160,7 @@ mod tests {
                 beat_mentions: vec![],
                 beat_pov_overrides: vec![],
                 doc_content_size: 0,
+                removed_foreshadow_marks: None,
             },
         )?;
         Ok(())
