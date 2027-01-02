@@ -9647,9 +9647,10 @@ fn normalize_legacy_event_journal_chain(
 }
 
 /// A monotonically replayed state replaces the old state token everywhere it
-/// appears in the Event's journal chain. This keeps adjacent commands
-/// connected across multi-level undo/redo (A.result == B.base), while an
-/// external write still conflicts because it cannot update these tokens.
+/// appears in the Event's journal chain, including the snapshots held by bulk
+/// journals. This keeps adjacent commands connected across multi-level
+/// undo/redo (A.result == B.base), while an external write still conflicts
+/// because it cannot update these tokens.
 fn advance_event_journal_state_token(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -9670,7 +9671,13 @@ fn advance_event_journal_state_token(
         event_id,
         previous_version
     );
-    Ok(())
+    crate::chronicle_bulk::rebind_bulk_event_version(
+        conn,
+        project_id,
+        event_id,
+        previous_version,
+        replay_version,
+    )
 }
 
 /// この版を指す履歴を新しい版へ付け替え、付け替えた件数を返す。
@@ -9713,6 +9720,25 @@ fn rebind_event_history(
         previous_version,
         replay_version,
     )
+}
+
+/// まとめ操作の再生で版を進めた出来事の、単独の編集と一括編集の履歴を新しい版へ付け替える。
+/// `versions` は出来事の id → (戻した状態が持っていた版, 書いた版)。指す履歴が無くてもよい。
+pub(crate) fn rebind_replayed_event_histories(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    versions: &std::collections::BTreeMap<String, (i64, i64)>,
+) -> anyhow::Result<()> {
+    for (event_id, &(previous_version, replay_version)) in versions {
+        rebind_event_journal_state_token(
+            conn,
+            project_id,
+            event_id,
+            previous_version,
+            replay_version,
+        )?;
+    }
+    crate::chronicle_bulk::rebind_bulk_event_versions(conn, project_id, versions)
 }
 
 /// 参加者を変える時の版の照合。版が違えば何も書かず 0 を返す。
