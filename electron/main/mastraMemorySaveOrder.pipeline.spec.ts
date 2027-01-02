@@ -20,9 +20,11 @@ import {
 } from "./ipc.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import {
+  HOLD_EVENT_STICKIES,
   RESERVE_REPLY_ROW,
   type MastraAgentTurnStartRequest,
 } from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import {
   AGENT_APPROVAL_FIXED_TEXT_LOCALES,
@@ -304,7 +306,9 @@ async function fixture(open = true, emptyResource = false) {
         { issuer: "mastra" },
       ),
     sendQuestion: (_, payload) => {
-      question.resolve(payload);
+      if (payload.toolName === HOLD_EVENT_STICKIES)
+        queueMicrotask(() => void owner.answer(context, screenAnswer(payload)));
+      else question.resolve(payload);
       return true;
     },
     open,

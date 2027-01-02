@@ -47,6 +47,7 @@ import {
   type MastraAgentTurnRefusalReason,
   type MastraAgentTurnQuestionPayload,
   type MastraAgentTurnQuestionToolName,
+  type MastraAgentTurnScreenRequestName,
   type MastraAgentTurnUiToolResult,
   type MastraAgentTurnStartRequest,
   type MastraAgentTurnStartResult,
@@ -56,6 +57,7 @@ import {
   parseMastraAgentTurnLoopResult,
   parseMastraAgentTurnStartResult,
   parseMastraAgentTurnQuestionPayload,
+  HOLD_EVENT_STICKIES,
   RESERVE_REPLY_ROW,
 } from "../shared/mastraAgentTurnWire.js";
 import {
@@ -2049,25 +2051,59 @@ export function createMastraTurnOwner(
     tool: SourceChatMessageToolName,
   ): Promise<void> {
     assertInteractionCurrent(turn);
-    const reservation = (turn.replyRow ??= (async () => {
-      const { error } = await prepareQuestion(
-        turn,
-        toolCallId,
-        RESERVE_REPLY_ROW,
-        { tool },
-      )();
-      if (error) throw new Error(error);
-    })());
+    const reservation = (turn.replyRow ??= requestFromScreen(
+      turn,
+      toolCallId,
+      RESERVE_REPLY_ROW,
+      { tool },
+      "assistant message row could not be reserved",
+    ));
     try {
       await reservation;
     } catch (error) {
       if (turn.replyRow === reservation) turn.replyRow = undefined;
-      // 期限切れの文は「やり直さない」と伝える。行の用意はやり直せるので、別の文にする。
+      throw error;
+    }
+  }
+
+  /**
+   * 出来事の付箋は、出来事と一緒に削除される。作者の取り消しで一緒に復元できるように、
+   * 削除の前に画面へ控えさせる（保存を待つ付箋の変更は、画面だけが知っている）。
+   * 作品の書込みの順番が来てから呼ぶ（待つ間に作者が変えた付箋も控える）。
+   * 画面へ届かない時、失敗の返事、期限切れでは投げ、削除を始めない。
+   * 付箋の一覧を読めない時は、作者の削除と同じく進み、取り消しの時に画面が知らせる。
+   */
+  async function holdEventStickies(
+    turn: Turn,
+    toolCallId: string,
+    eventId: string,
+  ): Promise<void> {
+    assertInteractionCurrent(turn);
+    await requestFromScreen(
+      turn,
+      toolCallId,
+      HOLD_EVENT_STICKIES,
+      { eventId },
+      "the sticky notes of the event could not be kept for undo",
+    );
+  }
+
+  async function requestFromScreen(
+    turn: Turn,
+    toolCallId: string,
+    name: MastraAgentTurnScreenRequestName,
+    args: Readonly<Record<string, unknown>>,
+    failure: string,
+  ): Promise<void> {
+    try {
+      const { error } = await prepareQuestion(turn, toolCallId, name, args)();
+      if (error) throw new Error(error);
+    } catch (error) {
+      // 期限切れの文は「やり直さない」と伝える。この依頼はやり直せるので、別の文にする。
       if (error instanceof AgentToolGuidanceError)
-        throw new Error(
-          "assistant message row could not be reserved: the app did not respond in time",
-          { cause: error },
-        );
+        throw new Error(`${failure}: the app did not respond in time`, {
+          cause: error,
+        });
       throw error;
     }
   }
@@ -3012,6 +3048,12 @@ export function createMastraTurnOwner(
           await reserveReplyRow(turn, toolCallId, name);
 
         const dispatchWrite = async (hold?: HoldWrite) => {
+          if (grant && name === "delete_event")
+            await holdEventStickies(
+              turn,
+              toolCallId,
+              eventIdOf(args as Record<string, unknown>),
+            );
           if (needsApproval) {
             assertLive(turn);
             if (!grant || !exchange?.stillApproved())

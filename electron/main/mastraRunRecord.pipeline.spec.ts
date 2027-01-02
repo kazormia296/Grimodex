@@ -27,12 +27,14 @@ import {
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
 import {
+  HOLD_EVENT_STICKIES,
   MASTRA_AGENT_TURN_ANSWER_COMMAND,
   MASTRA_AGENT_TURN_CANCEL_COMMAND,
   MASTRA_AGENT_TURN_START_COMMAND,
   type MastraAgentTurnQuestionPayload,
   type MastraAgentTurnStartRequest,
 } from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import { MASTRA_APPROVAL_TOOLS } from "./agentApprovalProtectedTools.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
@@ -311,6 +313,21 @@ async function fixture(
     agentAuthorityRequestId,
     bindWriteCapability: consumeAndBindAgentAuthorityCapability,
     sendWriteCompleted: () => true,
+    sendQuestion: (_, question) => {
+      if (question.toolName !== HOLD_EVENT_STICKIES) {
+        sender.send(IPC.event, MASTRA_AGENT_TURN_QUESTION_EVENT, question);
+        return true;
+      }
+      queueMicrotask(
+        () =>
+          void invoke(
+            { sender },
+            MASTRA_AGENT_TURN_ANSWER_COMMAND,
+            screenAnswer(question),
+          ),
+      );
+      return true;
+    },
     appVersion: "0.0.0-test",
     issueWriteCapabilities: (id, args, reply, writer, identity, defer) =>
       issue(

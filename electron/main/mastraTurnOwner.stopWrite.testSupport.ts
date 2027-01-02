@@ -2,10 +2,12 @@ import { EventEmitter } from "node:events";
 import { afterAll, beforeAll, expect, vi } from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import {
+  HOLD_EVENT_STICKIES,
   type MastraAgentTurnStartRequest,
   parseMastraAgentTurnStartResult,
   type MastraAgentTurnQuestionPayload,
 } from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
@@ -205,6 +207,16 @@ export function fixture(
     bindWriteCapability,
     sendWriteCompleted,
     sendQuestion: (sender, question) => {
+      // 付箋の控えは、試験が自分で答える時のほかは、すぐに済ませる。
+      if (
+        question.toolName === HOLD_EVENT_STICKIES &&
+        !overrides.sendQuestion
+      ) {
+        queueMicrotask(
+          () => void owner.answer(context, screenAnswer(question)),
+        );
+        return true;
+      }
       delivery.resolve(question);
       return overrides.sendQuestion?.(sender, question) ?? true;
     },
