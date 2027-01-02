@@ -391,7 +391,9 @@ function startSlot(slot: SynopsisSaveSlot): Promise<void> {
         )
           last.replaced = request;
       } else {
-        if (slot.pending || (!isOpen(request) && isVersionConflictError(error)))
+        // 比べて違った入力は、もう一度書いても同じなので、欄が開いていても持つ。
+        const compared = request.compare || !isOpen(request);
+        if (slot.pending || (compared && isVersionConflictError(error)))
           hold(slot, request);
         else slot.failed = { request, error };
         reportFailure(request, error);

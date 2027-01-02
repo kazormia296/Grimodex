@@ -562,7 +562,7 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
       },
     );
 
-    it("取り消して待ちに入れた入力は、打った欄が開いていても、ほかの欄で書いた値を置き換えない", async () => {
+    it("取り消して待ちに入れた入力は、打った欄が開いていても、ほかの欄で書いた値を置き換えず、繰り返さない", async () => {
       const [first, next, third] = [openField(), openField(), openField()];
       first.persist.mockRejectedValueOnce(disk);
       first.type("前の入力");
@@ -572,7 +572,11 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
       await settle();
       first.persist.mockRejectedValue(conflict);
       next.cancel();
+      await flushPendingSynopsisSavesForNode("s1");
+      const told = first.onError.mock.calls.length;
       await expect(flushPendingSynopsisSaves()).rejects.toThrow();
+      expect(first.persist).toHaveBeenCalledTimes(2);
+      expect(first.onError).toHaveBeenCalledTimes(told);
       expect(third.persist.mock.calls).toEqual([["ほかの欄の入力"]]);
       expect(first.persist.mock.calls.at(-1)).toEqual([
         "前の入力",
