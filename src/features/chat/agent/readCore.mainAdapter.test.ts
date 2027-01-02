@@ -2563,9 +2563,26 @@ describe("共有 core の get_codex_entry（10b）", () => {
       });
       expect(JSON.stringify(agent.content)).toBe(JSON.stringify(chat.content));
       expect(mastra.text).toBe(JSON.stringify(chat.content));
-      expect(JSON.stringify([chat, agent, mastra])).not.toMatch(
+      // AI に送る中身（content と text）には、禁止語を一つも出さない。
+      expect(
+        JSON.stringify([chat.content, agent.content, mastra.text]),
+      ).not.toMatch(
         /旧名|ge-hidden|hidden 項目|ge-race|判定中に削除|ge-other|別 project 項目|ge-scene-child|ge-released-current/,
       );
+      // 記録（exposure）は AI へ送る中身の外。記録される id は、本文・詳細で名前を出した言及先だけ。
+      // 非公開・除外の項目の id は入らない。
+      const recorded = (wrapper: {
+        exposure?: readonly { entryId: string }[];
+      }) => (wrapper.exposure ?? []).map((item) => item.entryId).sort();
+      const shownLinks = [
+        "ge-base-public-override",
+        "ge-released-current",
+        "ge-scene-child",
+      ];
+      for (const wrapper of [chat, agent]) {
+        for (const id of recorded(wrapper)) expect(shownLinks).toContain(id);
+      }
+      expect(recorded(mastra)).toEqual([...shownLinks].sort());
       expect((await executeTool(name, "live", params)).content).toMatchObject({
         body: "@場面切替の子",
       });
