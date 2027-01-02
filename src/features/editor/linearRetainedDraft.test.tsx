@@ -27,12 +27,14 @@ import { clearUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { treeDocumentKey } from "./document/treeDocumentStorage";
 import {
+  announcePersistedBinding,
   collectEditorRecoveryDrafts,
   draftScope,
   hasRetainedRecoveryDraftForDocument,
   retainedDraftFor,
   saveScene,
 } from "./editorSaveRegistry";
+import { createEditorInstanceId } from "./document/documentKey";
 import { useEditorSessionStore } from "./editorSessionStore";
 import {
   append,
@@ -102,6 +104,12 @@ async function editLinear(text = " + draft") {
       onFocus={noop}
     />,
   );
+  // 前の下書きがあれば、選ぶ帯で「保存済みを開く」を選ぶ（下書きは残る）。
+  await waitFor(() => {
+    const choice = screen.queryByText(i18next.t("sceneLoad.openSavedBody"));
+    if (choice) fireEvent.click(choice);
+    expect(editorIn(container).isEditable).toBe(true);
+  }, slow);
   const editor = await ready(container, "old body");
   append(editor, text);
   const leaveUnsaved = async () => {
@@ -259,6 +267,82 @@ it("linear の下書きは読込み時の作業場と作品に属する", async 
   expect(hasRetainedRecoveryDraftForDocument(key)).toBe(true);
   expect(retainedDraftFor(key, otherProject)).toBeUndefined();
   expect(retainedDraftFor(key, draftScope(projectId))).toBeUndefined();
+});
+
+// 帯を出したままの読込み画面（開いた後に、帯の選択を待つ形）。
+function renderLinearBlock() {
+  return render(
+    <LinearSceneBlock
+      sceneId={ID}
+      scene={scene}
+      isMounted
+      isActive
+      placeholderHeight={100}
+      onHeightChange={noop}
+      onFocus={noop}
+    />,
+  );
+}
+
+it("帯を出している間に他の面が版を進めたら（通知あり）、戻すと版の競合の帯になり、本文は書かれない", async () => {
+  const { leaveUnsaved } = await editLinear();
+  await leaveUnsaved();
+  renderLinearBlock();
+  await waitFor(() =>
+    expect(screen.getByText(i18next.t("sceneLoad.restoreDraft"))).toBeTruthy(),
+  );
+  // 帯を出したまま、別の面が同じ場面を保存して版が 1 に進んだ形（版の通知あり）。
+  db.outsideWrite({ content: doc("outside") });
+  announcePersistedBinding(
+    treeDocumentKey(ID),
+    createEditorInstanceId("other"),
+    {
+      kind: "tree",
+      id: ID,
+      nodeType: "scene",
+      storage: "database",
+      loadedVersion: 1,
+    },
+  );
+  fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+  await waitFor(() =>
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1),
+  );
+  expect(docText(db.row.content)).toBe("outside");
+});
+
+it("帯を出している間に通知の無い書込みで版が進んでも、戻すと版の競合の帯になる", async () => {
+  const { leaveUnsaved } = await editLinear();
+  await leaveUnsaved();
+  renderLinearBlock();
+  await waitFor(() =>
+    expect(screen.getByText(i18next.t("sceneLoad.restoreDraft"))).toBeTruthy(),
+  );
+  // 通知を出さない書込み（AI の自動反映や Grid と同じく、版だけが進む）。
+  db.outsideWrite({ content: doc("outside") });
+  fireEvent.click(screen.getByText(i18next.t("sceneLoad.restoreDraft")));
+  await waitFor(() =>
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1),
+  );
+  expect(docText(db.row.content)).toBe("outside");
+});
+
+it("帯を出している間に版が進んでも、保存済みを開くは読み直した本文を開く", async () => {
+  const { leaveUnsaved } = await editLinear();
+  await leaveUnsaved();
+  const { container } = renderLinearBlock();
+  await waitFor(() =>
+    expect(screen.getByText(i18next.t("sceneLoad.restoreDraft"))).toBeTruthy(),
+  );
+  db.outsideWrite({ content: doc("outside") });
+  fireEvent.click(screen.getByText(i18next.t("sceneLoad.openSavedBody")));
+  // 版が進んでいたので読み直し、帯を出し直す。読み直した本文を選ぶ。
+  await waitFor(() => {
+    const choice = screen.queryByText(i18next.t("sceneLoad.openSavedBody"));
+    if (choice) fireEvent.click(choice);
+    expect(editorIn(container).isEditable).toBe(true);
+    expect(editorIn(container).state.doc.textContent).toBe("outside");
+  });
 });
 
 it("一覧が同じで版が進んだ時は、中央に戻した下書きの保存が版の競合として止まり、再送されない", async () => {

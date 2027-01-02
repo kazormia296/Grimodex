@@ -7,6 +7,7 @@
  * 実 Chromium の実キー入力で確かめる。IO 境界（loadSceneFull ほかと native の IPC）だけが fake。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { _resetRetainedEditorRecoveryDraftsForTests } from "./editorSaveRegistry";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
@@ -302,6 +303,8 @@ async function mountPane(): Promise<{ editor: TiptapEditor; pm: HTMLElement }> {
 }
 
 beforeEach(() => {
+  // 前の試験が残した未保存の下書きで、次の読込みが選ぶ帯を出さないように空にする。
+  _resetRetainedEditorRecoveryDraftsForTests();
   h.editors.length = 0;
   h.ipc.length = 0;
   h.saves.length = 0;

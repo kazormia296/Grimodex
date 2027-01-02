@@ -687,6 +687,17 @@ it("下書きで消した回収も、戻した後に一度だけ伝える", asyn
   expect(sent()).toEqual([removed, removed, NONE]);
 });
 
+it("linear：linear で閉じた下書きを linear で戻すと、消した設置を一度伝える", async () => {
+  await closeWithDraft("linear");
+  const { container } = render(linear);
+  fireEvent.click(await screen.findByText(i18next.t("sceneLoad.restoreDraft")));
+  const editor = await ready(container, " body");
+  await flush();
+  append(editor, "!");
+  await flush();
+  expect(sent().slice(1)).toEqual([removedSetup, NONE]);
+});
+
 it("下書きを戻した後に削除を取り消して印が戻ると伝えない", async () => {
   await closeWithDraft("中央");
   const editor = await reopenDraft();
