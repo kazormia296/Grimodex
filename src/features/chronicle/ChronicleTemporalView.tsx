@@ -279,7 +279,25 @@ function ChronicleTemporalGraph({
                           t("chronicle.untitled", "無題のイベント")}
                       {calendar && (
                         <span className="ms-1 text-[10px] text-muted-foreground">
-                          {formatChronicleDate(Math.floor(position.span.start / 1440), null, "day", calendar, i18n.resolvedLanguage?.startsWith("en") ? "en" : "ja")}–{formatChronicleDate(Math.floor((position.span.end - 1) / 1440), null, "day", calendar, i18n.resolvedLanguage?.startsWith("en") ? "en" : "ja")}
+                          {formatChronicleDate(
+                            Math.floor(position.span.start / 1440),
+                            null,
+                            "day",
+                            calendar,
+                            i18n.resolvedLanguage?.startsWith("en")
+                              ? "en"
+                              : "ja",
+                          )}
+                          –
+                          {formatChronicleDate(
+                            Math.floor((position.span.end - 1) / 1440),
+                            null,
+                            "day",
+                            calendar,
+                            i18n.resolvedLanguage?.startsWith("en")
+                              ? "en"
+                              : "ja",
+                          )}
                         </span>
                       )}
                     </button>,
