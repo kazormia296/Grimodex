@@ -4495,7 +4495,13 @@ pub fn tree_node_create_wire_with_authority(
         }
         let now = chrono::Utc::now().to_rfc3339();
         let content = payload.content.clone().unwrap_or_else(|| "{}".to_string());
-        let char_count = grimodex_core::pm_text::pm_doc_text_len(&content);
+        let char_count = match serde_json::from_str::<Value>(&content) {
+            Ok(doc) if payload.node_type == "scene" && doc["type"] == "doc" => {
+                i64::try_from(grimodex_core::authorship_count::count_doc(&doc).total())?
+            }
+            Ok(doc) => grimodex_core::pm_text::walk_pm_text_len(&doc),
+            Err(_) => grimodex_core::pm_text::utf16_text_len(&content),
+        };
         let sort_order = tree_sort_order_in_tx(
             &tx,
             &payload.project_id,
@@ -12054,6 +12060,31 @@ mod tests {
             Ok(())
         })
         .expect("inspect tree replay");
+    }
+
+    #[test]
+    fn tree_scene_create_counts_ruby_base_but_not_reading_or_beat() {
+        let db = fixture();
+        let doc = serde_json::json!({"type":"doc","content":[
+            {"type":"paragraph","content":[
+                {"type":"ruby","attrs":{"base":"霧島","annotation":"きりしま"}},
+                {"type":"text","text":"😀"}
+            ]},
+            {"type":"sceneBeat","content":[{"type":"text","text":"次の指示"}]}
+        ]});
+        let mut scene = tree_create_payload("ruby-scene", "scene", "a8", Some("root"));
+        scene.content = Some(doc.to_string());
+        tree_node_create(&db, scene).expect("ルビのある場面を作る");
+        db.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT char_count FROM tree_nodes WHERE id = 'ruby-scene'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 4);
+            Ok(())
+        })
+        .expect("場面の文字数を確かめる");
     }
 
     #[test]
