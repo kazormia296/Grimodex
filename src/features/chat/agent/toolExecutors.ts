@@ -845,6 +845,20 @@ const READ_PORTS: Pick<
   countTokens: (text) => countTokens(text),
 };
 
+function visibleCodexNamesForScene(
+  getTreeState: CoreReadContext["getTreeState"],
+): NonNullable<CoreReadContext["visibleCodexNames"]> {
+  return async (projectId, ids) => {
+    const sceneId = getTreeState().activeSceneId?.trim() || null;
+    try {
+      const rows = await getSharedCodexNameRows(projectId);
+      return visibleMentionNames(ids, rows, projectId, [sceneId]);
+    } catch {
+      return new Map();
+    }
+  };
+}
+
 function coreReadsForScene(currentSceneId?: string | null) {
   const getTreeState = () => {
     const tree = useTreeStore.getState();
@@ -855,15 +869,7 @@ function coreReadsForScene(currentSceneId?: string | null) {
   return createReadExecutors({
     ...READ_PORTS,
     getTreeState,
-    visibleCodexNames: async (projectId, ids) => {
-      const sceneId = getTreeState().activeSceneId?.trim() || null;
-      try {
-        const rows = await getSharedCodexNameRows(projectId);
-        return visibleMentionNames(ids, rows, projectId, [sceneId]);
-      } catch {
-        return new Map();
-      }
-    },
+    visibleCodexNames: visibleCodexNamesForScene(getTreeState),
   });
 }
 
@@ -923,9 +929,12 @@ function coreReadExecutor(name: CoreReadToolName): Executor {
 const CORE_CODEX_EXECUTORS = createCodexReadExecutors(
   LEGACY_CODEX_READ_CONTEXT,
 );
-const CORE_CODEX_ENTRY_EXECUTORS = createCodexEntryExecutors(
-  LEGACY_CODEX_ENTRY_CONTEXT,
-);
+const CORE_CODEX_ENTRY_EXECUTORS = createCodexEntryExecutors({
+  ...LEGACY_CODEX_ENTRY_CONTEXT,
+  visibleCodexNames: visibleCodexNamesForScene(
+    LEGACY_CODEX_ENTRY_CONTEXT.getTreeState,
+  ),
+});
 
 /**
  * project が無いときの結果の content（core は projectId を必須にして throw する。DR-MP4-3）。
@@ -985,7 +994,10 @@ function codexEntryExecutor(): Executor {
     const run = (
       ctx === LEGACY_CODEX_ENTRY_CONTEXT
         ? CORE_CODEX_ENTRY_EXECUTORS
-        : createCodexEntryExecutors(ctx)
+        : createCodexEntryExecutors({
+            ...ctx,
+            visibleCodexNames: visibleCodexNamesForScene(ctx.getTreeState),
+          })
     ).get_codex_entry;
     try {
       return await run(

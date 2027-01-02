@@ -6,10 +6,11 @@ interface PMNode {
 }
 
 function collectText(node: PMNode, includeRuby: boolean): string {
+  if (!node) return "";
   if (includeRuby && node.type === "ruby") {
     return typeof node.attrs?.base === "string" ? node.attrs.base : "";
   }
-  if (!node.content) return node.text ? String(node.text) : "";
+  if (!Array.isArray(node.content)) return node.text ? String(node.text) : "";
 
   const parts = node.text ? [node.text] : [];
   // 同じ親の直下でルビと隣り合うときだけ、従来の区切りを入れない。

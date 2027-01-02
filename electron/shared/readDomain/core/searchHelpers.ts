@@ -17,7 +17,7 @@ import type { CoreReadContext } from "../../mastraRead/ports.js";
 
 /** 道具の出力対象が決まってから、全行の言及を一度だけ判定する。 */
 async function readMentionNames(
-  ctx: CoreReadContext,
+  ctx: Pick<CoreReadContext, "visibleCodexNames">,
   projectId: string,
   ids: string[],
 ): Promise<ReadonlyMap<string, string>> {
@@ -30,7 +30,7 @@ async function readMentionNames(
 }
 
 export function readDocMentionNames(
-  ctx: CoreReadContext,
+  ctx: Pick<CoreReadContext, "visibleCodexNames">,
   projectId: string,
   bodies: Iterable<string>,
 ) {

@@ -82,6 +82,8 @@ import {
   resolveMainTokenizerAssetPaths,
 } from "@/../electron/main/mastraRead/o200kTokenizer";
 import { createTurnReadBindings } from "@/../electron/main/mastraTurnReadBindings";
+import { createPerCodePointTokenizer } from "@/../electron/shared/mastraRead/tokenizer.testSupport";
+import { createChatTurnToolContext } from "@/application/chat/chatAgentToolHandlers";
 import {
   createMainTypedReads,
   type MainTypedReadsBackend,
@@ -2475,6 +2477,100 @@ describe("共有 core の get_codex_entry（10b）", () => {
         expect(json).toContain("MODE-PHASE");
         expect(json).not.toContain("SECRET-BASE-MODE");
       }
+    }
+  });
+
+  it("通常チャット・従来 Agent・Mastra で同じ場面の本文と詳細を渡す", async () => {
+    const projectId = "p-main";
+    const currentSceneId = "n-s2";
+    const name = "get_codex_entry";
+    const params = { id: "ge-base-public-override" };
+    setLegacyReadWorkspaceIdentity();
+    await seedLegacyReadFixture();
+    await seedCodexEntryFixture();
+    const run = (sql: string, params: string[] = []) =>
+      invoke("db_execute", { sql, params, method: "run" });
+    const ids = [
+      "ge-hidden",
+      "ge-race",
+      "ge-other",
+      "ge-scene-child",
+      "ge-released-current",
+    ];
+    const body = JSON.stringify({
+      type: "doc",
+      content: ids.map((id) => ({
+        type: "mention",
+        attrs: { id, label: "旧名" },
+      })),
+    });
+    const detail = `<p>東${ids.map((id) => `<span data-type="mention" data-id="${id}">@旧名</span>`).join("")}</p>`;
+    await run("delete from codex_entries where id = 'ge-race'");
+    await run(
+      "update codex_entries set context_mode = 'suppress' where id = 'ge-scene-child'",
+    );
+    await run("update codex_entries set content = ? where id = ?", [
+      body,
+      params.id,
+    ]);
+    await run(
+      "insert into codex_detail_values (id,entry_id,definition_id,value,created_at,updated_at) values ('mention-test',?,'ge-def-age',?,'2026-01-01','2026-01-01')",
+      [params.id, detail],
+    );
+    await setLegacyReadWorld({ projectId, activeSceneId: currentSceneId });
+    const chat = await executeTool(name, "chat", params);
+    const turn = createChatTurnToolContext({
+      executeTool,
+      executeReadOnlyTool,
+      enabled: false,
+      projectId,
+      workspacePath: null,
+      sceneOrigin: {
+        activeSceneId: currentSceneId,
+        effectiveSceneId: currentSceneId,
+      },
+      tokenBudget: 8000,
+      assertTurnAuthority: vi.fn(),
+    });
+    await setLegacyReadWorld({ projectId, activeSceneId: "n-s1" });
+    const agent = await turn.executeTool(name, "agent", params);
+    const main = await createTurnReadBindings({
+      backend: backend as NapiBackendLike,
+      identity: IDENTITY,
+      hooks: {},
+      projectId,
+      currentSceneId,
+      tokenizer: createPerCodePointTokenizer(),
+      request: {
+        tools: [name],
+        fullyInjectedIds: [],
+        loop: { language: "ja" },
+      } as never,
+      toolDefinitions: [{ name, description: name }],
+      resultTokenCap: 2000,
+      eventReads: createAgentToolLoop(),
+    });
+    try {
+      const mastra = await main.bindings[0]!.execute(params, {
+        toolCallId: "main",
+        signal: new AbortController().signal,
+        includeSourceBasis: true,
+      });
+      const expected = "@場面切替の子@現在の Phase で解除";
+      expect(chat.content).toMatchObject({
+        body: expected,
+        details: [{ value: `東${expected}` }, { value: null }],
+      });
+      expect(JSON.stringify(agent.content)).toBe(JSON.stringify(chat.content));
+      expect(mastra.text).toBe(JSON.stringify(chat.content));
+      expect(JSON.stringify([chat, agent, mastra])).not.toMatch(
+        /旧名|ge-hidden|hidden 項目|ge-race|判定中に削除|ge-other|別 project 項目|ge-scene-child|ge-released-current/,
+      );
+      expect((await executeTool(name, "live", params)).content).toMatchObject({
+        body: "@場面切替の子",
+      });
+    } finally {
+      main.clear();
     }
   });
 });
