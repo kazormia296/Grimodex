@@ -5,6 +5,8 @@
  * 本文を丸ごと差し替えて記録に積むと、後の undo が古い本文を丸ごと戻し、その後に届いた印まで
  * 消す。消えた印は作者が消した物と見分けられず、次の保存で伏線の行が孤立になる。そこで、行や
  * 記帳から付く印の違いは記録に積まずに当て、文の違いは変わった範囲だけを差し替える。
+ *
+ * 前提：届く本文の変更は 1 回に 1 か所。
  */
 import type { Editor } from "@tiptap/core";
 import { Fragment, type Mark, type Node } from "@tiptap/pm/model";
@@ -13,7 +15,11 @@ import { ReplaceStep } from "@tiptap/pm/transform";
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
 import { peAnnotationIdsKey } from "@/features/post-effect/AnnotationMark";
 import { resetHistory } from "./historyReset";
-import { recordShownForeshadowMarks } from "./shownForeshadowMarks";
+import {
+  carryRemovedForeshadowMarks,
+  recordShownForeshadowMarks,
+  removedForeshadowMarks,
+} from "./shownForeshadowMarks";
 
 /** 作者の書式ではない印。本文の外の行や記帳から付く。 */
 const ROW_MARKS = [
@@ -146,6 +152,7 @@ export function applyHandedOffBody(editor: Editor, content: object): void {
     editor.view.dispatch(tr);
   };
 
+  const removed = removedForeshadowMarks(editor, editor.state.doc);
   const marks = editor.state.tr.setMeta("addToHistory", false);
   const certain = matchRowMarks(marks, next);
   dispatch(marks);
@@ -160,4 +167,5 @@ export function applyHandedOffBody(editor: Editor, content: object): void {
   }
   dispatch(tr);
   recordShownForeshadowMarks(editor);
+  carryRemovedForeshadowMarks(editor, removed);
 }

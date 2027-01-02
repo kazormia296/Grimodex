@@ -207,7 +207,7 @@ where
     })
 }
 
-fn json_pointer_segment(value: &str) -> String {
+pub(crate) fn json_pointer_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
 }
 

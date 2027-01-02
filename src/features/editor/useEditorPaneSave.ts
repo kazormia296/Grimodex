@@ -903,12 +903,13 @@ export function useEditorPaneSave({
       () => saveFn(undefined, captureReservation),
     );
     const saveStateKey = externalDocumentStateKey(activeLoadedDocumentKey);
+    const readEditor = () => editorRef.current;
     const unregisterReload = registerReloadPane(
       activeLoadedDocumentKey,
       editorInstanceId,
       {
         gate: mutationGate,
-        editor: () => editorRef.current,
+        editor: readEditor,
         setLoading: setReloadHold,
         dirty: () => isDirtyRef.current,
         sameBody(doc, base) {
@@ -1016,7 +1017,7 @@ export function useEditorPaneSave({
     };
     registerSaveHandler(activeLoadedDocumentKey, editorInstanceId, handler);
     const recoveryProvider = () => {
-      const editor = editorRef.current;
+      const editor = readEditor();
       if (!isDirtyRef.current || !editor || editor.isDestroyed) return null;
       const unplacedBeats = useUnplacedBeatsStore
         .getState()
@@ -1333,7 +1334,8 @@ export function useEditorPaneSave({
       }
       deferredPeerPersistRef.current = null;
       const draft = recoveryProvider();
-      if (draft) {
+      const editor = readEditor();
+      if (draft && editor) {
         const binding = captureRecoveryBinding();
         retainEditorRecoveryDraft(
           activeLoadedDocumentKey,
@@ -1342,6 +1344,10 @@ export function useEditorPaneSave({
           binding && {
             scope: recoveryScope,
             version: binding.loadedVersion,
+            removedForeshadowMarks: removedForeshadowMarks(
+              editor,
+              editor.state.doc,
+            ),
             ...(phaseBodyCopy.get(activeLoadedDocumentKey) === "chosen" && {
               phaseCopyChoice: "chosen",
             }),

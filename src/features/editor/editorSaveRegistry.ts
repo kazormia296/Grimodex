@@ -40,6 +40,7 @@ import type { LoadedEditorBinding } from "./document/types";
 import type { Lineage } from "./document/splitLineage";
 import type { UnplacedBeat } from "./beat/unplacedBeatsStore";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
+import type { RemovedForeshadowMarks } from "@/../electron/shared/removedForeshadowMarks";
 
 /**
  * 保存口の任意の付記。`prepare` は提案の経路だけが指定し、その場合は予約を
@@ -145,6 +146,7 @@ type RetainedBase = {
   version: number;
   /** scene 以外の下書きは持たない（undefined）。 */
   beats?: RetainedBeats | null;
+  removedForeshadowMarks?: RemovedForeshadowMarks;
   phaseCopyChoice?: "pending" | "chosen";
   /** この下書きを持ったまま、作者がファイルの内容を選んだ。 */
   fileChosen?: true;
