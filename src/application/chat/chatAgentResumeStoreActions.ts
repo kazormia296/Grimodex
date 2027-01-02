@@ -11,6 +11,7 @@ import {
 } from "@/features/ai-policy/policyGuard";
 import {
   runAgentLoop,
+  type AgentLoopOptions,
   type AgentLoopResult,
 } from "@/features/chat/agent/agentLoop";
 import { rebuildAgentToolCallRecords } from "@/features/chat/agent/agentLoopResume";
@@ -71,6 +72,7 @@ import {
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import { createTurnView } from "./chatTurnView";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
+import { MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN } from "./mastraAgentTurnProductGate";
 import { watchMastraTurnAuthority } from "./mastraTurnAuthorityWatcher";
 import { isCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
@@ -194,7 +196,8 @@ export async function resumeAgentRun(
         current.activeSceneId === state.activeSceneId)
     );
   };
-  // 表示の一致は描画にだけ使い、再開済みの回は起点の権限を確認する。
+  // 閉門時は従来どおり、再開後に別会話を表示しても起点の権限で続ける。
+  const mastraOpen = MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN;
   const sameWorkspace = () => isCurrentWorkspaceIdentity(selection.workspace);
   const sameProject = () => getLoadedProjectId() === projectId;
   const canContinue = (preexistingDraft = false) =>
@@ -208,8 +211,12 @@ export async function resumeAgentRun(
       capturedAuthority,
       captureAgentPreflightAuthority(),
     );
+  const isCurrentTurn = () => coordinator.isCurrent(control);
   const shouldAbortTurn = () =>
-    control.aborted || !coordinator.isCurrent(control) || !canContinue();
+    control.aborted ||
+    !isCurrentTurn() ||
+    !canContinue() ||
+    (mastraOpen && !sameConversation());
   const assertTurnAuthority = () => {
     if (shouldAbortTurn()) {
       // 停止の例外として記録から外せるよう code を付ける（message と画面の文は変えない）。
@@ -251,7 +258,7 @@ export async function resumeAgentRun(
 
   let { get, set } = createTurnView(ports, control);
   const check = () => {
-    if (!canContinue() && coordinator.abort(control))
+    if (shouldAbortTurn() && coordinator.abort(control))
       ports.get()._cancelPendingUserQuestion(chatSessionId);
   };
   const unsubscribeAuthority = watchMastraTurnAuthority(check, subscribe);
@@ -268,6 +275,7 @@ export async function resumeAgentRun(
     mapBoardId,
   } = state;
   const unsubscribeSelection = subscribe((current, previous) => {
+    if (mastraOpen && !sameConversation()) check();
     if (
       previous.activeSessionId !== chatSessionId ||
       previous.isLoadingMessages ||
@@ -581,6 +589,7 @@ export async function resumeAgentRun(
     );
     let prepared: Awaited<ReturnType<typeof prepareChatContext>> | undefined;
     let result: AgentLoopResult | undefined;
+    let mastraCompletion: { memorySaved?: boolean } | undefined;
     let observedText = assistantMessage.content;
     // 再開の ACK とは別に、今回の親の送信を受け付けたかを記録する。
     let sent = false;
@@ -729,18 +738,21 @@ export async function resumeAgentRun(
             : prepared.injectionExposure,
         );
         const fullyInjectedIds = new Set(prepared.fullyInjectedIds);
+        const confirmVisibility = () =>
+          context.confirm().catch(() => {
+            throw stopVisibility();
+          });
         const sendAgentMessage: typeof chatApi.sendAgentMessage = async (
           ...args
         ) => {
           if (visibilityStop) throw visibilityStop;
-          const allow = await context.confirm().catch(() => {
-            throw stopVisibility();
-          });
+          const allow = await confirmVisibility();
           assertTurnAuthority();
           // 送信側で道具を選んだ後の確認中にも表示は切り替わる。
           if (!isSessionVisible())
             args[1] = args[1].filter(({ name }) => !isUiOperationTool(name));
           args[17] = () => {
+            if (mastraOpen && shouldAbortTurn()) return false;
             if (visibilityStop || !allow()) {
               stopVisibility();
               return false;
@@ -789,12 +801,13 @@ export async function resumeAgentRun(
           shouldAbortTurn,
           assertTurnAuthority,
         });
+        const questionSceneId =
+          state.chatScope === "scene" ? activeSceneId : effectiveSceneId;
         const handleAskUserTool = createAskUserToolHandler({
           set: ports.set,
           runtime: userQuestionRuntime,
           projectId,
-          sceneId:
-            state.chatScope === "scene" ? activeSceneId : effectiveSceneId,
+          sceneId: questionSceneId,
           getSessionId: () => chatSessionId,
           dismissNote: agentControl.userDismissMessage,
         });
@@ -807,7 +820,7 @@ export async function resumeAgentRun(
           research: toolContext.research,
           recordAiUsage,
           assertTurnAuthority,
-          isCurrentTurn: () => coordinator.isCurrent(control),
+          isCurrentTurn,
           shouldAbortTurn,
           signal: control.abortController.signal,
           getParentAuditExecutionId: () => parentAuditExecutionId,
@@ -859,6 +872,8 @@ export async function resumeAgentRun(
           history,
           content: origin.content,
         });
+        const transitionAgentRunning = () =>
+          coordinator.transition(control, "agent-running");
         const makeSender = ({
           prompt,
           cacheSegments,
@@ -897,8 +912,7 @@ export async function resumeAgentRun(
             },
             set,
             notifyAccepted: accepted,
-            transitionToAgentRunning: () =>
-              coordinator.transition(control, "agent-running"),
+            transitionToAgentRunning: transitionAgentRunning,
             markTransportStarted: () => {
               sent = true;
             },
@@ -918,7 +932,14 @@ export async function resumeAgentRun(
         };
         let sender = makeSender(prepared);
         let rebuild = pendingBatch;
-        result = await runAgentLoop({
+        const limits = {
+          tokenBudget,
+          maxToolCalls,
+          callLimitMessage: agentControl.callLimitMessage,
+          tokenBudgetMessage: agentControl.tokenBudgetMessage,
+          userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
+        };
+        const legacy: AgentLoopOptions = {
           messages: continuation
             ? messages.concat(continuation.messages)
             : messages,
@@ -927,13 +948,9 @@ export async function resumeAgentRun(
             maxUserQuestions: continuation.maxUserQuestions,
           }),
           tools,
-          tokenBudget,
-          maxToolCalls,
+          ...limits,
           shouldAbort: shouldAbortTurn,
           keepsAfterStop: authorStop.keepsAfterStop,
-          callLimitMessage: agentControl.callLimitMessage,
-          tokenBudgetMessage: agentControl.tokenBudgetMessage,
-          userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
           sendToLLM: async (msgs, activeTools) => {
             if (visibilityStop) throw visibilityStop;
             if (rebuild) {
@@ -1016,7 +1033,104 @@ export async function resumeAgentRun(
             if (batch) assistantRow.observeText(delta);
             batcher.push(batch ? delta : text);
           },
-        });
+        };
+
+        // Mastra の開始要求には、道具の応答・親の監査 ID・消費済みの回数を渡せない。
+        const admission = {
+          turnId: operationId,
+          route,
+          provider: route.provider,
+          chatSessionId,
+          projectId,
+          projectLoaded: sameProject(),
+          activeSceneId: activeSceneId ?? "",
+          tools,
+          userMessage,
+          toolProtocol: route.toolProtocol,
+          publicWebSearch: false,
+          cancelBeforeTransport: shouldAbortTurn,
+        };
+        const attempt =
+          mastraOpen &&
+          run.resumeKind === "before_response" &&
+          !shouldAbortTurn()
+            ? await turnRuntime.tryMastraTurn(admission)
+            : null;
+        let useLegacy = !attempt;
+        if (attempt) {
+          try {
+            if (!(await attempt.preflight) && !shouldAbortTurn()) {
+              const allow = await confirmVisibility();
+              assertTurnAuthority();
+              const outcome = await attempt.run({
+                ...admission,
+                ...limits,
+                ...runResearchSubagent,
+                currentSceneId: effectiveSceneId,
+                questionSceneId,
+                chatMessageId: reply.id,
+                userMessageId: origin.id,
+                assistantMessage,
+                assistantRow,
+                updateAssistant: (patch) => {
+                  // 作者停止後に最終応答が届いても、停止時に表示済みの本文を残す。
+                  if (control.aborted) return;
+                  held.update(patch);
+                  observedText = held.rows.assistant.content;
+                },
+                messages,
+                sendSources: prepared.sendSources,
+                systemCacheSegments: prepared.cacheSegments ?? null,
+                systemVolatileTail: prepared.volatileTail ?? null,
+                fullyInjectedIds,
+                contextWindow: route.contextWindow,
+                language: language === "en" ? "en" : "ja",
+                fallbackSystem: prepared.prompt,
+                dismissNote: agentControl.userDismissMessage,
+                set,
+                userQuestionRuntime,
+                assertAuthority: assertTurnAuthority,
+                signal: control.abortController.signal,
+                subscribeChat: subscribe,
+                isSessionVisible,
+                bindingIsCurrent: () => sameWorkspace() && sameProject(),
+                checkRunningAuthority: () => {
+                  if (!allow()) stopVisibility();
+                  if (!visibilityStop && !shouldAbortTurn()) return;
+                  // 解放済みの回は coordinator の対象外。元の送信だけを止める。
+                  if (!coordinator.abort(control))
+                    control.abortController.abort();
+                },
+                isCurrentTurn,
+                isAborted: () => control.aborted,
+                isAuthorStopRequested: () =>
+                  control.authorStopRequested === true,
+                routeAuthorityKey: request.routeAuthorityKey,
+                transitionAgentRunning,
+                onSendAccepted: (rebuilt) => {
+                  if (rebuilt) promptSnapshot = rebuilt.prompt;
+                  accepted();
+                },
+                onResponseText: (text) => {
+                  if (!control.aborted) assistantRow.observeText(text);
+                },
+                updateContextUsage: (usage) => {
+                  totalTokens = usage.inputTokens;
+                },
+                onLegacyFallback: () => {},
+              });
+              if (outcome.kind === "completed") {
+                mastraCompletion = outcome;
+                result = outcome.result;
+              }
+              useLegacy = outcome.kind === "fallback";
+            }
+          } finally {
+            attempt.release();
+          }
+        }
+        if (useLegacy && (!mastraOpen || !shouldAbortTurn()))
+          result = await runAgentLoop(legacy);
       }
     } catch (error) {
       if (!canSaveAuthorStop() && !approvalTimedOut()) {
@@ -1163,11 +1277,15 @@ export async function resumeAgentRun(
     };
     held.rows.assistant = lastMessage;
     const hasResumedToolCalls = Boolean(resumedToolCalls?.length);
+    const hasMastraToolCalls = Boolean(
+      mastraCompletion && result?.toolCallRecords.length,
+    );
     putRows(
       observedText ||
         assistantRow.reserved ||
         result?.outputTruncated ||
         hasResumedToolCalls ||
+        hasMastraToolCalls ||
         writeOnly
         ? [userMessage, lastMessage]
         : [userMessage],
@@ -1190,6 +1308,10 @@ export async function resumeAgentRun(
       agentTokensOut: result?.tokensOut ?? null,
       metadata,
       hasToolCalls: hasResumedToolCalls,
+      ...(mastraCompletion && {
+        hasMastraToolCalls,
+        memorySaved: mastraCompletion.memorySaved,
+      }),
       outputTruncated: result?.outputTruncated ?? false,
       // 再開は出力の途中切れと停止を正常終了とみなさない（置き換えは noop なので動作は変わらない）。
       completedNormally:
