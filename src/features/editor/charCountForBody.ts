@@ -4,12 +4,13 @@ import { isSceneBeatNodeType } from "@/features/attribution/sceneBeatRanges";
 interface PmJsonNode {
   type?: string;
   text?: string;
+  attrs?: Record<string, unknown>;
   content?: PmJsonNode[];
 }
 
 /**
  * ProseMirror JSON から本文文字数を集計する（Editor インスタンス不要）。
- * sceneBeat 内テキストは countSceneBodyChars と同様に除外する。
+ * sceneBeat 内テキストは countSceneBodyChars と同様に除外し、ルビは親文字を数える。
  */
 export function countSceneBodyCharsFromJson(json: string | PmJsonNode): number {
   const doc =
@@ -20,6 +21,9 @@ export function countSceneBodyCharsFromJson(json: string | PmJsonNode): number {
     if (isSceneBeatNodeType(node.type)) return;
     if (node.type === "text" && parentType !== "sceneBeat") {
       count += node.text?.length ?? 0;
+    }
+    if (node.type === "ruby" && typeof node.attrs?.base === "string") {
+      count += node.attrs.base.length;
     }
     if (Array.isArray(node.content)) {
       for (const child of node.content) {
@@ -72,7 +76,7 @@ export function countSceneBodyCharsForDisplay(doc: PMNode): number {
 
 /**
  * ProseMirror ドキュメントの本文文字数を集計する。
- * sceneBeat 内テキストは除外し、generatedProseBlock 内のテキストは含める。
+ * sceneBeat 内テキストは除外し、generatedProseBlock 内のテキストと、ルビの親文字は含める。
  * 設計書: Beat はプロンプトであって本文ではない（§「本文文字数カウント」）。
  */
 export function countSceneBodyChars(doc: PMNode): number {
@@ -83,6 +87,9 @@ export function countSceneBodyChars(doc: PMNode): number {
     }
     if (node.isText && parent?.type.name !== "sceneBeat") {
       count += node.text?.length ?? 0;
+    }
+    if (node.type.name === "ruby") {
+      count += String(node.attrs.base ?? "").length;
     }
     return true;
   });

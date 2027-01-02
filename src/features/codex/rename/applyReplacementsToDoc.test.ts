@@ -35,6 +35,76 @@ function textOf(doc: ProseMirrorNode): string {
 }
 
 describe("applyReplacementsToDoc", () => {
+  describe("旧名の全部がルビの時", () => {
+    const ai = { type: "authorship", attrs: { source: "ai", model: "m1" } };
+    const withRuby = (base: string) =>
+      editorWith({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "ruby",
+                attrs: { base, annotation: "きりしま" },
+                marks: [ai],
+              },
+              { type: "text", text: "は走った" },
+            ],
+          },
+        ],
+      });
+
+    it("親文字とふりがなを書き換え、作者の印を継ぐ", () => {
+      const editor = withRuby("霧島");
+      const doc = editor.state.doc;
+      const res = applyReplacementsToDoc(
+        doc,
+        spansOf(doc, "霧島"),
+        "榛名",
+        "はるな",
+      );
+      expect(res).toMatchObject({ applied: 1, skipped: 0 });
+      const node = res.doc.firstChild!.firstChild!;
+      expect(node.attrs).toMatchObject({
+        base: "榛名",
+        annotation: "はるな",
+        baseAuthorship: null,
+      });
+      expect(node.marks[0]?.attrs).toMatchObject({ source: "ai", model: "m1" });
+      editor.destroy();
+    });
+
+    it("ふりがなが空なら、ルビを外して新しい名前だけにする", () => {
+      const editor = withRuby("霧島");
+      const doc = editor.state.doc;
+      const res = applyReplacementsToDoc(
+        doc,
+        spansOf(doc, "霧島"),
+        "ハルナ",
+        " ",
+      );
+      const node = res.doc.firstChild!.firstChild!;
+      expect(node.text).toBe("ハルナ");
+      expect(node.marks[0]?.attrs).toMatchObject({ source: "ai" });
+      editor.destroy();
+    });
+
+    it("名前の一部だけのルビは書き換えない", () => {
+      const editor = withRuby("霧島澪");
+      const doc = editor.state.doc;
+      const res = applyReplacementsToDoc(
+        doc,
+        spansOf(doc, "霧島"),
+        "榛名",
+        "はるな",
+      );
+      expect(res).toMatchObject({ applied: 0, skipped: 1 });
+      expect(textOf(res.doc)).toBe("霧島澪は走った");
+      editor.destroy();
+    });
+  });
+
   it("単一の旧名を新名に置換", () => {
     const editor = editorWith({
       type: "doc",

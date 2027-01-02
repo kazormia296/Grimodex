@@ -81,14 +81,14 @@ const count = (value: string | null | undefined, allowHtml = false) =>
   countStoredAuthorship(value, { allowHtml });
 
 describe("countStoredAuthorship", () => {
-  it("T1 excludes ruby and matches body length", () => {
+  it("T1 counts the ruby base and matches body length", () => {
     expect(count(json(t1))).toMatchObject({
-      total: 2,
-      unmarked: 1,
+      total: 3,
+      unmarked: 2,
       ai: 1,
       aiByModel: { m1: 1 },
     });
-    expect(countSceneBodyCharsFromJson(t1)).toBe(2);
+    expect(countSceneBodyCharsFromJson(t1)).toBe(3);
   });
   it("T2 ignores empty paragraphs and hardBreak", () => {
     expect(count(json(t2))).toMatchObject({ total: 3, unmarked: 3 });

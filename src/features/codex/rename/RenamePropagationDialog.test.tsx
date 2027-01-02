@@ -154,3 +154,39 @@ describe("RenamePropagationDialog の適用の失敗", () => {
     expect(toast.info).not.toHaveBeenCalled();
   });
 });
+
+describe("RenamePropagationDialog のルビの付いた名前", () => {
+  it("今のふりがなを入れた欄を出し、書き換えた読みを適用へ渡す", async () => {
+    h.apply.mockResolvedValue({ applied: 1, skipped: 0 });
+    useRenamePropagationStore.getState().open({
+      entryId: "e1",
+      oldName: "霧島",
+      newName: "榛名",
+      result: {
+        occurrences: [{ ...occurrence, hit: "霧島", rubyReading: "きりしま" }],
+        ambiguous: false,
+      },
+    });
+    render(<RenamePropagationDialog />);
+    const input = await screen.findByTestId("rename-ruby-reading");
+    await waitFor(() => expect(input).toHaveValue("きりしま"));
+    await userEvent.clear(input);
+    await userEvent.type(input, "はるな");
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: i18next.t("codex.rename.applyButton", { count: 1 }),
+      }),
+    );
+    await waitFor(() =>
+      expect(h.apply).toHaveBeenCalledWith(
+        expect.objectContaining({ rubyReading: "はるな" }),
+      ),
+    );
+  });
+
+  it("ルビの付いた名前が無ければ、欄を出さない", async () => {
+    h.apply.mockResolvedValue({ applied: 1, skipped: 0 });
+    await openAndApply();
+    expect(screen.queryByTestId("rename-ruby-reading")).toBeNull();
+  });
+});

@@ -36,7 +36,7 @@ fn select_seed(language: &str) -> SeedBundle {
 }
 
 /// Count body characters in a scene's ProseMirror JSON, excluding `sceneBeat`
-/// subtrees. This mirrors the frontend body counter and uses UTF-16 length to
+/// subtrees and including ruby bases. This mirrors the frontend body counter and uses UTF-16 length to
 /// match JavaScript `String.length`.
 fn count_scene_body_chars(content: &str) -> i64 {
     fn walk(node: &serde_json::Value, count: &mut i64) {
@@ -47,6 +47,11 @@ fn count_scene_body_chars(content: &str) -> i64 {
         if node_type == Some("text") {
             if let Some(text) = node.get("text").and_then(|value| value.as_str()) {
                 *count += text.encode_utf16().count() as i64;
+            }
+        }
+        if node_type == Some("ruby") {
+            if let Some(base) = node.pointer("/attrs/base").and_then(|value| value.as_str()) {
+                *count += base.encode_utf16().count() as i64;
             }
         }
         if let Some(children) = node.get("content").and_then(|value| value.as_array()) {

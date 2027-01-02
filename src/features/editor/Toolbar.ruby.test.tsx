@@ -153,7 +153,10 @@ describe("Toolbar Codex reading ruby", () => {
     ]);
 
     expect(editor.getJSON().content?.[0]?.content).toEqual([
-      { type: "ruby", attrs: { base: "刹那", annotation: "せつな" } },
+      {
+        type: "ruby",
+        attrs: { base: "刹那", annotation: "せつな", baseAuthorship: null },
+      },
     ]);
     expect(
       screen.queryByPlaceholderText("editor.toolbar.rubyAnnotation"),
@@ -170,7 +173,10 @@ describe("Toolbar Codex reading ruby", () => {
     ]);
 
     expect(editor.getJSON().content?.[0]?.content).toEqual([
-      { type: "ruby", attrs: { base: "剣聖", annotation: "けんせい" } },
+      {
+        type: "ruby",
+        attrs: { base: "剣聖", annotation: "けんせい", baseAuthorship: null },
+      },
     ]);
     editor.destroy();
   });
@@ -271,7 +277,10 @@ describe("Toolbar Codex reading ruby", () => {
       screen.getByPlaceholderText("editor.toolbar.rubyAnnotation"),
     ).toHaveValue("せちな");
     expect(editor.getJSON().content?.[0]?.content).toEqual([
-      { type: "ruby", attrs: { base: "刹那", annotation: "せちな" } },
+      {
+        type: "ruby",
+        attrs: { base: "刹那", annotation: "せちな", baseAuthorship: null },
+      },
     ]);
     editor.destroy();
   });
@@ -287,7 +296,10 @@ describe("Toolbar Codex reading ruby", () => {
     applyManualRuby("けんせい");
 
     expect(editor.getJSON().content?.[0]?.content).toEqual([
-      { type: "ruby", attrs: { base: "剣聖", annotation: "けんせい" } },
+      {
+        type: "ruby",
+        attrs: { base: "剣聖", annotation: "けんせい", baseAuthorship: null },
+      },
     ]);
     expect(toastSpies.show).toHaveBeenCalledTimes(1);
     const options = latestPromptOptions();

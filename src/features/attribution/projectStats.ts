@@ -5,7 +5,13 @@ import {
   codexEntries,
   snippets,
 } from "@/db/schema";
-import { inArray, eq, and, isNotNull } from "drizzle-orm";
+import { inArray, eq, and, isNotNull, like } from "drizzle-orm";
+import {
+  authorshipTotal,
+  countDoc,
+  countDocRuby,
+  parseDoc,
+} from "@/../electron/shared/authorshipCount";
 import type { AttributionStats } from "./attributionStats";
 
 export interface SceneAttributionStats extends AttributionStats {
@@ -35,7 +41,7 @@ export async function loadProjectAttributionStats(
         .filter((id): id is string => id !== null),
     ),
   ];
-  const [nodes, contentNodes] = await Promise.all([
+  const [nodes, contentNodes, rubyNodes] = await Promise.all([
     db
       .select({ id: treeNodes.id, charCount: treeNodes.charCount })
       .from(treeNodes)
@@ -46,6 +52,16 @@ export async function loadProjectAttributionStats(
           .from(treeNodes)
           .where(inArray(treeNodes.id, contentSceneIds))
       : Promise.resolve([]),
+    // ルビの親文字は行に入らないので、ルビのある場面だけは本文から数える。
+    db
+      .select({ id: treeNodes.id, rubyContent: treeNodes.content })
+      .from(treeNodes)
+      .where(
+        and(
+          inArray(treeNodes.id, sceneIds),
+          like(treeNodes.content, '%"type":"ruby"%'),
+        ),
+      ),
   ]);
 
   const result: Record<string, AttributionStats> = {};
@@ -63,6 +79,20 @@ export async function loadProjectAttributionStats(
   const beatRanges = new Map<string, [number, number][]>();
   for (const node of contentNodes) {
     beatRanges.set(node.id, sceneBeatRanges(node.content));
+  }
+
+  for (const node of rubyNodes) {
+    const stats = result[node.id];
+    const doc = parseDoc(node.rubyContent);
+    if (!stats || !doc) continue;
+    const ruby = countDocRuby(doc);
+    // ルビの親文字を数える前に保存した文字数も残っているので、分母も本文から数え直す。
+    stats.total = authorshipTotal(countDoc(doc));
+    stats.ai += ruby.ai;
+    stats.unknown += ruby.unknown;
+    for (const [model, length] of Object.entries(ruby.aiByModel)) {
+      stats.modelBreakdown[model] = (stats.modelBreakdown[model] ?? 0) + length;
+    }
   }
 
   for (const span of spans) {

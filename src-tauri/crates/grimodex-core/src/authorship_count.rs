@@ -21,17 +21,9 @@ fn utf16_len(text: &str) -> u64 {
     text.encode_utf16().count() as u64
 }
 
-fn count_text(node: &Value, text: &str, counts: &mut AuthorshipCounts) {
-    let len = utf16_len(text);
-    let mark = node
-        .get("marks")
-        .and_then(Value::as_array)
-        .and_then(|marks| {
-            marks
-                .iter()
-                .find(|mark| mark.get("type").and_then(Value::as_str) == Some("authorship"))
-        });
-    let attrs = mark.and_then(|mark| mark.get("attrs"));
+/// 印の属性（印が無ければ外側が None、属性が無ければ内側が None）の出どころへ len 字を足す。
+fn add_len(mark: Option<Option<&Value>>, len: u64, counts: &mut AuthorshipCounts) {
+    let attrs = mark.flatten();
     let source = mark.and_then(|_| {
         attrs
             .and_then(|attrs| attrs.get("source"))
@@ -54,6 +46,89 @@ fn count_text(node: &Value, text: &str, counts: &mut AuthorshipCounts) {
     }
 }
 
+fn authorship_mark(node: &Value) -> Option<Option<&Value>> {
+    node.get("marks")
+        .and_then(Value::as_array)
+        .and_then(|marks| {
+            marks
+                .iter()
+                .find(|mark| mark.get("type").and_then(Value::as_str) == Some("authorship"))
+        })
+        .map(|mark| mark.get("attrs"))
+}
+
+fn count_text(node: &Value, text: &str, counts: &mut AuthorshipCounts) {
+    add_len(authorship_mark(node), utf16_len(text), counts);
+}
+
+/// 二つの印が、出どころとして同じか。`electron/shared/rubyAuthorship.ts` の sameAuthorship と同じ規則。
+fn same_authorship(a: Option<&Value>, b: Option<&Value>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return a.is_none() && b.is_none();
+    };
+    let value = |attrs: &Value, key: &str| attrs.get(key).filter(|v| !v.is_null()).cloned();
+    ["source", "model", "timestamp", "chatMessageId", "traceId"]
+        .iter()
+        .all(|key| value(a, key) == value(b, key))
+        && (a.get("manualOverride") == Some(&Value::Bool(true)))
+            == (b.get("manualOverride") == Some(&Value::Bool(true)))
+}
+
+/// ルビが控えている、親文字の文字ごとの印。`electron/shared/rubyAuthorship.ts` の
+/// readRubyAuthorship と同じ規則で、使えない控えは None。
+fn ruby_authorship_runs<'a>(
+    node: &'a Value,
+    base_len: u64,
+    mark: Option<Option<&Value>>,
+) -> Option<Vec<(u64, Option<&'a Value>)>> {
+    let stored = node.pointer("/attrs/baseAuthorship")?.as_array()?;
+    if stored.len() < 2 {
+        return None;
+    }
+    let mut runs = Vec::with_capacity(stored.len());
+    for run in stored {
+        let len = run.get("length")?.as_u64().filter(|len| *len > 0)?;
+        let attrs = match run.get("attrs")? {
+            Value::Null => None,
+            attrs => {
+                let source = attrs.get("source").and_then(Value::as_str)?;
+                matches!(source, "human" | "ai" | "unknown").then_some(())?;
+                Some(attrs)
+            }
+        };
+        runs.push((len, attrs));
+    }
+    if runs.iter().map(|(len, _)| len).sum::<u64>() != base_len {
+        return None;
+    }
+    let first_of = |source: &str| {
+        runs.iter()
+            .filter_map(|(_, attrs)| *attrs)
+            .find(|attrs| attrs.get("source").and_then(Value::as_str) == Some(source))
+    };
+    let merged = first_of("ai")
+        .or_else(|| first_of("unknown"))
+        .or_else(|| first_of("human"));
+    same_authorship(merged, mark.flatten().filter(|attrs| attrs.is_object())).then_some(runs)
+}
+
+/// ルビは親文字だけを数える（ふりがなは数えない）。文字ごとの印の控えがあれば、それで分ける。
+fn count_ruby(node: &Value, counts: &mut AuthorshipCounts) {
+    let Some(base) = node.pointer("/attrs/base").and_then(Value::as_str) else {
+        return;
+    };
+    let len = utf16_len(base);
+    let mark = authorship_mark(node);
+    match ruby_authorship_runs(node, len, mark) {
+        Some(runs) => {
+            for (len, attrs) in runs {
+                add_len(attrs.map(Some), len, counts);
+            }
+        }
+        None => add_len(mark, len, counts),
+    }
+}
+
 /// Count text in a TipTap JSON doc. Non-doc values have no body text.
 pub fn count_doc(doc: &Value) -> AuthorshipCounts {
     fn walk(node: &Value, counts: &mut AuthorshipCounts) {
@@ -64,6 +139,7 @@ pub fn count_doc(doc: &Value) -> AuthorshipCounts {
                     count_text(node, text, counts);
                 }
             }
+            Some("ruby") => count_ruby(node, counts),
             _ => {}
         }
         if let Some(content) = node.get("content").and_then(Value::as_array) {

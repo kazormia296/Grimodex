@@ -440,7 +440,7 @@ describe("打鍵（中央と同じ結果）", () => {
     typeText(detail, "｜漢字《かん》");
 
     expect(JSON.stringify(detail.getJSON())).toContain(
-      '"attrs":{"base":"漢字","annotation":"かん"}',
+      '"attrs":{"base":"漢字","annotation":"かん","baseAuthorship":null}',
     );
     detail.destroy();
   });

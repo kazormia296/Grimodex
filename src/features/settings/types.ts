@@ -171,6 +171,8 @@ export const KEY_SCOPE: Record<string, "global" | "project"> = {
   "editor.paragraphIndent": "project",
   "editor.verticalMode": "project",
   "editor.tateChuYoko": "project",
+  "editor.autoRuby": "project",
+  "editor.autoRubyDeclinedReadings": "project",
   // Writing goal — daily character target
   // default は全プロジェクト共通の既定値 (global)、override は当該プロジェクト
   // 固有値 (project)。override が 0 のとき default にフォールバックする。
@@ -465,6 +467,10 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   "editor.codexCompletion": "true",
   // 手動ルビを未設定の Codex 読みとして登録する確認。ユーザー設定で停止可能。
   "editor.promptCodexReadingOnRuby": "true",
+  // 読みの登録された Codex の項目名を、場面で最初に打った時にルビを付ける。作品ごと、既定OFF。
+  "editor.autoRuby": "false",
+  // 自動ルビで「かなの別名を使わない」と答えた項目と表記（autoRubyDeclined.ts）。
+  "editor.autoRubyDeclinedReadings": "[]",
   // 約物ペア(「」『』（）等)の自動補完。既定ON。
   "editor.autoPairBrackets": "true",
   // キャレットが Codex ハイライトに入ったときのポップオーバー表示
