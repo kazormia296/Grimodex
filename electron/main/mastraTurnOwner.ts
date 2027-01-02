@@ -4509,6 +4509,8 @@ export function createMastraTurnOwner(
                 throw error;
               assertActionLive(turn);
             });
+            if (outcome?.hasSavedMessages === false)
+              turn.memorySaveFailed = true;
             turn.memorySaved =
               outcome?.memorySaved === true && !turn.memorySaveFailed;
           },
