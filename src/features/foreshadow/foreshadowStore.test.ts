@@ -14,6 +14,7 @@ import { debugLog } from "@/lib/debugLog";
 import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 // ── Fixtures ────────────────────────────────────────────────────────
@@ -724,6 +725,26 @@ describe("foreshadowStore", () => {
   // ── remove ────────────────────────────────────────────────────────
 
   describe("remove", () => {
+    it("一覧の仕込みがゼロでも削除応答に結びがあればゴミ箱に入れる", async () => {
+      const enqueue = vi
+        .spyOn(useTrashBinStore.getState(), "enqueuePending")
+        .mockReturnValue(true);
+      try {
+        const receipt = { ...makeDeleteReceipt(), linkCount: 1 };
+        mockDeleteForeshadow.mockResolvedValue(receipt);
+        useForeshadowStore.setState({
+          items: [{ ...makeRow(), label: "planned", setupCount: 0 }],
+        });
+        await useForeshadowStore.getState().remove("f-1");
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(enqueue.mock.calls[0][0].payload).not.toHaveProperty(
+          "linkCount",
+        );
+      } finally {
+        enqueue.mockRestore();
+      }
+    });
+
     it("removes item from list on success", async () => {
       mockDeleteForeshadow.mockResolvedValue(makeDeleteReceipt());
       useForeshadowStore.setState({
@@ -785,6 +806,40 @@ describe("foreshadowStore", () => {
         ["delete-journal-1", "undo"],
       ]);
       expect(useForeshadowStore.getState().items).toHaveLength(1);
+    });
+
+    it("復元先に子があると削除の取り消しだけを外し、全体の履歴は消さない", async () => {
+      const history = useGlobalHistoryStore.getState();
+      const undo = vi.fn(async () => {});
+      history.push({
+        kind: "snippets",
+        label: "前の操作",
+        undo,
+        redo: async () => {},
+      });
+      useForeshadowStore.setState({
+        items: [{ ...makeRow(), label: "planned", setupCount: 1 }],
+      });
+      mockDeleteForeshadow.mockResolvedValueOnce(makeDeleteReceipt());
+      await useForeshadowStore.getState().remove("f-1");
+      mockApplyUndoJournal.mockRejectedValueOnce(
+        new Error("foreshadow version conflict during journal restore"),
+      );
+      const clear = vi.fn(history.clear);
+      useGlobalHistoryStore.setState({ clear });
+      try {
+        await history.undo();
+        expect(mockApplyUndoJournal).toHaveBeenCalledWith(
+          "delete-journal-1",
+          "undo",
+        );
+        expect(clear).not.toHaveBeenCalled();
+        expect(useGlobalHistoryStore.getState().future).toEqual([]);
+        await history.undo();
+        expect(undo).toHaveBeenCalledOnce();
+      } finally {
+        useGlobalHistoryStore.setState({ clear: history.clear });
+      }
     });
 
     it("delete history undo は authoritative reload で行不在なら失敗する", async () => {

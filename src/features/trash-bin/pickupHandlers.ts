@@ -296,7 +296,15 @@ export async function pickupAndDispatch(
       target.kind === "snippets-panel" ||
       target.kind === "foreshadow-panel"
     ) {
-      await reloadRestoredLinks(item.projectId);
+      const originalId =
+        target.kind === "foreshadow-panel" &&
+        item.payload &&
+        "originalId" in item.payload &&
+        item.payload.originalId;
+      await reloadRestoredLinks(
+        item.projectId,
+        originalId ? { originalId, newId: result.newId } : undefined,
+      );
     }
   }
   return result;

@@ -1,5 +1,6 @@
 use super::*;
 
+mod foreshadow_restore;
 mod payoff;
 mod undo;
 

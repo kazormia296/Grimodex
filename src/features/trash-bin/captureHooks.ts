@@ -534,6 +534,7 @@ export function captureMapStickyDeletion(opts: CaptureMapStickyOpts): void {
 export interface CaptureForeshadowOpts {
   projectId: string;
   foreshadow: ForeshadowRow;
+  linkCount?: number;
   tempId: string;
 }
 
@@ -544,7 +545,8 @@ export function captureForeshadowDeletion(opts: CaptureForeshadowOpts): void {
     foreshadow.payoffFromPos != null && foreshadow.payoffToPos != null;
   if (
     allBlank(foreshadow.intent, foreshadow.notes, foreshadow.payoffSceneId) &&
-    !hasPayoffRange
+    !hasPayoffRange &&
+    (opts.linkCount ?? 0) <= 0
   )
     return;
   const previewText = truncate(

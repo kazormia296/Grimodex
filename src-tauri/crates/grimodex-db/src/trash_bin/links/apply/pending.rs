@@ -89,6 +89,14 @@ impl Owner<'_> {
             "foreshadow" if codex && row["codex_entry_id"] == self.original => {
                 Some(("foreshadow", "foreshadow_id"))
             }
+            "setups" | "payoffs" | "payoffSupport"
+                if self.kind == "foreshadow" && row["foreshadowId"] == self.original =>
+            {
+                Some(("scene", "sceneId"))
+            }
+            "codexLink" if self.kind == "foreshadow" && row["foreshadowId"] == self.original => {
+                Some(("codex-entry", "codexEntryId"))
+            }
             "payoffScene" if self.kind == "foreshadow" && row["foreshadow_id"] == self.original => {
                 Some(("scene", "payoff_scene_id"))
             }
@@ -163,6 +171,62 @@ impl Owner<'_> {
             [self.project, self.original, setup, payoff],
             |r| r.get(0),
         )?)
+    }
+
+    pub(super) fn restore_children(
+        &self,
+        before: unsaved::DeletedForeshadow,
+        outcome: &mut Outcome,
+    ) -> anyhow::Result<()> {
+        let mut ends = BTreeMap::new();
+        for (name, rows) in [("setups", &before.setups), ("payoffs", &before.payoffs)] {
+            for (index, row) in rows.iter().enumerate() {
+                let (Some(id), Some(scene)) = (key(row, "id"), key(row, "sceneId")) else {
+                    outcome.skip(name, UNREADABLE, 1);
+                    continue;
+                };
+                let reason = self.connect(name, row, index, outcome)?;
+                // 同じ番号の壊れた行があっても、戻せた側の場面を使う。
+                if reason.is_none() {
+                    ends.insert((name, id), (scene, reason));
+                } else if matches!(reason, Some("pending" | OCCUPIED)) {
+                    ends.entry((name, id)).or_insert((scene, reason));
+                }
+                if let Some(reason) = reason {
+                    outcome.skip(name, reason, 1);
+                }
+            }
+        }
+        for (index, mut edge) in before.support_edges.into_iter().enumerate() {
+            let name = "payoffSupport";
+            let (Some(setup), Some(payoff)) = (key(&edge, "setupId"), key(&edge, "payoffId")) else {
+                outcome.skip(name, UNREADABLE, 1);
+                continue;
+            };
+            let reason = match (ends.get(&("setups", setup)), ends.get(&("payoffs", payoff))) {
+                (Some((a, None | Some("pending"))), Some((b, None | Some("pending")))) => {
+                    (edge["sceneId"], edge["supportSceneId"]) = (json!(a), json!(b));
+                    self.connect(name, &edge, index, outcome)?
+                }
+                (Some((_, Some(OCCUPIED))), _) | (_, Some((_, Some(OCCUPIED)))) => Some(OCCUPIED),
+                _ => Some(MISSING),
+            };
+            if let Some(reason) = reason {
+                outcome.skip(name, reason, 1);
+            }
+        }
+        if !before.codex_entry_ids.is_empty() && self.peer("foreshadows", self.original)?.is_none() {
+            // 元の伏線があれば、項目がまだゴミ箱にあっても保留しない。
+            outcome.skip("codexLink", OCCUPIED, before.codex_entry_ids.len());
+            return Ok(());
+        }
+        for (index, entry) in before.codex_entry_ids.into_iter().enumerate() {
+            let row = json!({"foreshadowId":self.original,"codexEntryId":entry});
+            if let Some(reason) = self.connect("codexLink", &row, index, outcome)? {
+                outcome.skip("codexLink", reason, 1);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn connect(
@@ -241,6 +305,38 @@ impl Owner<'_> {
         let original_foreshadow = key(row, "foreshadow_id");
         let mut row = row.clone();
         row[field] = json!(id);
+        if name == "payoffSupport" && field == "support_scene_id" {
+            // 相手の場面を待つ間に、伏線も再び削除・復元されることがある。
+            let Some(root) = original_foreshadow else {
+                return Ok(Some(UNREADABLE));
+            };
+            match self.resolve("foreshadow", root)? {
+                Resolution::Live(root) => row["foreshadow_id"] = json!(root),
+                Resolution::Skip(reason) => return Ok(Some(reason)),
+                Resolution::Waiting(root) => {
+                    if let Some(fields) = row.as_object_mut() {
+                        fields.remove("support_scene_id");
+                    }
+                    row["foreshadow_id"] = json!(root);
+                    return self.defer(name, row, index, "foreshadow", &root);
+                }
+            }
+        }
+        if name == "payoffSupport" && self.kind == "foreshadow" {
+            let Some(other) = key(&row, "supportSceneId") else {
+                return Ok(Some(UNREADABLE));
+            };
+            match self.resolve("scene", other)? {
+                Resolution::Live(scene) => row["supportSceneId"] = json!(scene),
+                Resolution::Skip(reason) => return Ok(Some(reason)),
+                Resolution::Waiting(scene) => {
+                    // 両端がゴミ箱にあった場合は、戻った場面と待つ場面を入れ替える。
+                    row["supportSceneId"] = json!(id);
+                    row["sceneId"] = json!(scene);
+                    return self.defer(name, row, index, "scene", &scene);
+                }
+            }
+        }
         let reason = self.insert(name, &row, index, &mut Reveals::new(), outcome)?;
         if name == "payoffSupport" && reason == Some(MISSING) && field == "foreshadow_id" {
             // 仕込みと回収が別々の場面にある場合、組の行は先に削除した場面だけが持つ。
@@ -263,6 +359,21 @@ impl Owner<'_> {
                     key(&row, "setup_id"), key(&row, "payoff_id")],
                 |r| r.get(0),
             ).optional()?;
+            // 二つの場面の間に伏線を削除すると、後の場面の分は伏線の保留にある。
+            let other = match other {
+                Some(scene) => Some(scene),
+                None => self.conn.query_row(
+                    "SELECT original_id FROM trash_pending_links
+                     WHERE project_id=?1 AND kind='scene' AND CASE WHEN json_valid(rows_json) THEN
+                         rows_json->>'kind'='foreshadow' AND rows_json->>'id'=?2
+                         AND rows_json->>'$.row.sceneId'=original_id
+                         AND rows_json->>'$.row.id'=CASE rows_json->>'name'
+                             WHEN 'setups' THEN ?3 WHEN 'payoffs' THEN ?4 END END
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![self.project, id, key(&row, "setup_id"), key(&row, "payoff_id")],
+                    |r| r.get(0),
+                ).optional()?,
+            };
             if let Some(other) = other {
                 row["support_scene_id"] = json!(other);
                 return self.defer(name, row, index, "scene", &other);
