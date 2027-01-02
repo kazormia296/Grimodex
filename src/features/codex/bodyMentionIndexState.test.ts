@@ -4,6 +4,8 @@ import { db } from "@/db/client";
 import { projectSettings, projects, treeNodes } from "@/db/schema";
 import {
   isBodyMentionIndexReady,
+  matcherHash,
+  readBodyMentionFingerprint,
   recordBodyMentionScans,
 } from "./bodyMentionIndexState";
 
@@ -17,6 +19,13 @@ const entries = [
     excludedAliases: null,
   },
 ];
+
+async function record(
+  scans: Parameters<typeof recordBodyMentionScans>[2],
+): Promise<void> {
+  const fingerprint = await readBodyMentionFingerprint(PROJECT_ID, entries);
+  await recordBodyMentionScans(PROJECT_ID, fingerprint, scans);
+}
 
 async function insertScene(id: string, version = 1): Promise<void> {
   const updatedAt = `2026-07-13T00:00:0${version}.000Z`;
@@ -58,7 +67,7 @@ describe("body mention index state", () => {
     await insertScene("scene-1");
     await insertScene("scene-2");
 
-    await recordBodyMentionScans(PROJECT_ID, entries, [
+    await record([
       {
         sceneId: "scene-1",
         version: 1,
@@ -76,12 +85,61 @@ describe("body mention index state", () => {
     );
   });
 
+  it("走査の途中で項目が入れ直されたら、その走査の印は有効にならない", async () => {
+    await insertScene("scene-1");
+    const scans = [
+      {
+        sceneId: "scene-1",
+        version: 1,
+        updatedAt: "2026-07-13T00:00:01.000Z",
+      },
+    ];
+    const key = "internal.codex.bodyMentionGeneration";
+    // 世代の値が無い作品では、前に書いた印と同じ指紋になる。
+    const first = await readBodyMentionFingerprint(PROJECT_ID, entries);
+    expect(first).toBe(await matcherHash(entries));
+
+    let before = first;
+    for (const value of ["first", "second"]) {
+      await db
+        .insert(projectSettings)
+        .values({ projectId: PROJECT_ID, key, value })
+        .onConflictDoUpdate({
+          target: [projectSettings.projectId, projectSettings.key],
+          set: { value },
+        });
+      await recordBodyMentionScans(PROJECT_ID, before, scans);
+      expect(await isBodyMentionIndexReady(PROJECT_ID, entries)).toBe(false);
+
+      before = await readBodyMentionFingerprint(PROJECT_ID, entries);
+      await recordBodyMentionScans(PROJECT_ID, before, scans);
+      expect(await isBodyMentionIndexReady(PROJECT_ID, entries)).toBe(true);
+    }
+  });
+
+  it("項目の読みを渡すと、その返事より前の世代で指紋を作る", async () => {
+    const key = "internal.codex.bodyMentionGeneration";
+    await db
+      .insert(projectSettings)
+      .values({ projectId: PROJECT_ID, key, value: "first" });
+    let reply!: () => void;
+    const reading = new Promise<typeof entries>((resolve) => {
+      reply = () => resolve(entries);
+    });
+    const fingerprint = readBodyMentionFingerprint(PROJECT_ID, reading);
+    await db
+      .update(projectSettings)
+      .set({ value: "second" })
+      .where(eq(projectSettings.key, key));
+    reply();
+
+    expect(await fingerprint).toBe(await matcherHash(entries, "first"));
+  });
+
   it("does not accept an eighty-percent partial scan as complete", async () => {
     for (let i = 1; i <= 5; i += 1) await insertScene(`scene-${i}`);
 
-    await recordBodyMentionScans(
-      PROJECT_ID,
-      entries,
+    await record(
       [1, 2, 3, 4].map((i) => ({
         sceneId: `scene-${i}`,
         version: 1,
@@ -96,7 +154,7 @@ describe("body mention index state", () => {
 
   it("invalidates the marker when scene content revision changes", async () => {
     await insertScene("scene-1");
-    await recordBodyMentionScans(PROJECT_ID, entries, [
+    await record([
       {
         sceneId: "scene-1",
         version: 1,
@@ -116,7 +174,7 @@ describe("body mention index state", () => {
 
   it("invalidates the marker when matcher patterns change", async () => {
     await insertScene("scene-1");
-    await recordBodyMentionScans(PROJECT_ID, entries, [
+    await record([
       {
         sceneId: "scene-1",
         version: 1,

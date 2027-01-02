@@ -2573,6 +2573,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             input.now,
         ],
     )?;
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(conn, input.project_id)?;
 
     merge_codex_authorship_spans(
         conn,
@@ -3290,6 +3291,7 @@ fn restore_deleted_codex_entry_from_snapshot(
         inserted == 1,
         "Codex delete restore did not insert its root"
     );
+    grimodex_core::body_mention_index::renew_body_mention_generation_in_tx(conn, project_id)?;
 
     for child in &cascade.children {
         let child_id = child
@@ -16132,6 +16134,7 @@ pub(crate) mod tests {
             tracked_codex_create_payload(&project_id, "codex-feed-rollback", "Must roll back", 8),
         )
         .expect_err("Feed append failure must abort the full tracked write");
+        assert_eq!(body_mention_generation(&db, &project_id), None);
         assert!(error
             .to_string()
             .contains("forced agent Change Feed failure"));
@@ -18846,6 +18849,74 @@ pub(crate) mod tests {
         expected_after["version"] = Value::from(4);
         assert_eq!(restored_after, expected_after);
         assert_eq!(created["version"], 1);
+    }
+
+    fn body_mention_generation(db: &Database, project_id: &str) -> Option<String> {
+        db.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM project_settings WHERE project_id = ?1 AND key = ?2",
+                    rusqlite::params![
+                        project_id,
+                        grimodex_core::body_mention_index::BODY_MENTION_GENERATION_KEY
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+        .expect("read the body mention generation")
+    }
+
+    #[test]
+    fn only_inserting_a_codex_entry_renews_its_projects_body_mention_generation() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let other = insert_project(&db);
+        let entry = "indexed-entry";
+        let replay = |journal: &Value, direction: &str| {
+            agent_undo_journal_impl(
+                &db,
+                undo_payload(
+                    &project,
+                    journal["undoJournalId"].as_str().expect("journal"),
+                    direction,
+                ),
+            )
+            .expect("replay the journal");
+        };
+        let mut seen = vec![body_mention_generation(&db, &project)];
+        assert_eq!(seen, [None]);
+        let mut step = |label: &str, renewed: bool| {
+            let now = body_mention_generation(&db, &project);
+            if renewed {
+                assert!(now.is_some() && !seen.contains(&now), "{label}");
+                seen.push(now);
+            } else {
+                assert_eq!(seen.last(), Some(&now), "{label}");
+            }
+        };
+
+        let created = tracked_codex_create(&db, &project, entry, "before", 6);
+        step("create", true);
+        let deleted = agent_codex_delete_impl(
+            &db,
+            AgentCodexDeletePayload {
+                project_id: project.clone(),
+                session_id: "sess".to_string(),
+                surface: None,
+                entry_id: entry.to_string(),
+                base_version: 1,
+            },
+        )
+        .expect("tracked codex delete");
+        step("delete", false);
+        replay(&deleted, "undo");
+        step("undo of a delete", true);
+        replay(&created, "undo");
+        step("undo of a create", false);
+        replay(&created, "redo");
+        step("redo of a create", true);
+        assert_eq!(body_mention_generation(&db, &other), None);
     }
 
     #[test]

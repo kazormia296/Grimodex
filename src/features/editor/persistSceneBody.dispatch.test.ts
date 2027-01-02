@@ -51,6 +51,7 @@ const h = vi.hoisted(() => ({
     upsertSceneBeatMentions: vi.fn(),
     upsertSceneBeatPovOverrides: vi.fn(),
     upsertSceneBodyMentions: vi.fn(),
+    readBodyMentionFingerprint: vi.fn(async () => "fingerprint"),
     recordBodyMentionScans: vi.fn(),
   },
 }));

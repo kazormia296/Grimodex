@@ -25,6 +25,7 @@ import { listCodexEntriesForRename, listCodexMatchTargets } from "../api";
 import { listCodexRelations } from "../codexRelationApi";
 import { useCodexStore } from "../codexStore";
 import { getDetailTextSchema } from "../detailTextSchema";
+import { scheduleMentionBackfill } from "../mentionBackfill";
 import { enqueueRescan } from "../mentionRescanQueue";
 import type { CodexMatchTarget } from "../codexMatcher";
 import {
@@ -534,6 +535,7 @@ export async function applyRenamePropagation(
     // Re-establish body-mention rows/highlights stripped by the rename commit's
     // own enqueueRescan (which ran with the NEW name before the prose existed).
     void enqueueRescan(entryId);
+    scheduleMentionBackfill(projectId);
   };
 
   const summary = JSON.stringify({ entryId, oldName, newName, applied });

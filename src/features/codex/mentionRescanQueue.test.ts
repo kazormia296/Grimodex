@@ -38,7 +38,9 @@ vi.mock("./codexMatchTargets", () => ({
     { id: "entry", name: "アリス", type: "character" },
   ],
 }));
+const fingerprint = vi.hoisted(() => ({ current: "" }));
 vi.mock("./bodyMentionIndexState", () => ({
+  readBodyMentionFingerprint: async () => fingerprint.current,
   recordBodyMentionScans: vi.fn(),
 }));
 vi.mock("@/features/editor/beat/bodyMentionApi", () => ({
@@ -89,6 +91,15 @@ describe("本文の言及の再走査", () => {
         assertCanWrite?.();
       });
     writeMarkers.mockReset().mockResolvedValue(undefined);
+    fingerprint.current = "before";
+  });
+
+  it("走査の途中で指紋が変わっても、走査の前の指紋で印を書く", async () => {
+    scanScene.mockImplementation(async () => {
+      fingerprint.current = "later";
+    });
+    await enqueueRescan();
+    expect(writeMarkers.mock.calls.map(([, used]) => used)).toEqual(["before"]);
   });
 
   afterEach(() => {

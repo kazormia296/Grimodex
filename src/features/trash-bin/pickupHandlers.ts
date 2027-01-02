@@ -29,7 +29,7 @@ import type { TrashItemData, TrashSubKind } from "./types";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { codexNamesForTrashInsert } from "./insertNames";
-import { scheduleMentionBackfillAfterCreate } from "@/features/codex/mentionBackfill";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useMapStore } from "@/features/map/mapStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
@@ -96,7 +96,7 @@ export async function dispatchDrop(
   if (simpleStructuralRestore) {
     const restored = await restoreStructuralTrashItem(item, {});
     if (item.subKind === "codex-entry") {
-      scheduleMentionBackfillAfterCreate(projectId);
+      scheduleMentionBackfill(projectId);
     }
     return { ok: true, ...restored };
   }
