@@ -264,6 +264,7 @@ pub struct GraphPathAttachment {
 /// never stored, serialized or printed. DR-CP3A-25.
 #[derive(Clone)]
 pub struct GraphClickPath {
+    extended_pin: Option<String>,
     project_id: String,
     query_scene_id: String,
     scope_revision: Option<String>,
@@ -286,9 +287,11 @@ impl GraphClickPath {
     fn from_association(
         projection: &Nir1GraphProjection,
         association: &Nir1GraphSceneAssociation,
+        extended: bool,
     ) -> Option<Self> {
         let edges = path_edges(projection, association)?;
         Some(Self {
+            extended_pin: extended.then(|| projection.graph.seed_entity_id.clone()),
             project_id: projection.project_id.clone(),
             query_scene_id: projection.query_scene_id.clone(),
             scope_revision: projection.scope_revision.clone(),
@@ -395,6 +398,12 @@ pub struct GraphRequalificationInput<'a> {
     pub workspace: &'a GraphDisclosureWorkspace,
     pub query: &'a GraphDisclosureQuery,
     pub graph_only_budget: &'a GraphOnlyBudget,
+}
+
+impl GraphRequalificationInput<'_> {
+    fn list_only(&self) -> bool {
+        self.expected_seed.is_some_and(|(_, stage)| stage != "pin")
+    }
 }
 
 impl fmt::Debug for GraphRequalificationInput<'_> {
@@ -925,6 +934,20 @@ pub fn requalify_graph_only_click(
     path: &GraphClickPath,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<GraphOnlyClick> {
+    if let Some(expected) = &path.extended_pin {
+        let seed = related_scenes_seed::select(
+            conn,
+            &path.project_id,
+            &path.query_scene_id,
+            now() + related_scenes_seed::RECHECK,
+            check,
+        )?;
+        if !matches!(seed, Some((ref id, "pin")) if id == expected) {
+            return Ok(GraphOnlyClick::Refused(
+                super::GraphSceneRevalidationRefused,
+            ));
+        }
+    }
     let evaluator = RefCell::new(Evaluator::new(&path.project_id, &path.query_scene_id));
     let mut revalidator = ClickRevalidator {
         evaluator: &evaluator,
@@ -961,12 +984,40 @@ pub fn requalify_graph_for_related_scenes(
     }
 
     // Step 1: the seed rule and B's seal, as this snapshot reads them.
-    check()?;
-    let seed = read_nir1_graph_seed_in_tx(conn, input.project_id, input.query_scene_id)?;
-    check()?;
-    if seed != Nir1GraphSeedRead::Pinned(projection.graph.seed_entity_id.clone()) {
-        return dropped(GraphRequalificationDrop::SeedChanged);
-    }
+    let seed = if let Some(expected) = input.expected_seed {
+        let deadline = now() + related_scenes_seed::RECHECK;
+        let Some((entity_id, stage)) = related_scenes_seed::select(
+            conn,
+            input.project_id,
+            input.query_scene_id,
+            deadline,
+            check,
+        )?
+        else {
+            return dropped(GraphRequalificationDrop::SeedChanged);
+        };
+        if (entity_id.as_str(), stage) != expected || entity_id != projection.graph.seed_entity_id {
+            return dropped(GraphRequalificationDrop::SeedChanged);
+        }
+        let label = conn.query_row(
+            "SELECT name FROM codex_entries WHERE project_id=?1 AND id=?2",
+            [input.project_id, &entity_id],
+            |row| row.get(0),
+        )?;
+        check()?;
+        if now() >= deadline {
+            return dropped(GraphRequalificationDrop::SeedChanged);
+        }
+        Some((GraphPathEntity { entity_id, label }, stage))
+    } else {
+        check()?;
+        let seed = read_nir1_graph_seed_in_tx(conn, input.project_id, input.query_scene_id)?;
+        check()?;
+        if seed != Nir1GraphSeedRead::Pinned(projection.graph.seed_entity_id.clone()) {
+            return dropped(GraphRequalificationDrop::SeedChanged);
+        }
+        None
+    };
     let Some(seal) = read_nir1_graph_seal(conn, input.project_id)? else {
         return dropped(GraphRequalificationDrop::SealUnavailable);
     };
@@ -978,13 +1029,17 @@ pub fn requalify_graph_for_related_scenes(
     let evaluator = RefCell::new(Evaluator::new(input.project_id, input.query_scene_id));
 
     // Step 2: the path of every displayed Scene, all or nothing.
-    let attachments = match attach_paths(conn, input, &evaluator, check)? {
-        Ok(attachments) => attachments,
-        Err(reason) => return dropped(reason),
+    let attachments = if input.list_only() {
+        Vec::new()
+    } else {
+        match attach_paths(conn, input, &evaluator, check)? {
+            Ok(attachments) => attachments,
+            Err(reason) => return dropped(reason),
+        }
     };
 
     let mut result = QualifiedGraphForRelatedScenes {
-        seed: None,
+        seed,
         attachments,
         graph_only: GraphOnlySceneDisclosure::NotAppended(NotAppended),
         graph_only_row: None,
@@ -1161,7 +1216,11 @@ fn fill_graph_only<'a>(
     };
 
     // The original row always has first use of the budget and the only click.
-    let disclosure = evaluate_graph_only_scene(conn, &scan_input, &mut revalidator, check)?;
+    let disclosure = if input.list_only() {
+        GraphOnlySceneDisclosure::NotAppended(NotAppended)
+    } else {
+        evaluate_graph_only_scene(conn, &scan_input, &mut revalidator, check)?
+    };
     if let GraphOnlySceneDisclosure::Eligible(scene) = &disclosure {
         let row = scan_input
             .candidates
@@ -1170,7 +1229,11 @@ fn fill_graph_only<'a>(
             .and_then(|a| {
                 Some(GraphOnlyRow {
                     path: graph_only_path(projection, evaluator, a)?,
-                    click_path: GraphClickPath::from_association(projection, a)?,
+                    click_path: GraphClickPath::from_association(
+                        projection,
+                        a,
+                        input.expected_seed.is_some(),
+                    )?,
                 })
             });
         if let Some(row) = row {
@@ -1240,7 +1303,7 @@ fn judge_graph_only<'a>(
         let deadline = budget.deadline;
         nir1_capacity::push_progress_owner(conn, 1, move || {
             // Admit exactly N steps; do not charge the refused N+1st step.
-            let charged = used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |steps| {
+            let charged = used.try_update(Ordering::Relaxed, Ordering::Relaxed, |steps| {
                 (steps < max_vm_steps).then(|| steps + 1)
             });
             // The clock is read every 1024 steps and at each checkpoint.

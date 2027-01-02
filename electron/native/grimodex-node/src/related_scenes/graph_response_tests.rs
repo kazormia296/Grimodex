@@ -461,6 +461,7 @@ fn run(
     requalify_in_workspace(
         &fixture.workspace(),
         &Requalify {
+            expected_seed: None,
             project_id: PROJECT,
             query_scene_id: SCENE,
             projection,

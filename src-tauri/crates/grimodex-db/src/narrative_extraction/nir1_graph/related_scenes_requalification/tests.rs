@@ -614,6 +614,56 @@ mod related_scenes_seed_tests {
     }
 
     #[test]
+    fn an_unusable_first_pin_blocks_all_lower_choices() {
+        use crate::narrative_extraction::nir1_graph::c_query_worker::REQUEST_BYTES;
+        let w = World::new().unwrap();
+        TEST_NOW.set(Some(Instant::now()));
+        w.scene(Some(SEED), &[], &[], "scene");
+        for id in ["  ".to_owned(), "x".repeat(REQUEST_BYTES + 1)] {
+            w.db()
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO codex_entries(id,project_id) VALUES (?1,?2)",
+                        params![id, PROJECT],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO scene_codex_pins VALUES (?1,?2,'2001-01-01')",
+                        params![QUERY, id],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(w.choose(), None);
+            w.execute("DELETE FROM scene_codex_pins WHERE created_at='2001-01-01'");
+        }
+        assert_eq!(w.choose(), Some((SEED.into(), "pin")));
+    }
+
+    #[test]
+    fn time_expires_immediately_after_the_shared_query_read() {
+        let w = automatic();
+        w.scene(Some(SEED), &[], &[], "scene");
+        let start = now();
+        let mut calls = 0;
+        let (seed, reads) = recording(|| {
+            w.db()
+                .with_read_transaction(|conn| {
+                    GraphRequalificationInput::select_seed(conn, PROJECT, QUERY, start, &mut || {
+                        calls += 1;
+                        if calls == 3 {
+                            TEST_NOW.set(Some(start + BEGIN));
+                        }
+                        Ok(())
+                    })
+                })
+                .unwrap()
+        });
+        assert_eq!(seed, None);
+        assert_eq!(reads.get(&Read::QueryScene), Some(&1));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
     fn recheck_compares_both_stage_and_id_and_visibility() {
         let w = automatic();
         w.scene(None, &[], &[SEED], "scene");
@@ -668,7 +718,20 @@ mod related_scenes_seed_tests {
         assert!(!current.attachments.is_empty());
         assert_eq!(row_of(&current).path, row_of(&old).path);
         assert_eq!(list_ids(&current), list_ids(&old));
-        assert_eq!(current.seed.unwrap().1, "pin");
+        assert_eq!(current.seed.as_ref().unwrap().1, "pin");
+        let GraphOnlySceneDisclosure::Eligible(scene) = &current.graph_only else {
+            panic!("eligible")
+        };
+        let path = &row_of(&current).click_path;
+        assert!(matches!(
+            click(&w, scene.binding(), path).unwrap(),
+            GraphOnlyClick::Allowed(_)
+        ));
+        w.unpin();
+        assert!(matches!(
+            click(&w, scene.binding(), path).unwrap(),
+            GraphOnlyClick::Refused(_)
+        ));
     }
 
     #[test]
@@ -682,6 +745,15 @@ mod related_scenes_seed_tests {
         assert_eq!(w.choose(), None);
         w.execute("DELETE FROM narrative_dependency_edges WHERE id='decoy1'");
         assert_eq!(w.choose(), Some((SEED.into(), "pov")));
+    }
+
+    #[test]
+    fn an_over_limit_index_page_is_not_a_database_failure() {
+        let w = automatic();
+        w.scene(Some(SEED), &[], &[], "scene");
+        w.execute("INSERT INTO narrative_dependency_edges(id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
+            VALUES('decoy','default-project','other',hex(zeroblob(1048576)),'codex:nir1-alice','now')");
+        assert_eq!(w.choose(), None);
     }
 
     #[test]

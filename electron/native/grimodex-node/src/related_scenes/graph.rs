@@ -562,14 +562,37 @@ impl GraphContinueRequest {
 
 // ---- the entry ------------------------------------------------------------
 
+pub(super) fn extended_open(state: &AppState) -> bool {
+    gate_reason(state).is_none() && state.profile_egress.confirmed_unrestricted()
+}
+
 pub(super) fn begin_extended<T: LeaseEnd>(
-    _state: &Arc<AppState>,
-    _lease: Option<&LeaseOf<T>>,
-    _project: &str,
-    _scene: &str,
-    _read: impl FnOnce() -> Result<Option<(String, &'static str)>>,
+    state: &Arc<AppState>,
+    lease: Option<&LeaseOf<T>>,
+    project: &str,
+    scene: &str,
+    read: impl FnOnce() -> Result<Option<(String, &'static str)>>,
 ) -> Result<Value> {
-    Ok(graph_unavailable(GraphUnavailable::NotRequested))
+    let absent = || graph_unavailable(GraphUnavailable::NotRequested);
+    let Some(lease) = lease else {
+        return Ok(absent());
+    };
+    if !extended_open(state) || !lease.is_live(Instant::now()) {
+        return Ok(absent());
+    }
+    let Some(seed) = read()? else {
+        return Ok(absent());
+    };
+    if !extended_open(state) || !lease.is_live(Instant::now()) {
+        return Ok(absent());
+    }
+    let id = seed.0.clone();
+    // The cached projection does not own the form or the stage.
+    ensure!(
+        lease.data.graph().extended_seed.set(seed).is_ok(),
+        "RELATED_SCENES_INVALID_REQUEST"
+    );
+    Ok(begin_graph(state, Some(lease), project, scene, &id))
 }
 
 /// The operation's `graph` field for a `begin` that carried a seed (D1, D6).
@@ -662,6 +685,10 @@ pub(super) fn gate_reason(state: &AppState) -> Option<GraphUnavailable> {
 pub(super) fn graph_gate_reason(state: &AppState, graph: &GraphState) -> Option<GraphUnavailable> {
     if let Some(reason) = gate_reason(state) {
         return Some(reason);
+    }
+    if graph.extended_seed.get().is_some() && !state.profile_egress.confirmed_unrestricted() {
+        graph.cancel();
+        return Some(GraphUnavailable::Invalidated);
     }
     graph
         .discard_if_rebound(state.profile_egress.status().caller_epoch)

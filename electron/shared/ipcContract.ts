@@ -9333,6 +9333,12 @@ function requireRelatedScenesBeginRequest(args: CommandArgs) {
     currentSceneId: requireNonEmptyString(args, "currentSceneId", command),
     query,
   };
+  if ("graphForm" in args) {
+    if (args.graphForm !== "extended" || "graphSeedEntityId" in args) {
+      throw new Error("IPC_INVALID_REQUEST: related_scenes_begin graphForm");
+    }
+    return { ...request, graphForm: args.graphForm };
+  }
   // CP-3a: an optional Graph seed.  Without the key, Native receives exactly
   // the five keys above (the Graph is neither started nor mentioned).  Native
   // owns the request-size limit and answers `limit`; this only refuses a seed

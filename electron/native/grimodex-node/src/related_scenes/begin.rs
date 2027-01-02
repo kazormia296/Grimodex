@@ -1,4 +1,7 @@
 use super::*;
+use grimodex_db::narrative_extraction::{
+    GraphRequalificationInput, GraphWorkControl, GraphWorkStage,
+};
 
 fn raw_wire_value<T: serde::Serialize>(value: &T) -> Result<Value> {
     // Raw serializes f32 directly to JSON. json!(hits) widens it to f64
@@ -16,12 +19,16 @@ pub(crate) async fn begin(
     guard: PublicationGuard,
 ) -> Result<Value> {
     let owner_key = dto.owner_key.clone();
-    let value = begin_admitted(Arc::clone(&state), dto).await?;
+    let extended = dto.extended;
+    let mut value = begin_admitted(Arc::clone(&state), dto).await?;
     if let Err(error) = guard.finish(&state) {
         if let Some(ticket) = value["ir"]["operationTicket"].as_str() {
             let _ = release(&state, &owner_key, ticket);
         }
         return Err(error);
+    }
+    if extended && !graph::extended_open(&state) {
+        value["graph"] = unavailable("not-requested");
     }
     Ok(value)
 }
@@ -148,33 +155,63 @@ fn begin_blocking(
     } else {
         None
     };
-    // The Graph query is handed over once the IR operation exists, and
-    // `begin` waits for nothing: the owner call is wait-free and reads no
-    // database. A seedless request touches neither the owner nor the response.
+    // Close the separate seed read before the wait-free owner call.
     // CQ-DEFER: the owner holds the query until `graph_release` releases it
     // below, after this begin's own audit commits (DR-CQD-6).
-    let (graph_wire, graph_release) = match dto.graph_seed_entity_id.as_deref() {
-        Some(seed) => {
-            let lease = match &ticket {
-                // A lock failure leaves no lease: `not-requested`, and the
-                // operation is released by its own expiry.
-                Some(ticket) => state
-                    .related_scenes
-                    .owned(&dto.owner_key, ticket)
-                    .ok()
-                    .flatten(),
-                None => None,
-            };
-            let wire = graph::begin_graph(
+    let (graph_wire, graph_release) = if dto.extended || dto.graph_seed_entity_id.is_some() {
+        let lease = match &ticket {
+            // A lock failure leaves no lease: `not-requested`, and the
+            // operation is released by its own expiry.
+            Some(ticket) => state
+                .related_scenes
+                .owned(&dto.owner_key, ticket)
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let wire = if let Some(seed) = dto.graph_seed_entity_id.as_deref() {
+            graph::begin_graph(
                 &state,
                 lease.as_ref(),
                 &dto.project_id,
                 &dto.current_scene_id,
                 seed,
+            )
+        } else {
+            let wire = graph::begin_extended(
+                &state,
+                lease.as_ref(),
+                &dto.project_id,
+                &dto.current_scene_id,
+                || {
+                    let started = Instant::now();
+                    db.with_participant_read_transaction(&participant, |conn| {
+                        if !graph::extended_open(&state) {
+                            return Ok(None);
+                        }
+                        GraphRequalificationInput::select_seed(
+                            conn,
+                            &dto.project_id,
+                            &dto.current_scene_id,
+                            started,
+                            &mut || lifecycle_control.check(GraphWorkStage::Row),
+                        )
+                    })
+                },
             );
-            (Some(wire), graph::DeferredRelease::new(lease))
-        }
-        None => (None, graph::DeferredRelease::new(None)),
+            match wire {
+                Ok(wire) => wire,
+                Err(error) => {
+                    if let Some(ticket) = &ticket {
+                        release(&state, &dto.owner_key, ticket)?;
+                    }
+                    return Err(error);
+                }
+            }
+        };
+        (Some(wire), graph::DeferredRelease::new(lease))
+    } else {
+        (None, graph::DeferredRelease::new(None))
     };
     // Exactly one audited query embedding serves both consumers. Raw uses the
     // same limit, scope and description mode as the previous entry point.
@@ -292,7 +329,7 @@ fn begin_blocking(
     //   `unused` declaration caches), and the sweep of its expired lease
     //   cancels the ticket.
     // - An unwind before this point drops the guard, which cancels.
-    if outcome.is_ok() {
+    if outcome.is_ok() && (!dto.extended || graph::extended_open(&state)) {
         graph_release.release();
     } else {
         drop(graph_release);

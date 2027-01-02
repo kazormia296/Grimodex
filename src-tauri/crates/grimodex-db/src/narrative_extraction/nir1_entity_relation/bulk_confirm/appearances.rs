@@ -85,7 +85,7 @@ fn whitespace(c: char) -> bool {
 }
 
 // Names use the text fields only; author marks also cover ruby and mention atoms.
-fn collect<'a>(node: &'a Value, words: &mut Vec<&'a str>, links: &mut HashSet<&'a str>) {
+pub(crate) fn collect<'a>(node: &'a Value, words: &mut Vec<&'a str>, links: &mut HashSet<&'a str>) {
     if let Some(text) = node["text"].as_str() {
         words.extend(text.split(whitespace).filter(|word| !word.is_empty()));
     }
