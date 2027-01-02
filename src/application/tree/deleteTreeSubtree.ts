@@ -71,6 +71,8 @@ export interface DeleteTreeSubtreePorts {
   loadMovedNodes?(ids: readonly string[]): Promise<readonly TreeMovedFields[]>;
   flushPendingAutoSaves(id: string): Promise<void>;
   hasPendingOrFailedAutoSave(id: string): boolean;
+  /** 渡すと、開いている画面の入力だけで止める。閉じた画面の下書きは保存を試みて先へ進む。 */
+  hasUnsavedOpenEditor?(id: string): boolean;
   /** A sticky added or rewritten since the one read before the last delete. */
   hasChangedStickies(id: string): Promise<boolean>;
   /**
@@ -185,6 +187,48 @@ function parentsFirst(nodes: readonly TreeNodeData[]): TreeNodeData[] {
   }
   for (const node of nodes) visit(node);
   return result;
+}
+
+type PendingSavePorts = Pick<
+  DeleteTreeSubtreePorts,
+  | "flushPendingAutoSaves"
+  | "hasPendingOrFailedAutoSave"
+  | "hasUnsavedOpenEditor"
+>;
+
+/** 消す全部（章の中も含む）のうち、編集欄に保存待ちの入力が残る項目。 */
+export function pendingTextIds(
+  nodes: readonly TreeNodeData[],
+  rootIds: readonly string[],
+  ports: PendingSavePorts,
+): string[] {
+  const ids = new Set(rootIds.flatMap((id) => [...descendants(nodes, id)]));
+  return [...ids].filter((id) => ports.hasPendingOrFailedAutoSave(id));
+}
+
+/** 編集欄に残る入力を順に書き終える。1 つでも書き終えられなければ、そこで false。 */
+export async function savePendingText(
+  ids: readonly string[],
+  ports: PendingSavePorts,
+): Promise<boolean> {
+  for (const id of ids) {
+    let failed = false;
+    try {
+      await ports.flushPendingAutoSaves(id);
+    } catch (error) {
+      failed = true;
+      debugLog.warn(
+        "tree",
+        "pending text not saved",
+        `${id}: ${rootCause(error)}`,
+      );
+    }
+    const blocked = ports.hasUnsavedOpenEditor
+      ? ports.hasUnsavedOpenEditor(id)
+      : failed || ports.hasPendingOrFailedAutoSave(id);
+    if (blocked) return false;
+  }
+  return true;
 }
 
 /**
@@ -589,25 +633,24 @@ async function deleteTreeSubtreeWithAuthority(
       // live on in this history only. As in the Undo of a creation, the saves
       // finish before the navigation authority is taken.
       entry.retainOnVersionConflict = false;
+      const refuseUnsaved = () => {
+        // A save can succeed later, so the step stays for another Redo.
+        entry.retainOnVersionConflict = true;
+        toast.error(i18next.t("map.history.draftFlushFailed"));
+        return Object.assign(
+          new Error(`${REDO_CONTENT_CHANGED} version conflict: unsaved`),
+          { historyNoticeHandled: true },
+        );
+      };
       for (const nodeId of descendants(ports.getNodes(), id)) {
-        let saved: boolean;
+        let saved = await savePendingText([nodeId], ports);
         let stickiesChanged = false;
         try {
-          await ports.flushPendingAutoSaves(nodeId);
-          saved = !ports.hasPendingOrFailedAutoSave(nodeId);
           if (saved) stickiesChanged = await ports.hasChangedStickies(nodeId);
         } catch {
           saved = false;
         }
-        if (!saved) {
-          // A save can succeed later, so the step stays for another Redo.
-          entry.retainOnVersionConflict = true;
-          toast.error(i18next.t("map.history.draftFlushFailed"));
-          throw Object.assign(
-            new Error(`${REDO_CONTENT_CHANGED} version conflict: unsaved`),
-            { historyNoticeHandled: true },
-          );
-        }
+        if (!saved) throw refuseUnsaved();
         if (stickiesChanged) {
           throw refuseRedoForChangedContent(
             rootType,
@@ -616,6 +659,13 @@ async function deleteTreeSubtreeWithAuthority(
           );
         }
       }
+      // 後の項目を待つ間に、先に書き終えた項目へ打たれた分。
+      if (
+        pendingTextIds(ports.getNodes(), [id], ports).some(
+          ports.hasUnsavedOpenEditor ?? (() => true),
+        )
+      )
+        throw refuseUnsaved();
       const navigationAuthority = ports.tryAcquireNavigationAuthority();
       if (!navigationAuthority) return;
       try {

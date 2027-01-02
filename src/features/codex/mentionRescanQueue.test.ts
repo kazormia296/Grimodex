@@ -90,7 +90,7 @@ describe("本文の言及の再走査", () => {
       .mockImplementation(async (_id, _content, _entries, assertCanWrite) => {
         assertCanWrite?.();
       });
-    writeMarkers.mockReset().mockResolvedValue(undefined);
+    writeMarkers.mockReset().mockResolvedValue(true);
     fingerprint.current = "before";
   });
 
@@ -246,7 +246,7 @@ describe("本文の言及の再走査", () => {
   it("静止の口は実行中の印を待ち、書けなくても静止を失敗させない", async () => {
     setScenes(21);
     const marker = deferred();
-    writeMarkers.mockReturnValueOnce(marker.promise);
+    writeMarkers.mockReturnValueOnce(marker.promise.then(() => false));
     const running = enqueueRescan();
     let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
     try {

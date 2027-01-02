@@ -1,6 +1,36 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ChatSystem } from "@/features/chat/chatSendContext";
-import { rebuiltSystemRecorder } from "./chatNormalTurnStream";
+import { resolveChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import {
+  normalTurnLoopOptions,
+  rebuiltSystemRecorder,
+} from "./chatNormalTurnStream";
+
+it("通常の会話の道具の予算も、窓から出力の予約を引いて決める", () => {
+  const route = resolveChatTurnRoute({
+    surface: "chat",
+    activeSettings: {
+      ...DEFAULT_AI_SETTINGS,
+      provider: "openai",
+      model: "gpt-5.4",
+    },
+    activeApiVariant: "responses",
+    taskEffort: "medium",
+  });
+  expect(route.outputBudget.responseReservationTokens).toBe(32_000);
+  const prompts = { agentControl: () => ({}) } as unknown as Parameters<
+    typeof normalTurnLoopOptions
+  >[0];
+  expect(normalTurnLoopOptions(prompts, "ja", route)).toMatchObject({
+    contextWindow: 1_050_000,
+    tokenBudget: 305_400,
+  });
+  expect(normalTurnLoopOptions(prompts, "ja", undefined)).toMatchObject({
+    contextWindow: 0,
+    tokenBudget: 2_000,
+  });
+});
 
 describe("rebuiltSystemRecorder", () => {
   const sources = {} as NonNullable<

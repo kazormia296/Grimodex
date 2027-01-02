@@ -33,6 +33,10 @@ vi.mock("@/features/codex/typeApi", () => ({
   createCodexType: vi.fn(),
 }));
 
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfill: vi.fn(),
+}));
+
 vi.mock("@/features/tree/api", () => ({
   createNode: vi.fn(async () => ({})),
   listNodes: vi.fn(async () => []),
@@ -69,6 +73,8 @@ import {
   saveSceneContent,
   updateNode,
 } from "@/features/tree/api";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
 import { db } from "@/db/client";
 import {
   importCodexEntries,
@@ -608,6 +614,35 @@ describe("importChapters", () => {
       content: "{}",
     });
     expect(mockSaveSceneContent).not.toHaveBeenCalled();
+  });
+
+  it("全部の場面を書き終えた後に、取り込みを始めた作品へ言及の照合を 1 回だけ予約する", async () => {
+    const schedule = vi.mocked(scheduleMentionBackfill);
+    const scene = (id: string) => ({ id, title: id, body: "朝が来た。" });
+    mockCreateNode.mockImplementation(async (node) => {
+      // 予約は、どの書込みよりも後。途中の 1 件の失敗では変わらない。
+      expect(schedule).not.toHaveBeenCalled();
+      if (node.id === "b") throw new Error("DB");
+      // 最後の書込みと同時に、画面の作品が替わる。
+      if (node.id === "d") publishCurrentProjectId("other");
+      return {} as never;
+    });
+    try {
+      const result = await importChapters(destination, [
+        makeChapter({ id: "one", scenes: [scene("a"), scene("b")] }),
+        makeChapter({ id: "two", scenes: [scene("c"), scene("d")] }),
+      ]);
+      expect(result.sceneIds).toEqual(["a", "c", "d"]);
+      expect(schedule.mock.calls).toEqual([[destination.projectId]]);
+    } finally {
+      publishCurrentProjectId(null);
+    }
+  });
+
+  it("場面を 1 つも書かなかった取り込みでは予約しない", async () => {
+    await importChapters(destination, [makeChapter({ scenes: [] })]);
+    expect(mockCreateNode).toHaveBeenCalledTimes(1);
+    expect(scheduleMentionBackfill).not.toHaveBeenCalled();
   });
 
   it("空入力のときはエラーなく0を返す", async () => {

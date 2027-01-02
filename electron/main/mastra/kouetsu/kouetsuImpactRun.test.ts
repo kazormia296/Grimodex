@@ -1,26 +1,31 @@
 import { describe, expect, it } from "vitest";
 
-import { parseKouetsuImpact, runKouetsuImpact } from "./kouetsuImpactRun.js";
+import { runKouetsuImpact } from "./kouetsuImpactRun.js";
+import { parseKouetsuReply } from "./kouetsuSceneResult.js";
 
-describe("parseKouetsuImpact", () => {
+describe("parseKouetsuReply: impact_review", () => {
   it("判定だけを組み立て、変更の材料は応答から採らない", () => {
     const judgments = [
       { found_text: "A", contradiction_score: 0.8, reason: "理由" },
       { found_text: "B", contradiction_score: null },
     ];
-    expect(parseKouetsuImpact(JSON.stringify({ judgments, diff: {} }))).toEqual(
-      { judgments },
-    );
+    expect(
+      parseKouetsuReply(
+        "impact_review",
+        JSON.stringify({ judgments, diff: {} }),
+      ),
+    ).toEqual({ judgments });
   });
 
   it.each([
-    { title: "A" },
-    { found_text: "A", contradiction_score: "1" },
-    { found_text: "B", found_context: {} },
-  ])("本文アンカーとスコアを検査する: %j", (row) => {
-    expect(() =>
-      parseKouetsuImpact(JSON.stringify({ judgments: [row] })),
-    ).toThrow("invalid_result");
+    [{ title: "A" }, { title: "A", found_text: "" }],
+    [{ found_text: "A", contradiction_score: "1" }, { found_text: "A" }],
+    [{ found_text: "B", found_context: {} }, { found_text: "B" }],
+  ])("本文アンカーを補い、型が違う欄だけを外す: %j", (row, expected) => {
+    const raw = JSON.stringify({ judgments: [row] });
+    expect(parseKouetsuReply("impact_review", raw)).toEqual({
+      judgments: [expected],
+    });
   });
 });
 

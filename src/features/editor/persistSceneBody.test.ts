@@ -58,7 +58,9 @@ const h = vi.hoisted(() => ({
   >(() => Promise.resolve()),
   upsertSceneBodyMentions: vi.fn(() => Promise.resolve()),
   listCodexMatchTargets: vi.fn(async () => [] as Array<{ id: string }>),
-  recordBodyMentionScans: vi.fn(() => Promise.resolve()),
+  recordBodyMentionScans: vi.fn(() => Promise.resolve(true)),
+  scheduleMentionBackfill: vi.fn(),
+  matcherGuard: vi.fn(() => "guard"),
   scheduleSceneIndex: vi.fn(),
   recordChangeEvent: vi.fn(),
   scheduleWriteBack: vi.fn(),
@@ -172,6 +174,12 @@ vi.mock("@/features/editor/beat/bodyMentionApi", () => ({
 vi.mock("@/features/codex/bodyMentionIndexState", () => ({
   readBodyMentionFingerprint: async () => h.state.fingerprint,
   recordBodyMentionScans: h.recordBodyMentionScans,
+}));
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfill: h.scheduleMentionBackfill,
+}));
+vi.mock("@/features/codex/mentionRescanSource", () => ({
+  rescanMatcherGuard: h.matcherGuard,
 }));
 vi.mock("@/features/codex/api", () => ({
   listCodexMatchTargets: h.listCodexMatchTargets,
@@ -292,6 +300,9 @@ afterEach(() => {
   setCurrentWorkspaceIdentity(null);
   _resetSceneBodyCommitRegistryForTests();
 });
+
+/** 保存の返事の版。走査は、この版のままの時だけ書く。 */
+const SAVED = { version: 1, updatedAt: "2026-07-13T00:00:01.000Z" };
 
 describe("persistSceneBody — committed-body publication", () => {
   it("publishes the exact scope immediately after content commit even if a later side effect fails", async () => {
@@ -770,19 +781,69 @@ describe("persistSceneBody — DB-native scene", () => {
       "scene-1",
       JSON.stringify(DOC_JSON),
       h.state.codexEntries,
+      undefined,
+      SAVED,
+      "guard",
     );
     expect(h.recordBodyMentionScans).toHaveBeenCalledWith(
       "proj-1",
       "fingerprint",
-      [
-        {
-          sceneId: "scene-1",
-          version: 1,
-          updatedAt: "2026-07-13T00:00:01.000Z",
-        },
-      ],
+      [{ sceneId: "scene-1", ...SAVED }],
+      "guard",
     );
+    expect(h.matcherGuard).toHaveBeenCalledWith("proj-1", h.state.codexEntries);
+    expect(h.scheduleMentionBackfill).not.toHaveBeenCalled();
   });
+
+  it("ノートは前提を付けずに行を書き、印も補いの予約も付けない", async () => {
+    h.state.codexEntries = [{ id: "codex-1" }];
+    h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);
+    const nodes = h.state.treeNodes;
+    h.state.treeNodes = [{ id: "note-1", nodeType: "note" }] as typeof nodes;
+    try {
+      await persistSceneBody("note-1", fakeDoc);
+      await flushQuiescenceProviderStage("scoped-mutations");
+    } finally {
+      h.state.treeNodes = nodes;
+    }
+    expect(h.upsertSceneBodyMentions.mock.calls).toEqual([
+      ["note-1", JSON.stringify(DOC_JSON), h.state.codexEntries],
+    ]);
+    expect(h.recordBodyMentionScans).not.toHaveBeenCalled();
+    expect(h.scheduleMentionBackfill).not.toHaveBeenCalled();
+  });
+
+  it("走査の前提が変わって行を書かなかった時は、補いの走査を 1 回だけ予約する", async () => {
+    h.state.codexEntries = [{ id: "codex-1" }];
+    h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);
+    h.recordBodyMentionScans.mockResolvedValueOnce(false);
+    await persistSceneBody("scene-1", fakeDoc);
+    await flushQuiescenceProviderStage("scoped-mutations");
+    expect(h.scheduleMentionBackfill.mock.calls).toEqual([["proj-1"]]);
+  });
+
+  it.each(["次の保存の走査が控えている", "作業場が替わった"])(
+    "行を書かなかった時でも、%sなら補いの走査を予約しない",
+    async (reason) => {
+      h.state.codexEntries = [{ id: "codex-1" }];
+      h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);
+      h.recordBodyMentionScans.mockImplementationOnce(async () => {
+        if (reason === "作業場が替わった")
+          setCurrentWorkspaceIdentity({
+            path: "/workspace/replacement",
+            openRevision: 8,
+          });
+        else await persistSceneBody("scene-1", fakeDoc);
+        return false;
+      });
+      await persistSceneBody("scene-1", fakeDoc);
+      await flushQuiescenceProviderStage("scoped-mutations");
+      expect(h.recordBodyMentionScans).toHaveBeenCalledTimes(
+        reason === "作業場が替わった" ? 1 : 2,
+      );
+      expect(h.scheduleMentionBackfill).not.toHaveBeenCalled();
+    },
+  );
 
   it("走査の途中で指紋が変わっても、走査の前の指紋で印を書く", async () => {
     h.state.codexEntries = [{ id: "codex-1" }];
@@ -803,6 +864,7 @@ describe("persistSceneBody — DB-native scene", () => {
       "proj-1",
       "before",
       expect.any(Array),
+      "guard",
     );
   });
 
@@ -833,6 +895,7 @@ describe("persistSceneBody — DB-native scene", () => {
       "proj-1",
       "before",
       expect.any(Array),
+      "guard",
     );
   });
 
@@ -873,6 +936,9 @@ describe("persistSceneBody — DB-native scene", () => {
       "scene-1",
       JSON.stringify({ type: "doc", content: [{ text: "second" }] }),
       h.state.codexEntries,
+      undefined,
+      SAVED,
+      "guard",
     );
   });
 
@@ -942,6 +1008,9 @@ describe("persistSceneBody — DB-native scene", () => {
       "scene-1",
       JSON.stringify(DOC_JSON),
       [character, location],
+      undefined,
+      SAVED,
+      "guard",
     );
   });
 

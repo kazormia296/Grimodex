@@ -307,6 +307,16 @@ interface RendererModules {
     };
     externalDocumentStateKey(key: BodyKey): string;
   };
+  "@/features/editor/pendingSynopsisSaves": {
+    schedulePendingSynopsisSave(options: {
+      key: string;
+      owner: symbol;
+      value: string;
+      persist: (value: string) => Promise<void>;
+      isOpen?: () => boolean;
+    }): void;
+    flushPendingSynopsisSavesForNode(nodeId: string): Promise<void>;
+  };
   "@/features/editor/editorSessionStore": {
     useEditorSessionStore: {
       getState(): { setDocumentDirty(key: BodyKey, dirty: boolean): void };
@@ -947,6 +957,98 @@ describe("tree text history against the current Native row", () => {
       await history().undo();
       expect(await read()).toMatchObject({ [field]: null });
       expect(history().future).toHaveLength(1);
+    },
+  );
+
+  it.each(treeTextFields.slice(1))(
+    "%s を打った直後に削除しても、取り消しで最後の入力まで入り、次の取り消しで前の値になる",
+    async (field, update) => {
+      const { id, history, tree, read } = await setup();
+      const { schedulePendingSynopsisSave } = await renderer(
+        "@/features/editor/pendingSynopsisSaves",
+      );
+      schedulePendingSynopsisSave({
+        key: `typed\u0000${id}`,
+        owner: Symbol("欄"),
+        value: "B",
+        persist: (value) => tree[update](id, value),
+      });
+      expect(await tree.deleteNode(id)).toBe(true);
+      expect(history().past).toHaveLength(2);
+
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: "B" });
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: "A" });
+      expect(history().past).toEqual([]);
+      expect(history().future).toHaveLength(2);
+    },
+  );
+
+  it.each(treeTextFields.slice(1))(
+    "%s を打った直後に削除をやり直しても、場面に最後の入力が入ったまま、やり直さない",
+    async (field, update) => {
+      const { id, history, tree, read } = await setup();
+      const { schedulePendingSynopsisSave } = await renderer(
+        "@/features/editor/pendingSynopsisSaves",
+      );
+      expect(await tree.deleteNode(id)).toBe(true);
+      await history().undo();
+      schedulePendingSynopsisSave({
+        key: `typed\u0000${id}`,
+        owner: Symbol("欄"),
+        value: "B",
+        persist: (value) => tree[update](id, value),
+      });
+      await history().redo();
+      expect(await read()).toMatchObject({ [field]: "B" });
+      expect(history().past).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["synopsis", "updateSynopsis", "tree-synopsis"],
+    ["intent", "updateIntent", "custom-inline-synopsis"],
+  ] as const)(
+    "%s：閉じた欄に残る失敗は、後から書いた値を削除の前に置き換えない",
+    async (field, update, key) => {
+      const { id, history, tree, read } = await setup();
+      const { schedulePendingSynopsisSave, flushPendingSynopsisSavesForNode } =
+        await renderer("@/features/editor/pendingSynopsisSaves");
+      let offline = true;
+      schedulePendingSynopsisSave({
+        key: `${key}\u0000${id}`,
+        owner: Symbol("欄"),
+        value: "古い入力",
+        persist: async (value) => {
+          if (offline) throw new Error("offline");
+          await tree[update](id, value);
+        },
+        isOpen: () => false,
+      });
+      await expect(flushPendingSynopsisSavesForNode(id)).rejects.toThrow(
+        "offline",
+      );
+      offline = false;
+      await tree[update](id, "B");
+      expect(await tree.deleteNode(id)).toBe(true);
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: "B" });
+    },
+  );
+
+  it.each(treeTextFields)(
+    "削除した場面への %s の書込みは履歴に積まず、削除を取り消せる",
+    async (field, update) => {
+      const { id, history, tree, read } = await setup();
+      expect(await tree.deleteNode(id)).toBe(true);
+      const deleted = history().past;
+      expect(deleted).toHaveLength(1);
+
+      await tree[update](id, "B");
+      expect(history().past).toEqual(deleted);
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: "A" });
     },
   );
 

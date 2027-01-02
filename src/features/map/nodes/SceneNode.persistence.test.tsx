@@ -15,6 +15,9 @@ import {
 import {
   _resetPendingSynopsisSavesForTests,
   flushPendingSynopsisSaves,
+  flushPendingSynopsisSavesForNode,
+  hasPendingSynopsisSaveForNode,
+  hasUnsavedOpenSynopsisForNode,
 } from "@/features/editor/pendingSynopsisSaves";
 import { SceneNode, type SceneNodeData } from "./SceneNode";
 
@@ -134,6 +137,22 @@ describe("SceneNode synopsis persistence", () => {
 
     expect(onSynopsisChange).toHaveBeenCalledTimes(1);
     expect(onSynopsisChange).toHaveBeenCalledWith("Latest map synopsis");
+  });
+
+  it("保存できないあらすじは、欄を閉じた後は、開いている欄の物として数えない", async () => {
+    const view = renderScene(vi.fn().mockRejectedValue(new Error("disk")));
+    fireEvent.doubleClick(await screen.findByText("Original synopsis"));
+    const editor =
+      await screen.findByPlaceholderText("このシーンで何が起きる？");
+    fireEvent.change(editor, { target: { value: "Unsaved synopsis" } });
+    const save = () => flushPendingSynopsisSavesForNode("scene-1");
+    await expect(save()).rejects.toThrow("disk");
+    expect(hasUnsavedOpenSynopsisForNode("scene-1")).toBe(true);
+
+    view.unmount();
+    await expect(save()).rejects.toThrow("disk");
+    expect(hasPendingSynopsisSaveForNode("scene-1")).toBe(true);
+    expect(hasUnsavedOpenSynopsisForNode("scene-1")).toBe(false);
   });
 
   it("does not persist a cancelled synopsis draft", async () => {
