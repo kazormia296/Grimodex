@@ -1,12 +1,13 @@
 /**
- * Mastra の開始要求の system を、提供元ごとに従来経路が送る中身と同じにする。
+ * Mastra の開始要求の system を、提供元ごとの送り方に合わせて組み直す。
  *
  * Main は先頭の system 一つだけを受ける（instructions）。先頭の後ろの system（前の会話の
  * 題名と番号の行）は、次のどちらかで送る。
- * - 本文（instructions）へ改行でつなぐ。従来経路が別の system の行のまま送る提供元と、
- *   区画の無い Anthropic の従来経路（全部の system を改行でつないで 1 本にする）に合う。
- * - 区画（キャッシュ）の末尾へ回す。区画で本文を捨てる提供元（Anthropic、OpenRouter の Claude）は、
- *   区画の後ろの、キャッシュの印が無い 1 つの塊として送る。
+ * - 本文（instructions）へ改行でつなぐ。区画を使わない送り方（OpenAI 系、Responses、
+ *   区画の無い Anthropic、OpenRouter の Claude 以外）は、この形で送る。
+ * - 区画（キャッシュ）の末尾へ回す。区画で本文を捨てる送り方（区画のある Anthropic、
+ *   OpenRouter の Claude）は、区画の後ろの、キャッシュの印が無い 1 つの塊として送る。
+ *   区画のある Anthropic では、この行も送る（利用者の決定）。送らない形は下の定数を false にして選ぶ。
  *
  * 本文（fallbackSystem）は常に全文にする。Main は区画が使えない時（予算・切替え）に本文を送るため。
  */

@@ -726,7 +726,7 @@ export function createMastraTurnAttempt(
             sourcesChanged = false;
             // 受付待ちの間にも会話は切り替わる。受理後はこの値との差だけを通知する。
             sessionVisible = context.isSessionVisible();
-            // 後ろの system（前の会話の行）を、提供元ごとの従来の送り方に合わせる。
+            // 後ろの system（前の会話の行）を、提供元ごとの送り方に合わせて組み直す。
             const wire = mastraStartSystemWire({
               route: checked.route,
               messages: checked.messages,

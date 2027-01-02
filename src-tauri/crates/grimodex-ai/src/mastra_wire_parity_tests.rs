@@ -1188,7 +1188,6 @@ fn wire_args_mirror_matches_napi_agent_request() {
     );
 }
 
-
 // ---------------------------------------------------------------------------
 // 前の会話の行（2 つ目の system）の送り方
 //
@@ -1225,16 +1224,24 @@ fn sent_system_text(wire: &Wire) -> String {
     pieces.join("\n")
 }
 
-/// system 以外の行（並び順も含む）。
+/// system 以外の行（並び順も含む）。Chat の messages と、Responses の input の両方を読む。
 fn non_system_messages(wire: &Wire) -> Vec<serde_json::Value> {
     let body: serde_json::Value = serde_json::from_str(&wire.body).expect("body は JSON");
-    body["messages"]
-        .as_array()
+    let rows = body.get("messages").or_else(|| body.get("input"));
+    rows.and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
         .filter(|message| message["role"] != "system")
         .cloned()
         .collect()
+}
+
+/// Anthropic の system の最後の塊（区画の後ろの tail）の text と、キャッシュの印の有無。
+fn last_system_block(wire: &Wire) -> Option<(String, bool)> {
+    let body: serde_json::Value = serde_json::from_str(&wire.body).expect("body は JSON");
+    let last = body["system"].as_array()?.last()?.clone();
+    let text = last["text"].as_str()?.to_string();
+    Some((text, last.get("cache_control").is_some()))
 }
 
 fn reference_row_goldens() -> Vec<(String, serde_json::Value)> {
@@ -1295,11 +1302,25 @@ async fn reference_row_golden_sends_same_system_text_on_both_sides() {
             current_expected,
             "{path}: 現行の経路"
         );
-        assert_eq!(sent_system_text(&adapter), expected, "{path}: Mastra の経路");
+        assert_eq!(
+            sent_system_text(&adapter),
+            expected,
+            "{path}: Mastra の経路"
+        );
         assert_eq!(
             non_system_messages(&current),
             non_system_messages(&adapter),
             "{path}: system 以外の行"
         );
+        if doc["route"] == "anthropic-cache" {
+            let tail = doc["adapter"]["systemVolatileTail"]
+                .as_str()
+                .expect("anthropic-cache の tail");
+            assert_eq!(
+                last_system_block(&adapter),
+                Some((tail.to_string(), false)),
+                "{path}: 区画の後ろの塊は、キャッシュの印が無い 1 つの塊"
+            );
+        }
     }
 }
