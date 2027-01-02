@@ -126,7 +126,7 @@ export function BlockerTab() {
       </div>
       <div
         data-testid="blocker-tab-list"
-        className="min-h-0 flex-1 overflow-y-auto"
+        className="min-h-0 flex-1 overflow-y-auto gx-corner-scroll"
       >
         {groups.map((group) => (
           <BlockerGroupRow key={group.kind} group={group} />

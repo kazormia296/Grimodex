@@ -1962,7 +1962,7 @@ export function MapCanvas() {
       data-droptarget-id="map-panel"
       data-map-rendered-node-count={nodes.length}
       data-map-rendered-edge-count={edges.length}
-      className={`${isCorkboard ? "map-corkboard " : ""}data-[trash-drop-hover=true]:ring-2 data-[trash-drop-hover=true]:ring-primary/60 data-[trash-drop-hover=true]:ring-inset`}
+      className={`${isCorkboard ? "map-corkboard " : ""}data-[trash-drop-hover=true]:ring-2 data-[trash-drop-hover=true]:ring-primary/60 data-[trash-drop-hover=true]:ring-inset data-[trash-drop-hover=true]:rounded-[calc(var(--gx-panel-radius)-1px)]`}
       style={{ width: "100%", height: "100%", position: "relative" }}
       onKeyDown={onKeyDown}
       onKeyUp={onKeyUp}

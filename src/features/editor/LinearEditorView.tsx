@@ -490,7 +490,7 @@ export function LinearEditorView() {
     <div className="relative min-h-0 flex-1 overflow-hidden">
       <div
         ref={scrollRef}
-        className={`glass-editor-body relative isolate h-full overflow-auto bg-transparent text-content-foreground-secondary p-4${verticalMode ? " editor-vertical" : ""}`}
+        className={`glass-editor-body relative isolate h-full overflow-auto bg-transparent text-content-foreground-secondary p-4 gx-corner-scroll${verticalMode ? " editor-vertical" : ""}`}
       >
         <div
           ref={editorContainerRef}

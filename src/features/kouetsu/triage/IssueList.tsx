@@ -127,7 +127,7 @@ export function IssueList({
       </div>
 
       {/* ── リスト本体 ── */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto gx-corner-scroll">
         {displayed.length === 0 ? (
           <p className="px-3 py-5 text-center text-[11px] text-muted-foreground">
             {dismissedView

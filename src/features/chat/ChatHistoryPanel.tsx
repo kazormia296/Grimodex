@@ -318,7 +318,7 @@ export function ChatHistoryPanel() {
       </div>
 
       {/* Main list */}
-      <div className="flex-1 overflow-y-auto px-2 py-2">
+      <div className="flex-1 overflow-y-auto px-2 py-2 gx-corner-scroll">
         {isLoading && sessions.length === 0 && (
           <ChatHistorySkeletonList testId="chat-history-loading" />
         )}

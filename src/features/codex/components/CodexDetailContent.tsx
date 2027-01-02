@@ -2222,7 +2222,7 @@ export function CodexDetailContent({
       </div>
 
       {/* Tab content */}
-      <div className="flex-1 overflow-y-auto px-3 py-3">
+      <div className="flex-1 overflow-y-auto px-3 py-3 gx-corner-scroll">
         {activeTab === "details" && (
           <DetailsTab
             entry={draftEntry}

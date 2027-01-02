@@ -73,7 +73,7 @@ export function ChronicleAuthorOrders({
   return (
     <section
       data-testid="chronicle-author-orders"
-      className="max-h-[40%] flex-none overflow-y-auto border-t border-border p-3 text-xs"
+      className="max-h-[40%] flex-none overflow-y-auto border-t border-border p-3 text-xs gx-corner-scroll"
     >
       <h3 className="mb-2 font-medium text-muted-foreground">
         {t("chronicle.authorOrder.title")}

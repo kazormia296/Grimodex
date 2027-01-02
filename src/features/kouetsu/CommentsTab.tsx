@@ -231,7 +231,7 @@ export function CommentsTab() {
         onReload={reload}
       />
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto gx-corner-scroll">
         {showDismissed ? (
           <DismissedAnnotationsView
             category="pseudo_comment"

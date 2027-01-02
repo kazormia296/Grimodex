@@ -93,7 +93,7 @@ function ChronicleTemporalGraph({
     <div
       ref={containerRef}
       data-testid="chronicle-temporal-view"
-      className="min-h-0 flex-1 overflow-auto"
+      className="min-h-0 flex-1 overflow-auto gx-corner-scroll"
       onScroll={(event) =>
         setViewport({
           left: event.currentTarget.scrollLeft,
