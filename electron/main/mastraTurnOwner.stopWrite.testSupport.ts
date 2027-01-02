@@ -83,6 +83,7 @@ export function fixture(
       | "memoryOwner"
       | "memoryRunRecorder"
       | "loadRuntime"
+      | "loadReadBindings"
       | "approval"
       | "sendQuestion"
     >

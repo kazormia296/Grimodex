@@ -8,6 +8,7 @@ import { beginTimelapseGenesisBarrier } from "@/features/timelapse/genesisBarrie
 import type { AiTreePlan } from "@/features/tree/aiScaffold/types";
 import { executeTool } from "./toolExecutors";
 import { PROTECTED_TOOLS } from "./toolWriteAuthorization";
+import { nullInputCases } from "@/../electron/shared/agentWriteNullInput.testSupport";
 
 const m = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -459,6 +460,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+
+it.each(nullInputCases)(
+  "$tool の $field の null の扱い（$input）",
+  async ({ tool, input, legacy }) => {
+    dispatch(tool, async () => {});
+    const result = await executeTool(tool, "call", input, grant, context());
+    expect(result.error ?? null).toBe(legacy);
+    expect(sent).toHaveBeenCalledTimes(legacy === null ? 1 : 0);
+  },
+);
 
 it("書込み台帳と入力が過不足なく一致する", () => {
   expect(Object.keys(fixtures).sort()).toEqual(

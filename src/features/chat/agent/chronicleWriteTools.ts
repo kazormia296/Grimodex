@@ -4,7 +4,10 @@ import {
   readEventDetailFirstText,
 } from "@/../electron/shared/agentEventReads";
 import { deleteAuthorityRefusalText } from "@/../electron/shared/agentDeleteRefusalText";
-import { agentWriteInputError } from "@/../electron/shared/agentWriteNormalization";
+import {
+  agentWriteInputError,
+  eventCreateNullError,
+} from "@/../electron/shared/agentWriteNormalization";
 import i18next from "@/lib/i18n";
 import { countTokens } from "../contextBuilder";
 import {
@@ -177,7 +180,9 @@ export async function createEventTool(
   if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
     return fail("create_event", UNSUPPORTED_EVENT_SECRET_ERROR);
   }
-  const inputError = agentWriteInputError("create_event", params);
+  const inputError =
+    agentWriteInputError("create_event", params) ??
+    eventCreateNullError(params);
   if (inputError) return fail("create_event", inputError);
   const title = str(params["title"]);
   const precision =

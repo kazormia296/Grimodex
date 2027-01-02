@@ -1,4 +1,8 @@
 import { expect, it, vi } from "vitest";
+import { nullInputCases } from "../shared/agentWriteNullInput.testSupport.js";
+import { createMastraWriteToolDefinitions } from "../shared/mastraWriteToolDefinitions.js";
+import type { MastraAgentWriteToolName } from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import {
   agentEventCreateInput,
   fixture,
@@ -112,5 +116,68 @@ it.each([
     ).toBe(true);
     expect(h.bindWriteCapability).not.toHaveBeenCalled();
     expect(h.writer).not.toHaveBeenCalled();
+  },
+);
+
+it("null の表は、対象の道具の省ける欄を全部含む", () => {
+  const tools = new Set(nullInputCases.map(({ tool }) => tool));
+  const optional = createMastraWriteToolDefinitions()
+    .filter(({ name }) => tools.has(name))
+    .flatMap(({ name, inputSchema }) => {
+      const { properties, required = [] } = inputSchema as {
+        properties: object;
+        required?: string[];
+      };
+      return Object.keys(properties)
+        .filter((field) => !required.includes(field))
+        .map((field) => `${name}.${field}`);
+    });
+  expect(
+    [
+      ...new Set(nullInputCases.map(({ tool, field }) => `${tool}.${field}`)),
+    ].sort(),
+  ).toEqual(optional.sort());
+});
+
+it.each(nullInputCases)(
+  "$tool の $field の null の扱い（$input）",
+  async ({ tool, input, mastra }) => {
+    const h = fixture(
+      [{ id: "null", name: tool as MastraAgentWriteToolName, input }],
+      "",
+      {
+        loadReadBindings: async () =>
+          ({
+            canResolveCodexEntries: async () => true,
+            canResolveForeshadow: async () => true,
+          }) as never,
+        sendQuestion: (_, question) => {
+          queueMicrotask(
+            () => void h.owner.answer(h.context, screenAnswer(question)),
+          );
+          return true;
+        },
+      },
+    );
+    const { dbExecute } = h.backend;
+    Object.assign(h.backend, {
+      agentCodexCreate: h.writer,
+      agentCodexUpdate: h.writer,
+      agentEventUpdate: h.writer,
+      agentForeshadowUpdate: h.writer,
+      agentSnippetCreate: h.writer,
+      eventGetVersion: async () => "1",
+      dbExecute: async (...args: Parameters<typeof dbExecute>) =>
+        args[0].startsWith("SELECT version FROM codex_entries")
+          ? JSON.stringify({ rows: [{ version: 1 }] })
+          : dbExecute(...args),
+    });
+    const { toolCallRecords } = await h.run();
+    expect(h.writer).toHaveBeenCalledTimes(mastra === null ? 1 : 0);
+    expect(toolCallRecords).toMatchObject([
+      mastra === null
+        ? { undoId: records[0]!.undoId }
+        : { resultSummary: mastra },
+    ]);
   },
 );

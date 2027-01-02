@@ -59,6 +59,20 @@ export function eventUpdateNullError(
   return null;
 }
 
+const EVENT_PRECISION_ERROR = `precision must be one of: ${EVENT_PRECISION_VALUES.join(", ")}`;
+
+/**
+ * 従来の loop の、出来事の作成の null の検査。粒度と確度の null は書込みの欄に写らず、
+ * 許可の照合に合わないので断る。
+ */
+export function eventCreateNullError(
+  input: Record<string, unknown>,
+): string | null {
+  if (input.startGranularity === null || input.endGranularity === null)
+    return CHRONICLE_EVENT_DATE_REQUIRED;
+  return input.precision === null ? EVENT_PRECISION_ERROR : null;
+}
+
 const LOAD_BEARING_VALUES = ["critical", "supporting", "optional"];
 const EVENT_LINK_FIELDS = [
   "primaryCodexId",
@@ -106,9 +120,14 @@ export function agentWriteInputError(
       if (isBlank("title")) return "title is required";
       const idError = blankError(...EVENT_LINK_FIELDS);
       if (idError) return idError;
+      // 作成で省ける欄の null は、省略と同じに扱う。
+      const units = {
+        startGranularity: input.startGranularity ?? undefined,
+        endGranularity: input.endGranularity ?? undefined,
+      };
       if (
-        !validEventCreateDates(input) ||
-        [input.startGranularity, input.endGranularity].some(
+        !validEventCreateDates({ ...input, ...units }) ||
+        Object.values(units).some(
           (unit) =>
             unit !== undefined && !isOneOf(EVENT_GRANULARITY_VALUES, unit),
         )
@@ -144,10 +163,10 @@ export function agentWriteInputError(
       return null;
   }
   if (
-    input.precision !== undefined &&
+    input.precision != null &&
     !isOneOf(EVENT_PRECISION_VALUES, input.precision)
   )
-    return `precision must be one of: ${EVENT_PRECISION_VALUES.join(", ")}`;
+    return EVENT_PRECISION_ERROR;
   return input.kind == null || isOneOf(EVENT_KIND_VALUES, input.kind)
     ? null
     : `kind must be one of: ${EVENT_KIND_VALUES.join(", ")}`;
@@ -196,7 +215,9 @@ export function normalizeMastraAgentWriteInput(
           if (Array.isArray(ids))
             payload[field] = ids.map((id) => String(id).trim()).filter(Boolean);
         }
-        payload.precision ??= defaultEventCreatePrecision(payload);
+        // null は許可の照合に合うよう、そのまま渡す。Native が省略と同じに扱う。
+        if (payload.precision === undefined)
+          payload.precision = defaultEventCreatePrecision(payload);
       }
       if (payload.detail !== undefined && payload.detail !== null) {
         if (typeof payload.detail !== "string")

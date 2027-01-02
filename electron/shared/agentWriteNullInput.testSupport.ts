@@ -1,0 +1,160 @@
+import { CHRONICLE_EVENT_DATE_REQUIRED } from "./chronicleEventDate.js";
+
+const DATE = CHRONICLE_EVENT_DATE_REQUIRED;
+const PRECISION = "precision must be one of: exact, approx, unknown";
+const GRANT = "MASTRA_AGENT_WRITE_CAPABILITY_INVALID";
+const expected = (field: string, type = "string") =>
+  `invalid args \`${field}\` for command \`agent_event_update\`: expected a ${type}`;
+
+const dated = {
+  title: "A",
+  startTime: 1,
+  startGranularity: "day",
+  endTime: 2,
+  endGranularity: "day",
+};
+const timed = {
+  title: "A",
+  startTime: 1,
+  startMinute: 1,
+  startGranularity: "time",
+  endTime: 2,
+  endMinute: 1,
+  endGranularity: "time",
+};
+
+/** 道具、ほかの欄、null にする欄 → [Mastra の回, 従来の loop]。null は書込みへ進む。 */
+const table: [
+  tool: string,
+  base: Record<string, unknown>,
+  fields: Record<string, [mastra: string | null, legacy: string | null]>,
+][] = [
+  [
+    "create_codex_entry",
+    { type: "character", name: "A" },
+    {
+      summary: [null, null],
+      content: [null, null],
+      aliases: [GRANT, null],
+      parentId: [null, null],
+    },
+  ],
+  [
+    "update_codex_entry",
+    { id: "c", name: "B", summary: "S" },
+    {
+      name: [null, null],
+      summary: [null, null],
+      content: [null, null],
+      aliases: [GRANT, null],
+    },
+  ],
+  [
+    "create_foreshadow",
+    { title: "A" },
+    { intent: [null, null], notes: [null, null], loadBearing: [null, null] },
+  ],
+  [
+    "update_foreshadow",
+    { id: "h", baseVersion: 2, title: "B", notes: "N" },
+    {
+      title: [null, null],
+      intent: [null, null],
+      notes: [null, null],
+      loadBearing: [
+        null,
+        "loadBearing must be one of critical|supporting|optional, got 'null'",
+      ],
+      payoffConfirmed: [null, null],
+      abandoned: [null, null],
+    },
+  ],
+  [
+    "create_snippet",
+    { title: "A" },
+    { content: [null, null], sceneId: [null, null] },
+  ],
+  [
+    "create_event",
+    { title: "A" },
+    {
+      note: [null, null],
+      kind: [null, null],
+      primaryCodexId: [null, null],
+      locationCodexId: [null, null],
+      startTime: [null, null],
+      endTime: [null, null],
+      startMinute: [null, null],
+      endMinute: [null, null],
+      startGranularity: [null, DATE],
+      endGranularity: [null, DATE],
+      precision: [null, PRECISION],
+      revealSceneId: [null, null],
+      participantCodexIds: [null, null],
+      sceneIds: [null, null],
+    },
+  ],
+  [
+    "create_event",
+    dated,
+    {
+      startTime: [DATE, DATE],
+      endTime: [DATE, DATE],
+      startMinute: [null, null],
+      endMinute: [null, null],
+      startGranularity: [null, DATE],
+      endGranularity: [null, DATE],
+      precision: [null, PRECISION],
+    },
+  ],
+  [
+    "create_event",
+    timed,
+    {
+      startTime: [DATE, DATE],
+      endTime: [DATE, DATE],
+      startMinute: [DATE, DATE],
+      endMinute: [DATE, DATE],
+      startGranularity: [null, DATE],
+      endGranularity: [null, DATE],
+      precision: [null, PRECISION],
+    },
+  ],
+  [
+    "update_event",
+    { eventId: "e", title: "B", note: "N" },
+    {
+      ...Object.fromEntries(
+        [
+          "title",
+          "note",
+          "kind",
+          "primaryCodexId",
+          "locationCodexId",
+          "startGranularity",
+          "endGranularity",
+          "precision",
+          "revealSceneId",
+        ].map((field) => [field, [expected(field), expected(field)]]),
+      ),
+      ...Object.fromEntries(
+        ["endTime", "startMinute", "endMinute"].map((field) => [
+          field,
+          [expected(field, "number"), expected(field, "number")],
+        ]),
+      ),
+      startTime: [DATE, DATE],
+    },
+  ],
+];
+
+/** 書込みの道具の、省ける欄の null の扱い。両方の経路の試験が同じ表を使う。 */
+export const nullInputCases = table.flatMap(([tool, base, fields]) =>
+  Object.entries(fields).map(([field, [mastra, legacy]]) => ({
+    tool,
+    field,
+    input: { ...base, [field]: null },
+    mastra,
+    legacy,
+  })),
+);

@@ -115,6 +115,15 @@ describe("agentWriteInputError", () => {
     ["update_foreshadow", { id: "h", baseVersion: 1, notes: "" }],
     ["create_event", { ...event, primaryCodexId: null, kind: "birth" }],
     ["create_event", { title: "日付なし" }],
+    [
+      "create_event",
+      {
+        title: "日付なし",
+        startGranularity: null,
+        endGranularity: null,
+        precision: null,
+      },
+    ],
     // 更新の空文字は、結び付けを外す指定。
     [
       "update_event",
