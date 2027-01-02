@@ -1,6 +1,11 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { AGENT_RUN_FIXED_TEXT_LOCALES } from "../shared/agentRunFixedTextLocales.js";
 import { DEFAULT_AUTHOR_MEMORY_SETTINGS } from "../shared/authorMemorySettings.js";
+import {
+  HOLD_EVENT_STICKIES,
+  MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
+  type MastraAgentTurnQuestionPayload,
+} from "../shared/mastraAgentTurnWire.js";
 import { ContextWindowExceededError } from "../shared/turnPayloadFinalizer.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { AGENT_APPROVAL_WAIT_TIMEOUT_MS } from "./agentApprovalExchange.js";
@@ -9,6 +14,7 @@ import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import type { NativeMemoryBackend } from "./mastra/napiMemoryBackend.js";
 import { forgetMastraRun } from "./mastraRunRegistry.js";
 import { approvalFixture, scaffold } from "./mastraApproval.testSupport.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import type { MastraTurnOwnerOptions } from "./mastraTurnOwner.js";
 import { fixture, projectId } from "./mastraTurnOwner.stopWrite.testSupport.js";
 
@@ -508,6 +514,98 @@ it.each(["opened", "loop", "returned", "native"])(
     if (when !== "native") h.notIssued();
   },
 );
+
+/** 付箋の控えを、試験が自分で答える回。 */
+function setupHold(deliver: () => boolean = () => true) {
+  const asked = deferred<MastraAgentTurnQuestionPayload>();
+  const sendQuestion = vi.fn(
+    (_sender: number, question: MastraAgentTurnQuestionPayload) => {
+      asked.resolve(question);
+      return deliver();
+    },
+  );
+  const h = setup([remove], { options: { sendQuestion } });
+  const reply = async (error?: string) =>
+    h.owner.answer(h.context, screenAnswer(await asked.promise, error));
+  // 承認の後なので許可は出ている。使っていない事と、削除を始めていない事を見る。
+  const notStarted = () => {
+    expect(h.bindWriteCapability).not.toHaveBeenCalled();
+    expect(h.writer).not.toHaveBeenCalled();
+  };
+  return { h, asked: asked.promise, sendQuestion, reply, notStarted };
+}
+
+it("切り出した削除も、承認の後に画面が付箋を控えてから始める", async () => {
+  const { h, asked, sendQuestion, reply, notStarted } = setupHold();
+  const turn = h.start();
+  await h.opened();
+  await h.loopEnd;
+  await tick();
+  expect(sendQuestion).not.toHaveBeenCalled();
+  expect(h.answer()).toBe("accepted");
+  expect(await asked).toMatchObject({
+    toolName: HOLD_EVENT_STICKIES,
+    toolCallId: remove.id,
+    args: { eventId: "e1" },
+  });
+  await tick();
+  notStarted();
+  expect(h.outcomes()).toEqual(["pending_approval"]);
+  expect(await reply()).toMatchObject({ status: "accepted" });
+  await expect(turn).resolves.toMatchObject({
+    loopResult: { stoppedReason: "completed", toolCallRecords: [written] },
+  });
+  expect(sendQuestion).toHaveBeenCalledOnce();
+  expect(h.writer).toHaveBeenCalledOnce();
+  expect(h.outcomes()).toEqual(["pending_approval", "confirmed"]);
+});
+
+it.each(["失敗の返事", "画面に届かない", "期限切れ", "停止"])(
+  "切り出した削除は、付箋を控えられなければ始めず、失敗として閉じる: %s",
+  async (why) => {
+    const { h, asked, reply, notStarted } = setupHold(
+      () => why !== "画面に届かない",
+    );
+    const turn = h.start();
+    await h.opened();
+    await h.loopEnd;
+    if (why === "期限切れ")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    expect(h.answer()).toBe("accepted");
+    await asked;
+    if (why === "失敗の返事") await reply("not kept");
+    // 画面が返事をしなくても、期限で自分から閉じる。
+    if (why === "期限切れ")
+      await vi.advanceTimersByTimeAsync(MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS);
+    if (why === "停止") {
+      expect(h.stop()).toBe(true);
+      expect(await reply()).toMatchObject({ status: "refused" });
+    }
+    await expect(turn).resolves.toMatchObject({
+      loopResult: {
+        stoppedReason: why === "停止" ? "aborted" : "completed",
+        toolCallRecords: [
+          { resultSummary: AGENT_RUN_FIXED_TEXT_LOCALES.ja.notExecuted },
+        ],
+      },
+    });
+    if (why === "期限切れ")
+      expect(await reply()).toMatchObject({ status: "refused" });
+    expect(h.outcomes()).toEqual(["pending_approval", "failed"]);
+    notStarted();
+  },
+);
+
+it("切り出した関係の削除では、付箋の控えを頼まない", async () => {
+  const sendQuestion = vi.fn(() => true);
+  const h = setup([relation], { options: { sendQuestion } });
+  const turn = h.start();
+  await h.opened();
+  h.answer();
+  await turn;
+  expect(h.writer).toHaveBeenCalledOnce();
+  expect(sendQuestion).not.toHaveBeenCalled();
+});
 
 it.each(["failure", "overflow"])(
   "%s で未回答を閉じ、開始した分は結果を待つ",
