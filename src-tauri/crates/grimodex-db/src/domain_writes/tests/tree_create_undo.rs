@@ -94,8 +94,19 @@ fn assert_deleted(db: &Database, payload: TreeNodeDeletePayload) -> Value {
         })
         .unwrap();
     assert_eq!(remaining, 0);
-    assert_eq!(tree_node_delete(db, payload).unwrap(), deleted);
+    // 再送は保存された応答を返す。取り消しの行（restoreRows）は保存しないので、再送には無い。
+    let replayed = tree_node_delete(db, payload).unwrap();
+    assert!(replayed.get("restoreRows").is_none());
+    assert_eq!(replayed, without_restore_rows(deleted.clone()));
     deleted
+}
+
+/// 保存された応答には無い、削除の取引が読んだ行（restoreRows）を外す。
+fn without_restore_rows(mut response: Value) -> Value {
+    if let Some(object) = response.as_object_mut() {
+        object.remove("restoreRows");
+    }
+    response
 }
 
 fn assert_refused_unchanged(db: &Database, payload: TreeNodeDeletePayload, reason: &str) {
@@ -456,7 +467,10 @@ fn tree_create_undo_refuses_body_added_after_redo() {
     create.undo_journal_id = undo.undo_journal_id.clone();
     let redone = tree_node_create(&db, create).unwrap();
     save_body(&db, "redone", redone["version"].as_i64().unwrap(), BODY);
-    assert_eq!(tree_node_delete(&db, undo.clone()).unwrap(), deleted);
+    assert_eq!(
+        tree_node_delete(&db, undo.clone()).unwrap(),
+        without_restore_rows(deleted.clone())
+    );
 
     undo.request_id = "second-undo".into();
     undo.event_uid = "second-undo-event".into();

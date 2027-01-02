@@ -4,6 +4,7 @@ import i18next from "@/lib/i18n";
 import { debugLog } from "@/lib/debugLog";
 import {
   deleteTreeSubtree,
+  findDeleteReadFailure,
   withExternalTreeRefresh,
   type DeleteTreeSubtreePorts,
 } from "./deleteTreeSubtree";
@@ -141,11 +142,9 @@ describe("deleteTreeSubtree", () => {
     ]);
     const moved = { ...node("group", null, "folder"), sortOrder: "Zz" };
     tree.loadMovedNodes = vi.fn().mockResolvedValue([moved]);
-    vi.mocked(tree.deletePersisted).mockResolvedValue([
-      "folder",
-      "archived",
-      "scene",
-    ]);
+    vi.mocked(tree.deletePersisted).mockResolvedValue({
+      deletedIds: ["folder", "archived", "scene"],
+    });
     await deleteTreeSubtree("folder", tree);
     const kept = [moved, node("kept", "group")];
     expect(tree.current).toEqual(kept);
@@ -162,7 +161,9 @@ describe("deleteTreeSubtree", () => {
       node("scene", "folder"),
     ]);
     tree.loadMovedNodes = vi.fn().mockResolvedValue([]);
-    vi.mocked(tree.deletePersisted).mockResolvedValue(["folder"]);
+    vi.mocked(tree.deletePersisted).mockResolvedValue({
+      deletedIds: ["folder"],
+    });
     await deleteTreeSubtree("folder", tree);
     expect(tree.current).toEqual([]);
     expect(tree.captureTrash).not.toHaveBeenCalled();
@@ -347,6 +348,16 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
       sourceUri: null,
       sourceMtime: null,
       restoreState: { intent: content },
+    };
+  }
+  /** 取引が読んだ行の形。題・あらすじ・狙い（狙いはあらすじと同じ文）を持つ。 */
+  function rowWith(content: string, synopsis: string): TreeNodeRestoreSnapshot {
+    return {
+      ...snapshot(content),
+      title: "scene",
+      synopsis,
+      status: null,
+      restoreState: { intent: synopsis },
     };
   }
 
@@ -541,6 +552,64 @@ describe("deleteTreeSubtree restore snapshots (DR-UND-1)", () => {
       "scene: x",
     );
     warn.mockRestore();
+  });
+
+  it("削除の取引が読んだ行を、取り消しとゴミ箱の控えの正本にする", async () => {
+    const testPorts = ports([{ ...node("scene", null), synopsis: "先" }]);
+    testPorts.loadRestoreSnapshot = async () => ({
+      ...snapshot("本文"),
+      title: "scene",
+      synopsis: "先",
+      status: null,
+    });
+    // 読んだ後、削除の前に保存された値は、取引の行にだけ入っている。
+    vi.mocked(testPorts.deletePersisted).mockResolvedValue({
+      deletedIds: ["scene"],
+      rows: new Map([["scene", rowWith("後の本文", "後")]]),
+    });
+
+    await deleteTreeSubtree("scene", testPorts);
+    await testPorts.history[0]!.undo();
+
+    expect(testPorts.captureTrash).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: "後の本文",
+        node: expect.objectContaining({ synopsis: "後", intent: "後" }),
+      }),
+    );
+    expect(testPorts.restorePersisted).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "scene", synopsis: "後" }),
+      "後の本文",
+      expect.objectContaining({ restoreState: { intent: "後" } }),
+    );
+    expect(testPorts.current).toEqual([
+      expect.objectContaining({ id: "scene", synopsis: "後" }),
+    ]);
+  });
+
+  it("やり直しの削除が読んだ行で、次の取り消しを入れ直す", async () => {
+    const testPorts = ports([{ ...node("scene", null), synopsis: "一" }]);
+    testPorts.loadRestoreSnapshot = async () => rowWith("一本文", "一");
+    vi.mocked(testPorts.deletePersisted)
+      .mockResolvedValueOnce({
+        deletedIds: ["scene"],
+        rows: new Map([["scene", rowWith("二本文", "二")]]),
+      })
+      .mockResolvedValueOnce({
+        deletedIds: ["scene"],
+        rows: new Map([["scene", rowWith("三本文", "三")]]),
+      });
+
+    await deleteTreeSubtree("scene", testPorts);
+    await testPorts.history[0]!.undo();
+    await testPorts.history[0]!.redo();
+    await testPorts.history[0]!.undo();
+
+    expect(testPorts.restorePersisted).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "scene", synopsis: "三" }),
+      "三本文",
+      expect.anything(),
+    );
   });
 
   it.each([
@@ -1051,5 +1120,32 @@ describe("deleteTreeSubtree: a folder with a subtree (DR-UND-2)", () => {
     ]);
     expect(order[2]).toBe("restore:folder");
     expect(testPorts.captureTrash).not.toHaveBeenCalled();
+  });
+});
+
+describe("findDeleteReadFailure (まとめての削除の前)", () => {
+  it("メモの行が読めなければ、本文が読めていても失敗を返す", async () => {
+    const error = new Error("row");
+    const readable: TreeNodeRestoreSnapshot = {
+      content: "本文",
+      sourceUri: null,
+      sourceMtime: null,
+      restoreState: {},
+    };
+    const result = await findDeleteReadFailure(
+      [node("a", null, "note"), node("b", null, "note")],
+      ["a", "b"],
+      {
+        checkRows: async () => {
+          throw new Error("batch");
+        },
+        loadRestoreSnapshot: async (id) => {
+          if (id === "b") throw error;
+          return readable;
+        },
+        loadSceneContent: async () => "本文",
+      },
+    );
+    expect(result).toEqual({ error });
   });
 });

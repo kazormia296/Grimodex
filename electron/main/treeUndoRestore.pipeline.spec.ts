@@ -660,6 +660,7 @@ interface TreeApiShape {
     nodeId: string,
   ): Promise<TreeNodeRestoreSnapshotShape | null>;
   historyWriteContext(origin: "undo" | "redo", receipt: unknown): unknown;
+  takeDeletedRowSnapshots(receipt: unknown): Map<string, unknown>;
 }
 async function treeApi(): Promise<TreeApiShape> {
   return await renderer("@/features/tree/api");
@@ -2727,12 +2728,17 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     const { w } = await prepare();
     const id = "trash-unreadable-scene";
     await sceneWithBeats(w, id, "[]");
-    const read = vi.spyOn(await treeApi(), "loadTreeNodeRestoreSnapshot");
+    const api = await treeApi();
+    const read = vi.spyOn(api, "loadTreeNodeRestoreSnapshot");
+    const taken = vi.spyOn(api, "takeDeletedRowSnapshots");
     try {
       read.mockRejectedValueOnce(new Error("read"));
+      // 削除の取引の行も得られない（行が読めないとは、どちらの読みでも行が無いこと）。
+      taken.mockReturnValueOnce(new Map());
       await deleteInTree(w, id);
     } finally {
       read.mockRestore();
+      taken.mockRestore();
     }
     const { newId, brokenLinks } = await restoreFromTrash(w.projectId, id);
     expect(brokenLinks).toEqual(["chronicle", "aliases"]);
@@ -2749,12 +2755,17 @@ describe("ゴミ箱から付箋と未配置ビートを復元する", () => {
     const history = await deleteInTree(w, scene);
     await history.undo();
     expect((await row(w, scene)).intent).toBe("狙い");
-    const read = vi.spyOn(await treeApi(), "loadTreeNodeRestoreSnapshot");
+    const api = await treeApi();
+    const read = vi.spyOn(api, "loadTreeNodeRestoreSnapshot");
+    const taken = vi.spyOn(api, "takeDeletedRowSnapshots");
     try {
       read.mockResolvedValueOnce(null);
+      // やり直しの削除の取引の行も得られない。前回の控えが残る。
+      taken.mockReturnValueOnce(new Map());
       await history.redo();
     } finally {
       read.mockRestore();
+      taken.mockRestore();
     }
     expect(await row(w, scene)).toEqual({});
     const { newId, brokenLinks } = await restoreFromTrash(w.projectId, scene);

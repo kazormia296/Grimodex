@@ -53,6 +53,13 @@ type TreeMovedFields = Pick<
   "id" | "parentId" | "sortOrder" | "updatedAt" | "version"
 >;
 
+/** What a persisted delete reports back. */
+export interface PersistedDelete {
+  deletedIds?: readonly string[];
+  /** Each removed node's row as the delete's own transaction read it. */
+  rows?: ReadonlyMap<string, TreeNodeRestoreSnapshot>;
+}
+
 export interface DeleteTreeSubtreePorts {
   /** 見つからない場面の一覧から、確認後に読み直した行。 */
   archivedScene?: TreeNodeData;
@@ -67,7 +74,7 @@ export interface DeleteTreeSubtreePorts {
    * Optional: without it an Undo restores the create fields only.
    */
   loadRestoreSnapshot?(id: string): Promise<TreeNodeRestoreSnapshot | null>;
-  deletePersisted(id: string): Promise<readonly string[] | void>;
+  deletePersisted(id: string): Promise<PersistedDelete | void>;
   loadMovedNodes?(ids: readonly string[]): Promise<readonly TreeMovedFields[]>;
   flushPendingAutoSaves(id: string): Promise<void>;
   hasPendingOrFailedAutoSave(id: string): boolean;
@@ -367,6 +374,24 @@ export async function deleteTreeSubtree(
   }
 }
 
+/**
+ * The node as the Undo and the Trash create it: its title, synopsis, status and
+ * intent are the values read at the delete, not the store's copy, which may be older.
+ */
+function withRowFields(
+  node: TreeNodeData,
+  snapshot: TreeNodeRestoreSnapshot | undefined,
+): TreeNodeData {
+  if (!snapshot || snapshot.title === undefined) return node;
+  return {
+    ...node,
+    title: snapshot.title,
+    synopsis: snapshot.synopsis ?? null,
+    status: snapshot.status ?? null,
+    intent: snapshot.restoreState.intent ?? null,
+  };
+}
+
 /** 削除できたら true。永続化に失敗したら false（画面の状態は変えない）。 */
 async function deleteTreeSubtreeWithAuthority(
   id: string,
@@ -432,6 +457,19 @@ async function deleteTreeSubtreeWithAuthority(
     return bodyFailure;
   }
 
+  // The row that the delete read inside its own transaction replaces the read
+  // above, so a save made between the two reads is kept by the Undo and the Trash.
+  function adoptDeletedRows(
+    rows: ReadonlyMap<string, TreeNodeRestoreSnapshot> | undefined,
+    removed: ReadonlySet<string>,
+  ): void {
+    for (const [nodeId, snapshot] of rows ?? []) {
+      if (!removed.has(nodeId)) continue;
+      restoreSnapshots[nodeId] = snapshot;
+      contentSnapshots[nodeId] = snapshot.content;
+      unreadableSnapshots.delete(nodeId);
+    }
+  }
   const bodyFailure = trackHistory
     ? await captureSnapshots(candidates, false)
     : null;
@@ -443,17 +481,20 @@ async function deleteTreeSubtreeWithAuthority(
   // 削除の直前の並び。Undo が並び値を付け直す時に、元の位置を決める。
   let orderBefore: readonly TreeNodeData[] = nodes;
 
-  let deletedIds;
+  let persisted: PersistedDelete | void;
   try {
-    deletedIds = await ports.deletePersisted(id);
+    persisted = await ports.deletePersisted(id);
   } catch (error) {
     ports.notifyDeleteFailure(error);
     return false;
   }
-  const successfullyDeleted = deletedIds ? new Set(deletedIds) : targetIds;
-  const deletedNodes = candidates.filter((node) =>
-    successfullyDeleted.has(node.id),
-  );
+  const successfullyDeleted = persisted?.deletedIds
+    ? new Set(persisted.deletedIds)
+    : targetIds;
+  if (trackHistory) adoptDeletedRows(persisted?.rows, successfullyDeleted);
+  const deletedNodes = candidates
+    .filter((node) => successfullyDeleted.has(node.id))
+    .map((node) => withRowFields(node, restoreSnapshots[node.id]));
   await reflectDeletion(ports, targetIds, successfullyDeleted);
   if (successfullyDeleted.size === 0) return true;
 
@@ -677,9 +718,9 @@ async function deleteTreeSubtreeWithAuthority(
           id,
         );
         await captureSnapshots(refreshed, true);
-        let redoneIds;
+        let redone: PersistedDelete | void;
         try {
-          redoneIds = await ports.deletePersisted(id);
+          redone = await ports.deletePersisted(id);
           orderBefore = current;
         } catch (error) {
           const message = rootCause(error);
@@ -693,20 +734,27 @@ async function deleteTreeSubtreeWithAuthority(
           throw error;
         }
         // やり直しの削除が確定したら、今回の受け取り ID で印付きの控えを積む。
-        const removed = redoneIds ? new Set(redoneIds) : currentIds;
+        const removed = redone?.deletedIds
+          ? new Set(redone.deletedIds)
+          : currentIds;
+        adoptDeletedRows(redone?.rows, removed);
         for (const node of refreshed) {
           if (!removed.has(node.id)) continue;
           const prior = trashCaptures.get(node.id);
           if (!prior) continue;
-          const capture = { ...prior, node, ...trashContent(node.id) };
+          const capture = {
+            ...prior,
+            node: withRowFields(node, restoreSnapshots[node.id]),
+            ...trashContent(node.id),
+          };
           trashCaptures.set(node.id, capture);
           if (unreadableSnapshots.has(node.id)) enqueueCapture(capture);
         }
         restoredIds.clear();
         restoredFields.clear();
-        undoNodes = (refreshed.length ? refreshed : undoNodes).filter((node) =>
-          removed.has(node.id),
-        );
+        undoNodes = (refreshed.length ? refreshed : undoNodes)
+          .filter((node) => removed.has(node.id))
+          .map((node) => withRowFields(node, restoreSnapshots[node.id]));
         await reflectDeletion(ports, currentIds, removed);
       } finally {
         navigationAuthority.release();

@@ -630,3 +630,37 @@ fn tree_create_redo_keeps_a_scene_scope_write_accepted() {
     .unwrap();
     save_scope(&db, "s", "second");
 }
+
+#[test]
+fn delete_response_carries_the_rows_read_in_its_transaction_but_not_the_stored_copy() {
+    let db = fixture();
+    create(&db, "f", "folder", "z1", None);
+    create(&db, "s", "scene", "z2", Some("f"));
+    let patch = serde_json::from_value(json!({ "synopsis": "後" })).unwrap();
+    tree_node_patch(
+        &db,
+        tree_patch_payload("s", patch, None, "2026-08-13T01:00:10Z"),
+    )
+    .unwrap();
+
+    let response = tree_node_delete(&db, tree_delete_payload("f")).unwrap();
+
+    let rows = response["restoreRows"].as_array().expect("restore rows");
+    let scene = rows
+        .iter()
+        .find(|row| row["id"] == "s")
+        .expect("the scene's row as the delete read it");
+    assert_eq!(scene["synopsis"], "後");
+    // 保存される応答（同じ要求の再送が返すもの）には、行を入れない。
+    let stored: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT tombstone_json FROM idempotency_requests WHERE request_id = ?1",
+                ["delete-f-request"],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(stored.contains("deletedIds"));
+    assert!(!stored.contains("restoreRows"));
+}

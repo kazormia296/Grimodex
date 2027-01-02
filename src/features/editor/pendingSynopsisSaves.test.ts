@@ -10,6 +10,7 @@ import {
   cancelPendingSynopsisSave,
   flushPendingSynopsisSaves,
   flushPendingSynopsisSavesForNode,
+  hasOpenHeldSynopsisForNode,
   hasOwnHeldSynopsis,
   hasPendingSynopsisSaveForNode,
   holdClosedSynopsisFailures,
@@ -1017,5 +1018,34 @@ describe("同じ持ち主の保留が複数ある時、打った順で一番新�
     expect(persistOld).toHaveBeenCalledTimes(1);
     // 甲1 は同じ欄・同じ持ち主の古い入力で、新しい甲2 を書いた時点で置き換わる。
     expect(hasOwnHeldSynopsis(key, owner, chosen)).toBe(false);
+  });
+});
+
+describe("開いている欄が保存できずに持つ入力（削除の前の確認で数える）", () => {
+  it("持ち主の欄が開いている間だけ数え、閉じた欄の分は数えない", async () => {
+    const key = "tree-synopsis\u0000s1";
+    let open = true;
+    schedulePendingSynopsisSave({
+      key,
+      owner: Symbol("F"),
+      value: "甲",
+      persist: vi.fn().mockRejectedValue(new Error("disk")),
+      isOpen: () => open,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    // 別の欄で打った「乙」が書けると、開いたままの欄の「甲」は、保存できずに持つ入力になる。
+    schedulePendingSynopsisSave({
+      key,
+      owner: Symbol("G"),
+      value: "乙",
+      persist: vi.fn().mockResolvedValue(undefined),
+      isOpen: () => true,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(hasOpenHeldSynopsisForNode("s1")).toBe(true);
+    expect(hasOpenHeldSynopsisForNode("s2")).toBe(false);
+    open = false;
+    expect(hasOpenHeldSynopsisForNode("s1")).toBe(false);
   });
 });
