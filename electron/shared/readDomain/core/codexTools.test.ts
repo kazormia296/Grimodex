@@ -246,7 +246,7 @@ const isVersionSelect = ({ sql }: Harness["sent"][number]) =>
 
 describe("list_codex_tags", () => {
   it.each([undefined, "char"])(
-    "counts only visible project entries and keeps zero-use tags (type=%s)",
+    "counts only visible project entries, keeps unused tags and drops tags used only by hidden entries (type=%s)",
     async (type) => {
       const h = harness({ scene: "s2" });
       h.sqlite.exec(`
@@ -261,7 +261,7 @@ describe("list_codex_tags", () => {
     `);
       const result = await listCodexTags(h.ctx, { type });
       // hide-later has a hidden Phase at s2: only that Phase's content is skipped (N1), so the entry is visible and counts.
-      // hid is hidden at base and b-pub is another project's: neither counts, and a tag used only by them stays at 0.
+      // hid is hidden at base and b-pub is another project's: neither counts, and a tag used only by hid is not listed.
       expect(result.content).toEqual([
         { id: "t-magic", name: "magic", usageCount: 2 },
         ...(type
@@ -269,14 +269,35 @@ describe("list_codex_tags", () => {
           : [{ id: "t-location", name: "location", usageCount: 1 }]),
         { id: "t-hidden", name: "hidden-only", usageCount: 1 },
         { id: "t-unused", name: "unused", usageCount: 0 },
-        { id: "t-hid-only", name: "hid-only", usageCount: 0 },
       ]);
+      expect(result.summary).toBe(`${type ? 3 : 4} tags`);
       expect(
         h.sent.filter(({ sql }) => sql.includes('from "codex_entries"')),
       ).toHaveLength(1);
       expect(
         h.sent.filter(({ sql }) => sql.includes('from "codex_entry_phases"')),
       ).toHaveLength(1);
+
+      const search = await searchCodexByTags(h.ctx, { tags: ["hid-only"] });
+      expect(search.content).toEqual([]);
+      expect(JSON.stringify(search)).not.toContain("hid-only");
+    },
+  );
+
+  it.each([
+    ["s1", []],
+    ["s3", [{ id: "t-released", name: "released", usageCount: 1 }]],
+  ])(
+    "lists a tag used only by an entry a Phase releases from that scene on (scene=%s)",
+    async (scene, expected) => {
+      const h = harness({ scene, tags: false });
+      h.sqlite.exec(`
+      insert into codex_tags values
+        ('t-released', 'p-a', 'released', null, null, '${T}');
+      insert into codex_entry_tags values ('rel', 't-released');
+    `);
+      const result = await listCodexTags(h.ctx, {});
+      expect(result.content).toEqual(expected);
     },
   );
 });
