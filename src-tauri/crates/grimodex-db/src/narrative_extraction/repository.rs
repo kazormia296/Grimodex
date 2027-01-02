@@ -9974,6 +9974,68 @@ mod unit_tests {
     }
 
     #[test]
+    fn invalid_sent_mentions_roll_back_task_completion_and_artifacts() {
+        let db = current_schema_full_db();
+        let run = "finish-mentions";
+        seed_ready_observation_candidate(&db, run, &test_existing_events_catalog("Existing event"));
+        let claimed = claim_task(
+            &db,
+            ClaimTaskPayload {
+                run_id: run.into(),
+                project_id: "project-1".into(),
+                lease_owner: "worker".into(),
+                lease_duration_secs: Some(300),
+                task_kinds: Some(vec!["chronicle.observe-events@1".into()]),
+            },
+        )
+        .expect("観測タスクを取得");
+        let task = &claimed["task"];
+        let after_claim = chronicle_run_task_ledger_state(&db, run);
+        let artifact = |kind: &str, payload: Value| ArtifactInput {
+            artifact_id: None,
+            artifact_kind: kind.into(),
+            payload_storage: None,
+            payload_digest: Some(canonical_json_digest(&payload).expect("成果物の指紋")),
+            payload_json: Some(payload),
+            payload_ref: None,
+        };
+        let finish = |sent| {
+            finish_task(
+                &db,
+                FinishTaskPayload {
+                    run_id: run.into(),
+                    project_id: "project-1".into(),
+                    task_id: task["taskId"].as_str().expect("タスク ID").into(),
+                    attempt_id: task["attemptId"].as_str().expect("試行 ID").into(),
+                    lease_owner: "worker".into(),
+                    output_json: Some(json!({"observationCount": 0})),
+                    artifacts: vec![
+                        artifact(
+                            CHRONICLE_RAW_OBSERVATIONS_ARTIFACT_KIND,
+                            json!({"observations": []}),
+                        ),
+                        artifact(SENT_MENTIONS, sent),
+                    ],
+                    chronicle_stage_bundle: None,
+                    chronicle_stage_receipts: vec![],
+                    historical_scope_authority_basis: None,
+                    chronicle_plan_proposal_set: None,
+                },
+            )
+        };
+
+        let error = finish(json!({"mentions": [], "reason": "unexpected"}))
+            .expect_err("余分な欄のある言及記録を拒否");
+        assert!(error.to_string().contains("invalid sent mentions"));
+        assert_eq!(
+            chronicle_run_task_ledger_state(&db, run),
+            after_claim,
+            "タスクを完了せず、言及記録も観測結果も残さない"
+        );
+        finish(json!({"mentions": []})).expect("余分な欄を除けば同じ試行で完了できる");
+    }
+
+    #[test]
     fn sent_mentions_are_optional_private_and_bound_to_one_completed_attempt() {
         let db = current_schema_full_db();
         let run = "resume-mentions";
