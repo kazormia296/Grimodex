@@ -1,6 +1,10 @@
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { SummarizationPromptOptions } from "../ja/summarization";
 
+/** 長い返答の間を、要約を頼む側が省いた所に置く印。 */
+export const SUMMARIZATION_OMITTED_EN =
+  "(The reply is long, so the part that was here is left out of this summarization request. The text before and after is not continuous.)";
+
 export function buildSummarizationPromptEn(
   messages: ChatMessage[],
   opts?: SummarizationPromptOptions,

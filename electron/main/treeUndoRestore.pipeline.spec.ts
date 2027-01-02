@@ -247,6 +247,30 @@ interface RendererModules {
   "@/application/project/currentProjectAuthority": {
     publishCurrentProjectId: typeof publishCurrentProjectId;
   };
+  "@/application/project/ProjectLifecycleRegistry": {
+    createProjectLifecycleRegistry(participants: readonly never[]): unknown;
+  };
+  "@/application/project/projectLifecycle": {
+    registerProjectLifecycle(
+      registry: unknown,
+      resets: Record<
+        | "resetChatForProject"
+        | "resetPhaseStateForProject"
+        | "resetUnplacedBeatsForProject",
+        () => void
+      >,
+    ): void;
+  };
+  "@/application/project/projectRuntime": {
+    registerProjectRuntime(port: { applyMetadata: () => void }): void;
+  };
+  "@/features/project/projectStore": {
+    useProjectStore: {
+      getState(): {
+        createNewProject(input: { title: string }): Promise<unknown>;
+      };
+    };
+  };
   "@/features/tree/api": TreeApiShape;
   "@/features/settings/api": {
     setProjectSetting(
@@ -268,7 +292,11 @@ interface RendererModules {
     useTreeStore: {
       getState(): Record<
         TreeTextUpdate,
-        (id: string, text: string) => Promise<void>
+        (
+          id: string,
+          text: string,
+          options?: { expected: string | null },
+        ) => Promise<boolean | void>
       > & {
         reloadTreeOrThrow(projectId: string): Promise<void>;
         deleteNode(id: string): Promise<boolean>;
@@ -312,10 +340,22 @@ interface RendererModules {
       key: string;
       owner: symbol;
       value: string;
-      persist: (value: string) => Promise<void>;
+      persist: (
+        value: string,
+        options?: { expected: string | null },
+      ) => Promise<void>;
       isOpen?: () => boolean;
+      base?: string | null;
+      shown?: string;
     }): void;
+    unsavedSynopsisOf(key: string, current: string | null): string | undefined;
     flushPendingSynopsisSavesForNode(nodeId: string): Promise<void>;
+    hasPendingSynopsisSaveForNode(nodeId: string): boolean;
+    flushPendingSynopsisSaves(): Promise<void>;
+    _resetPendingSynopsisSavesForTests(): void;
+  };
+  "@/lib/quiescenceProviders": {
+    collectQuiescenceProviderRecovery(): unknown[];
   };
   "@/features/editor/editorSessionStore": {
     useEditorSessionStore: {
@@ -971,7 +1011,7 @@ describe("tree text history against the current Native row", () => {
         key: `typed\u0000${id}`,
         owner: Symbol("欄"),
         value: "B",
-        persist: (value) => tree[update](id, value),
+        persist: async (value) => void (await tree[update](id, value)),
       });
       expect(await tree.deleteNode(id)).toBe(true);
       expect(history().past).toHaveLength(2);
@@ -998,7 +1038,7 @@ describe("tree text history against the current Native row", () => {
         key: `typed\u0000${id}`,
         owner: Symbol("欄"),
         value: "B",
-        persist: (value) => tree[update](id, value),
+        persist: async (value) => void (await tree[update](id, value)),
       });
       await history().redo();
       expect(await read()).toMatchObject({ [field]: "B" });
@@ -1010,30 +1050,169 @@ describe("tree text history against the current Native row", () => {
     ["synopsis", "updateSynopsis", "tree-synopsis"],
     ["intent", "updateIntent", "custom-inline-synopsis"],
   ] as const)(
-    "%s：閉じた欄に残る失敗は、後から書いた値を削除の前に置き換えない",
-    async (field, update, key) => {
+    "%s：閉じた欄で保存できなかった入力は、取り消しとやり直しの後の値を書き換えない",
+    async (field, update, kind) => {
       const { id, history, tree, read } = await setup();
-      const { schedulePendingSynopsisSave, flushPendingSynopsisSavesForNode } =
-        await renderer("@/features/editor/pendingSynopsisSaves");
+      const saves = await renderer("@/features/editor/pendingSynopsisSaves");
+      const flush = saves.flushPendingSynopsisSaves;
       let offline = true;
-      schedulePendingSynopsisSave({
-        key: `${key}\u0000${id}`,
+      const typeAndClose = async (base: string) => {
+        offline = true;
+        saves.schedulePendingSynopsisSave({
+          key: `${kind}\u0000${id}`,
+          owner: Symbol("欄"),
+          value: "C",
+          persist: async (...args) => {
+            if (offline) throw new Error("offline");
+            await tree[update](id, ...args);
+          },
+          isOpen: () => false,
+          base,
+        });
+        await expect(flush()).rejects.toThrow("offline");
+        offline = false;
+      };
+      try {
+        await tree[update](id, "B");
+        await typeAndClose("B");
+        await history().undo();
+        await expect(flush()).rejects.toThrow();
+        expect(await read()).toMatchObject({ [field]: "A" });
+
+        saves._resetPendingSynopsisSavesForTests();
+        await typeAndClose("A");
+        await history().redo();
+        await expect(flush()).rejects.toThrow();
+        expect(await read()).toMatchObject({ [field]: "B" });
+
+        // 打つ前の値のままなら、後の書き終えで保存する。
+        saves._resetPendingSynopsisSavesForTests();
+        await typeAndClose("B");
+        await flush();
+        expect(await read()).toMatchObject({ [field]: "C" });
+      } finally {
+        saves._resetPendingSynopsisSavesForTests();
+      }
+    },
+  );
+
+  it("閉じた欄で保存できなかったあらすじを、次に開いた欄で打ち直して保存すれば、作品を新しく作れる", async () => {
+    const { id, tree, read } = await setup();
+    const { projectId } = await workspace();
+    const saves = await renderer("@/features/editor/pendingSynopsisSaves");
+    const { useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    // 作品の切り替えで読み直す画面は、この試験には無い。
+    const { createProjectLifecycleRegistry } = await renderer(
+      "@/application/project/ProjectLifecycleRegistry",
+    );
+    const { registerProjectLifecycle } = await renderer(
+      "@/application/project/projectLifecycle",
+    );
+    registerProjectLifecycle(createProjectLifecycleRegistry([]), {
+      resetChatForProject: () => {},
+      resetPhaseStateForProject: () => {},
+      resetUnplacedBeatsForProject: () => {},
+    });
+    const { registerProjectRuntime } = await renderer(
+      "@/application/project/projectRuntime",
+    );
+    registerProjectRuntime({ applyMetadata: () => {} });
+    const create = () =>
+      useProjectStore.getState().createNewProject({ title: "二つ目" });
+    const key = `tree-synopsis\u0000${id}`;
+    const type = (value: string, open: boolean, shown?: string) =>
+      saves.schedulePendingSynopsisSave({
+        key,
         owner: Symbol("欄"),
-        value: "古い入力",
-        persist: async (value) => {
-          if (offline) throw new Error("offline");
-          await tree[update](id, value);
+        value,
+        persist: async (...args) => {
+          if (!open) throw new Error("offline");
+          await tree.updateSynopsis(id, ...args);
         },
-        isOpen: () => false,
+        isOpen: () => open,
+        base: "A",
+        shown,
       });
-      await expect(flushPendingSynopsisSavesForNode(id)).rejects.toThrow(
-        "offline",
+    try {
+      type("B", false);
+      await expect(create()).rejects.toThrow("offline");
+      expect(await read()).toMatchObject({ synopsis: "A" });
+
+      const shown = saves.unsavedSynopsisOf(key, "A");
+      expect(shown).toBe("B");
+      type("B の続き", true, shown);
+      await create();
+      expect(await read()).toMatchObject({ synopsis: "B の続き" });
+    } finally {
+      saves._resetPendingSynopsisSavesForTests();
+      publishCurrentProjectId(projectId);
+    }
+  });
+
+  it.each([
+    ["synopsis", "新しい値を書く前", "updateSynopsis", "tree-synopsis"],
+    ["intent", "新しい値を書く前", "updateIntent", "custom-inline-synopsis"],
+    ["synopsis", "削除の前", "updateSynopsis", "tree-synopsis"],
+    ["intent", "削除の前", "updateIntent", "custom-inline-synopsis"],
+    ["synopsis", "削除の後", "updateSynopsis", "tree-synopsis"],
+    ["intent", "削除の後", "updateIntent", "custom-inline-synopsis"],
+  ] as const)(
+    "%s：%sに閉じた欄で保存できなかった入力は、場面へ自動では書かずに持つ",
+    async (field, when, update, kind) => {
+      const { id, history, tree, read } = await setup();
+      const saves = await renderer("@/features/editor/pendingSynopsisSaves");
+      const { collectQuiescenceProviderRecovery } = await renderer(
+        "@/lib/quiescenceProviders",
       );
-      offline = false;
-      await tree[update](id, "B");
-      expect(await tree.deleteNode(id)).toBe(true);
-      await history().undo();
-      expect(await read()).toMatchObject({ [field]: "B" });
+      const key = `${kind}\u0000${id}`;
+      let offline = when !== "削除の後";
+      const typeAndClose = async () => {
+        saves.schedulePendingSynopsisSave({
+          key,
+          owner: Symbol("欄"),
+          value: "古い入力",
+          // 製品の欄と同じに、行が無くて書けなかった時は失敗にする。
+          persist: async (value) => {
+            if (offline) throw new Error("offline");
+            if ((await tree[update](id, value)) === false)
+              throw new Error("no row");
+          },
+          isOpen: () => false,
+        });
+        await expect(
+          saves.flushPendingSynopsisSavesForNode(id),
+        ).rejects.toThrow();
+      };
+      try {
+        if (when !== "削除の後") await typeAndClose();
+        if (when === "新しい値を書く前") {
+          offline = false;
+          await tree[update](id, "B");
+        }
+        expect(await tree.deleteNode(id)).toBe(true);
+        expect(saves.hasPendingSynopsisSaveForNode(id)).toBe(false);
+        offline = false;
+        if (when === "削除の後") await typeAndClose();
+        await expect(saves.flushPendingSynopsisSaves()).rejects.toThrow();
+
+        await history().undo();
+        await expect(saves.flushPendingSynopsisSaves()).rejects.toThrow();
+        expect(await read()).toMatchObject({
+          [field]: when === "新しい値を書く前" ? "B" : "A",
+        });
+        expect(collectQuiescenceProviderRecovery()).toContainEqual({
+          kind: "inline-synopsis",
+          documentKey: key,
+          value: "古い入力",
+        });
+      } finally {
+        saves._resetPendingSynopsisSavesForTests();
+      }
     },
   );
 

@@ -111,7 +111,8 @@ import {
   flushPendingSynopsisSavesForNode,
   hasPendingSynopsisSaveForNode,
   hasUnsavedOpenSynopsisForNode,
-  supersedeClosedSynopsisFailures,
+  holdClosedSynopsisFailures,
+  settleAndHoldClosedSynopses,
 } from "@/features/editor/pendingSynopsisSaves";
 import { acquireExclusiveDocumentMutationLease } from "@/features/editor/document/documentSaveCoordinator";
 import { flushCreateUndoTrash } from "./flushCreateUndoTrash";
@@ -231,6 +232,11 @@ export type ChronicleDatePatch = Partial<
 /** Permit carried by a draft queued before lifecycle quiescence. */
 export interface TreeNodeMutationOptions {
   preexistingDraft?: boolean;
+}
+
+interface SynopsisWriteOptions extends TreeNodeMutationOptions {
+  /** 項目の今の値がこれと違えば、書かずに版の食い違いとして失敗する。 */
+  expected?: string | null;
 }
 
 const CHRONICLE_DATE_KEYS = [
@@ -845,12 +851,18 @@ interface TreeState {
     ids: readonly string[],
     options?: DeleteNodeOptions,
   ) => Promise<boolean>;
+  /** 行が無く、何も書けなかった時は false。 */
   updateSynopsis: (
     id: string,
     synopsis: string,
-    options?: TreeNodeMutationOptions,
-  ) => Promise<void>;
-  updateIntent: (id: string, intent: string) => Promise<void>;
+    options?: SynopsisWriteOptions,
+  ) => Promise<boolean | void>;
+  /** 行が無く、何も書けなかった時は false。 */
+  updateIntent: (
+    id: string,
+    intent: string,
+    options?: SynopsisWriteOptions,
+  ) => Promise<boolean | void>;
   setStatus: (id: string, status: SceneStatus) => Promise<void>;
   moveNode: (
     id: string | readonly string[],
@@ -1000,10 +1012,17 @@ export function nextSortOrder(
 function updateNodeWithMutationOptions(
   id: string,
   patch: Parameters<typeof api.updateNode>[1],
-  options?: TreeNodeMutationOptions,
+  options?: SynopsisWriteOptions,
 ): ReturnType<typeof api.updateNode> {
-  return options?.preexistingDraft === true
-    ? api.updateNode(id, patch, { preexistingDraft: true })
+  const field = "intent" in patch ? "intent" : "synopsis";
+  const writeOptions = {
+    ...(options?.preexistingDraft === true && { preexistingDraft: true }),
+    ...(options?.expected !== undefined && {
+      expectedFields: { [field]: options.expected },
+    }),
+  };
+  return Object.keys(writeOptions).length > 0
+    ? api.updateNode(id, patch, writeOptions)
     : api.updateNode(id, patch);
 }
 
@@ -1806,8 +1825,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             ? api.historyWriteContext("redo", forwardReceipt)
             : undefined,
         });
-        for (const deletedId of receipt?.deletedIds ?? [nodeId])
+        for (const deletedId of receipt?.deletedIds ?? [nodeId]) {
           void pauseClosedDraftsForEntity("tree", deletedId);
+          holdClosedSynopsisFailures(deletedId);
+        }
         if (!replaying) forwardReceipt = receipt;
         snapshots.clear();
         for (const scene of receipt?.sceneLinkSnapshots ?? [])
@@ -1832,6 +1853,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       restorePersisted: async (node, content, snapshot, plannedSortOrder) => {
         // 削除の間に打たれて閉じた分も、入れ直す本文へは書かせない。
         await pauseClosedDraftsForEntity("tree", node.id);
+        await settleAndHoldClosedSynopses(node.id);
         // The external-file link comes back only while no other node points at
         // the same file: a reconcile between the delete and the Undo makes a
         // node for a file that has none, and two Scenes on one file are refused
@@ -2012,7 +2034,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       { synopsis },
       options,
     );
-    if (persisted) supersedeClosedSynopsisFailures(id, "synopsis");
+    if (persisted) holdClosedSynopsisFailures(id, "synopsis", synopsis);
     const forwardReceipt = api.treeWriteReceipt(persisted);
     let synopsisAfterWrite =
       persisted?.synopsis === undefined ? synopsis : persisted.synopsis;
@@ -2082,12 +2104,17 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         },
       });
     }
+    return persisted !== undefined;
   },
 
-  async updateIntent(id, intent) {
+  async updateIntent(id, intent, options) {
     const oldIntent = get().nodes.find((n) => n.id === id)?.intent ?? null;
-    const persisted = await api.updateNode(id, { intent });
-    if (persisted) supersedeClosedSynopsisFailures(id, "intent");
+    const persisted = await updateNodeWithMutationOptions(
+      id,
+      { intent },
+      options,
+    );
+    if (persisted) holdClosedSynopsisFailures(id, "intent", intent);
     const forwardReceipt = api.treeWriteReceipt(persisted);
     let intentAfterWrite =
       persisted?.intent === undefined ? intent : persisted.intent;
@@ -2157,6 +2184,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         },
       });
     }
+    return persisted !== undefined;
   },
 
   async setStatus(id, status) {

@@ -1,4 +1,7 @@
-import { buildSummarizationPromptJa } from "./summarization";
+import {
+  buildSummarizationPromptJa,
+  SUMMARIZATION_OMITTED_JA,
+} from "./summarization";
 import {
   buildGenerateBeatsMessagesJa,
   buildGenerateSynopsisMessagesJa,
@@ -25,6 +28,7 @@ import { buildYomiEstimationPromptJa } from "./codexYomi";
 export const JA_LAZY_CATALOG = {
   summarization: {
     buildPrompt: buildSummarizationPromptJa,
+    omitted: SUMMARIZATION_OMITTED_JA,
   },
   beatGenerate: {
     buildGenerateBeatsMessages: buildGenerateBeatsMessagesJa,

@@ -7597,6 +7597,54 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     );
   });
 
+  describe("tree_node_create contextMode", () => {
+    const note = {
+      ...mutationIdentity("tree-note-mode"),
+      id: "note-1",
+      nodeType: "note",
+      title: "Note",
+      sortOrder: "a0",
+      content: "{}",
+    };
+    const create = async (payload: Record<string, unknown>) => {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "tree_node_create",
+        { payload },
+        { backend, shell: noShell },
+      );
+      return { ok: env.ok, calls };
+    };
+
+    it.each(["hidden", "suppress", "mentioned", "always"])(
+      "passes %s of a new note to the native writer unchanged",
+      async (contextMode) => {
+        const payload = { ...note, contextMode };
+        const { ok, calls } = await create(payload);
+        expect(ok).toBe(true);
+        expect(calls).toContainEqual({
+          method: "treeNodeCreate",
+          args: [payload],
+        });
+      },
+    );
+
+    it.each([
+      ["a scene", { nodeType: "scene", contextMode: "suppress" }],
+      ["a folder", { nodeType: "folder", contextMode: "suppress" }],
+      ["an unknown mode", { contextMode: "other" }],
+      ["an empty mode", { contextMode: "" }],
+      ["a null mode", { contextMode: null }],
+      ["an undefined mode", { contextMode: undefined }],
+      ["a mode that is not a string", { contextMode: ["suppress"] }],
+    ])("rejects %s before the native writer", async (_label, change) => {
+      expect(await create({ ...note, ...change })).toEqual({
+        ok: false,
+        calls: [],
+      });
+    });
+  });
+
   describe("tree_node_create restoreState (DR-UND-1)", () => {
     const undoIdentity = {
       ...mutationIdentity("tree-undo-create-1"),
@@ -7798,6 +7846,16 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       [
         "a non-object restoreState",
         { ...undoIdentity, ...node, restoreState: "x" },
+      ],
+      [
+        "a contextMode beside restoreState",
+        {
+          ...undoIdentity,
+          ...node,
+          nodeType: "note",
+          contextMode: "hidden",
+          restoreState,
+        },
       ],
       ["an array restoreState", { ...undoIdentity, ...node, restoreState: [] }],
       ["a null restoreState", { ...undoIdentity, ...node, restoreState: null }],

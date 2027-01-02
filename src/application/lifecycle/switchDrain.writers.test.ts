@@ -236,8 +236,9 @@ describe.each(["project-load", "workspace-open"] as const)("%s", (reason) => {
       key: ["tree-synopsis", node.id].join("\u0000"),
       owner: Symbol("inline-synopsis"),
       value: updated,
-      persist: (value) =>
-        useTreeStore.getState().updateSynopsis(node.id, value),
+      persist: async (value) => {
+        await useTreeStore.getState().updateSynopsis(node.id, value);
+      },
     });
     expect((await getNode(node.id))?.synopsis).toBe("Original synopsis");
 

@@ -922,6 +922,49 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     }
   });
 
+  it("取り込んだメモは、作成と AI への渡し方を 1 回で書き、書込みの途中で作品を切り替えても保つ", async () => {
+    const { projectId, rig, rows } = await workspace();
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { importMemoNote } = await renderer("@/features/import/importApi");
+    const destination = (
+      await renderer("@/features/import/importDestination")
+    ).captureImportDestination();
+    const start = rig.sent.length;
+    installRendererBridge(rig, async (cmd) => {
+      if (cmd === "tree_node_create") publishCurrentProjectId("memo-other");
+    });
+    try {
+      // 切り替わった事は誤りとして返るが、1 回の書込みは終わっている。
+      await expect(
+        importMemoNote(destination, "memo-mode", "本文"),
+      ).rejects.toThrow("mutation authority is not current");
+      expect(
+        rig.sent
+          .slice(start)
+          .filter(({ cmd }) => cmd.startsWith("tree_node_"))
+          .map(({ cmd, ok }) => [cmd, ok]),
+      ).toEqual([["tree_node_create", true]]);
+      const [note] = await rows(
+        "SELECT id, project_id, node_type, context_mode FROM tree_nodes WHERE title = 'memo-mode'",
+      );
+      expect(note).toMatchObject({
+        project_id: projectId,
+        node_type: "note",
+        context_mode: "suppress",
+      });
+      expect(
+        await rows("SELECT op_kind FROM undo_journal WHERE entity_id = ?", [
+          note.id,
+        ]),
+      ).toEqual([{ op_kind: "create" }]);
+    } finally {
+      publishCurrentProjectId(projectId);
+      installRendererBridge(rig);
+    }
+  });
+
   it("別作品を表示した時の各書込みの受付を実際の保存先で確かめる", async () => {
     const { projectId, rows, rig } = await workspace();
     const { publishCurrentProjectId } = await renderer(
@@ -1602,9 +1645,9 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     ).toHaveLength(2);
     expect(
       await w.rows(
-        "SELECT id FROM tree_nodes WHERE node_type = 'note' AND title = 'imp-restricted-memo'",
+        "SELECT context_mode FROM tree_nodes WHERE node_type = 'note' AND title = 'imp-restricted-memo'",
       ),
-    ).toHaveLength(1);
+    ).toEqual([{ context_mode: "suppress" }]);
     expect(
       await w.rows(
         "SELECT id FROM snippets WHERE id = 'imp-restricted-snippet'",
@@ -1612,7 +1655,7 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     ).toHaveLength(1);
 
     const sent = w.rig.sent.slice(sentBefore);
-    const writers = ["tree_node_create", "tree_node_patch", "snippet_create"];
+    const writers = ["tree_node_create", "snippet_create"];
     for (const cmd of writers) {
       expect(sent.some((s) => s.cmd === cmd && s.ok)).toBe(true);
     }

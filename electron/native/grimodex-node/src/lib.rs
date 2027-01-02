@@ -8243,13 +8243,12 @@ impl Backend {
         .to_string())
     }
 
-    /// 常時exportするライセンス状態IPC。feature無効buildでは共有crateが
-    /// exact disabled DTOを返し、license.jsonには一切触れない。
+    /// 認証無効時も、お礼の表示用に端末の認証記録の有無だけを読み取る。
     #[napi]
     pub async fn get_license_state(&self) -> Result<String> {
         let runtime = Arc::clone(&self.state.license);
         napi::tokio::task::spawn_blocking(move || {
-            grimodex_license::get_license_state(&runtime)
+            grimodex_license::get_license_state_with_prior_activation(&runtime)
                 .and_then(|dto| serde_json::to_string(&dto).map_err(Into::into))
         })
         .await

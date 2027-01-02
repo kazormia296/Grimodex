@@ -3,22 +3,18 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { openUrl } from "@/lib/opener";
-import { ExternalLink, KeyRound } from "lucide-react";
+import { ExternalLink, Heart, KeyRound } from "lucide-react";
 import { useLicenseStore } from "@/features/license/store";
 import { formatInstant } from "@/lib/time";
+import { licenseCategoryMode } from "../types";
 
 // Polar checkout link (Grimodex org, slug: grimodex)。2026-07-04 設定。
 const PURCHASE_URL =
   "https://buy.polar.sh/polar_cl_tNDN5o9ho4h29XGEEHugWVwn3mH5NPbJJEcpx4Q87Sl";
 
-/**
- * Settings の License カテゴリ (ライセンス認証設計書 §7)。
- * licensing 無効ビルドでは CategoryNav が項目ごと隠すためここには来ないが、
- * 念のため null を返す。
- */
 export function LicenseCategory() {
   const { t } = useTranslation();
-  const licensingEnabled = useLicenseStore((s) => s.licensingEnabled);
+  const mode = useLicenseStore(licenseCategoryMode);
   const status = useLicenseStore((s) => s.status);
   const trialDaysRemaining = useLicenseStore((s) => s.trialDaysRemaining);
   const graceDaysRemaining = useLicenseStore((s) => s.graceDaysRemaining);
@@ -30,7 +26,18 @@ export function LicenseCategory() {
   // 「この端末を解除」の二段階確認 (確認ダイアログの代わりにボタンを武装化)。
   const [deactivateArmed, setDeactivateArmed] = useState(false);
 
-  if (!licensingEnabled) return null;
+  if (mode === null) return null;
+  if (mode === "thanks") {
+    return (
+      <p className="flex items-start gap-2 p-4 text-sm leading-relaxed text-foreground">
+        <Heart
+          aria-hidden="true"
+          className="mt-1 h-4 w-4 shrink-0 text-primary"
+        />
+        {t("license.settings.betaThanks")}
+      </p>
+    );
+  }
 
   const activated =
     status === "licensed" || status === "grace" || status === "license_stale";

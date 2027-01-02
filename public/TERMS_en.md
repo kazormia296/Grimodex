@@ -1,7 +1,7 @@
 # Grimodex Terms of Use
 
-Last updated: 2026-08-19
-Version: v2.0
+Last updated: 2027-01-02
+Version: v2.1
 
 **Authoritative language notice.** The authoritative, legally binding text of these Terms of Use is the Japanese version (`TERMS_ja.md`). This English version is a reference translation provided for convenience only. In the event of any discrepancy or inconsistency between this English translation and the Japanese version, the Japanese version shall prevail.
 
@@ -19,7 +19,7 @@ By expressly accepting these Terms in the Software and then using the Software, 
 
 1.2. The source code is publicly viewable for reference, security review, and Issue reporting. Rights needed to view and fork the public repository within GitHub under GitHub's Terms of Service are unaffected, but no broader right to reproduce, modify, distribute, or create derivative works is granted.
 
-1.3. Subject to a valid trial or purchased product license and any other applicable conditions, the Developer grants the User a limited, non-exclusive, non-transferable, and non-sublicensable right to install and use official Grimodex binaries for their intended purpose.
+1.3. Subject to these Terms, the Developer grants the User a limited, non-exclusive, non-transferable, and non-sublicensable right to install and use official Grimodex binaries for their intended purpose. Versions the Developer distributes as free editions have no trial time limit and require no license purchase or activation. The Developer may charge for future versions or additional features. Use of a paid edition or feature requires compliance with its applicable conditions, including any required valid trial or purchased product license.
 
 1.4. Except as expressly permitted by these Terms or by a separate written agreement with the copyright holder, no right is granted to use, copy, modify, merge, publish, distribute, sublicense, sell, host, create derivative works from, or incorporate the Software or any portion of it into another product or service.
 
