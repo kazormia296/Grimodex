@@ -163,11 +163,12 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
     });
 
     it("何も送らず、読み込んだ後の本文で生成する", async () => {
-      const gate = Promise.withResolvers<void>();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
       const requested = vi.fn();
       vi.doMock("@/lib/prosemirror", async () => {
         requested();
-        await gate.promise;
+        await gate;
         return original();
       });
       mockLoadScene.mockResolvedValue("<p>待つ前の本文</p>");
@@ -175,7 +176,7 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
       await vi.waitFor(() => expect(requested).toHaveBeenCalledOnce());
       expect(mockGenerate).not.toHaveBeenCalled();
       mockLoadScene.mockResolvedValue(sceneHtml);
-      gate.resolve();
+      release();
       await generating;
       expect(mockGenerate).toHaveBeenCalledOnce();
       expect(mockGenerate.mock.calls[0][1]).toBe("前後\n");

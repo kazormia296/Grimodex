@@ -915,7 +915,6 @@ export async function listPinnedStickyEntries(
     .filter((id): id is string => id !== null);
   if (ids.length === 0) return [];
 
-  // 平文化の module を待つ間に本文が古くならないよう、読み込んでから本文を読む。
   const { prosemirrorToSceneText } = await import("@/lib/prosemirror");
   const entries = await db
     .select()
