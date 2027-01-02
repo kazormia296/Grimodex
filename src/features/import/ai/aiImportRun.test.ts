@@ -50,7 +50,14 @@ const replied = (value: object): AiImportReply => ({
   text: JSON.stringify({ version, ...value }),
   model: "model-x",
 });
-const empty = { codex: [], notes: [], snippets: [], scenes: [] };
+const empty = {
+  codex: [],
+  notes: [],
+  snippets: [],
+  scenes: [],
+  threads: [],
+  foreshadows: [],
+};
 
 type Mocks = {
   [K in keyof AiImportSendPort]: ReturnType<typeof vi.fn<AiImportSendPort[K]>>;

@@ -1919,11 +1919,16 @@ function authorityRouteForRendererCommand(
     ]);
   }
 
-  if (
-    cmd === "foreshadow_create" ||
-    cmd === "foreshadow_update" ||
-    cmd === "foreshadow_delete"
-  ) {
+  if (cmd === "foreshadow_create") {
+    return authorityRouteForUnambiguousOrigin(payload.origin, [
+      "human-direct",
+      "import-apply",
+      "history-replay",
+      "restore-or-migration",
+    ]);
+  }
+
+  if (cmd === "foreshadow_update" || cmd === "foreshadow_delete") {
     return authorityRouteForUnambiguousOrigin(payload.origin, [
       "human-direct",
       "history-replay",
@@ -1944,7 +1949,10 @@ function authorityRouteForRendererCommand(
     // route is selected by the trusted command contract, never inferred from
     // the ambiguous ai-apply origin.
     if (payload.origin === "ai-apply") return "interactive-agent-command";
-    return authorityRouteForUnambiguousOrigin(payload.origin, ["human-direct"]);
+    return authorityRouteForUnambiguousOrigin(payload.origin, [
+      "human-direct",
+      "import-apply",
+    ]);
   }
 
   if (GENERIC_CANONICAL_WRITER_COMMANDS.has(cmd)) {

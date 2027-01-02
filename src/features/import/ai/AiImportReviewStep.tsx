@@ -11,6 +11,7 @@ import {
   AI_IMPORT_CODEX_TYPES,
   type AiImportCodexType,
   type AiImportFile,
+  type AiImportLineRange,
   type AiImportTextCandidate,
   type AiImportTreeItem,
 } from "./aiImportTypes";
@@ -35,7 +36,7 @@ export function AiImportReviewStep({
     files.find((file) => file.key === key)!;
 
   function section(
-    kind: "scenes" | "codex" | "notes" | "snippets",
+    kind: "scenes" | "codex" | "notes" | "snippets" | "threads" | "foreshadows",
     ids: readonly string[],
     children: ReactNode,
   ) {
@@ -174,6 +175,22 @@ export function AiImportReviewStep({
     );
   }
 
+  const originalOf = (ranges: readonly AiImportLineRange[]): string =>
+    ranges
+      .map((range) => rangeLines(fileOf(range.fileKey), range).join("\n"))
+      .join("\n\n");
+
+  const scenes = new Map(
+    listScenes(result.tree)
+      .filter(({ id }) => !unselected.has(id))
+      .map(({ id, title }) => [id, edits.get(id)?.title?.trim() || title]),
+  );
+  /** The name of the scene a link goes to, or null when it is not saved. */
+  const linkedScene = (id: string | null): string | null =>
+    (id && scenes.get(id)) ?? null;
+  const linkState = (id: string | null) =>
+    id === null ? "Unlinked" : scenes.has(id) ? "Linked" : "Excluded";
+
   const ids = (items: readonly { id: string }[]): string[] =>
     items.map(({ id }) => id);
 
@@ -234,6 +251,67 @@ export function AiImportReviewStep({
                     {entry.description}
                   </p>
                 )}
+              </div>
+            </li>
+          ))}
+        </ul>,
+      )}
+      {section(
+        "threads",
+        ids(result.threads),
+        <ul className="space-y-2">
+          {result.threads.map((thread) => (
+            <li key={thread.id}>
+              {row(
+                thread.id,
+                thread.name,
+                thread.sources.map(sourceLabel).join(", "),
+                originalOf(thread.sources),
+              )}
+              <ul className="space-y-0.5 pl-6 text-xs text-muted-foreground">
+                {thread.steps.map((step, index) => {
+                  const scene = linkedScene(step.sceneId);
+                  return (
+                    <li key={index}>
+                      {t(`import.ai.story.place${linkState(step.sceneId)}`, {
+                        phase: t(`plotThread.phaseType.${step.phase}`),
+                        place: step.place || t("import.ai.story.placeNone"),
+                        scene: scene ?? "",
+                      })}
+                    </li>
+                  );
+                })}
+              </ul>
+            </li>
+          ))}
+        </ul>,
+      )}
+      {section(
+        "foreshadows",
+        ids(result.foreshadows),
+        <ul className="space-y-2">
+          {result.foreshadows.map((foreshadow) => (
+            <li key={foreshadow.id}>
+              {row(
+                foreshadow.id,
+                foreshadow.title,
+                foreshadow.sources.map(sourceLabel).join(", "),
+                originalOf(foreshadow.sources),
+              )}
+              <div className="space-y-0.5 pl-6 text-xs text-muted-foreground">
+                {(["setup", "payoff"] as const).map((side) => {
+                  const quote = foreshadow[side];
+                  if (!quote) return null;
+                  const scene = linkedScene(quote.sceneId);
+                  return (
+                    <p key={side}>
+                      {t(`import.ai.story.${side}${linkState(quote.sceneId)}`, {
+                        quote: quote.text,
+                        scene: scene ?? "",
+                      })}
+                    </p>
+                  );
+                })}
               </div>
             </li>
           ))}

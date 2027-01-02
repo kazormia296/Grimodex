@@ -83,7 +83,9 @@ function countOf(candidates: AiImportCandidates): number {
     listScenes(candidates.tree).length +
     candidates.codex.length +
     candidates.notes.length +
-    candidates.snippets.length
+    candidates.snippets.length +
+    candidates.threads.length +
+    candidates.foreshadows.length
   );
 }
 
@@ -185,6 +187,25 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
     [t],
   );
 
+  const showReview = useCallback(
+    (run: AiImportRun) => {
+      try {
+        setReview(
+          createAiImportReview(
+            run.result((number) => t("import.ai.untitledScene", { number })),
+            chosen,
+          ),
+        );
+        setPhase("review");
+      } catch (cause) {
+        console.error("AI import result could not be built", cause);
+        setError(t("import.ai.resultFailed"));
+        setPhase("stopped");
+      }
+    },
+    [chosen, t],
+  );
+
   const follow = useCallback(
     async (run: AiImportRun, work: () => Promise<void>) => {
       setSnapshot(run.snapshot());
@@ -198,15 +219,9 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
         setPhase("analyzed");
         return;
       }
-      setReview(
-        createAiImportReview(
-          run.result((number) => t("import.ai.untitledScene", { number })),
-          chosen,
-        ),
-      );
-      setPhase("review");
+      showReview(run);
     },
-    [chosen, t],
+    [showReview],
   );
 
   const analyze = useCallback(() => {
@@ -246,14 +261,8 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
   const openReview = useCallback(() => {
     const run = runRef.current;
     if (!run) return;
-    setReview(
-      createAiImportReview(
-        run.result((number) => t("import.ai.untitledScene", { number })),
-        chosen,
-      ),
-    );
-    setPhase("review");
-  }, [chosen, t]);
+    showReview(run);
+  }, [showReview]);
 
   const save = useCallback(async () => {
     const authority = authorityRef.current;
@@ -289,6 +298,8 @@ export function AiImportFlow({ onClose, onComplete, onBusyChange }: Props) {
         codex: saved.codex,
         notes: saved.notes,
         snippets: saved.snippets,
+        threads: saved.threads,
+        foreshadows: saved.foreshadows,
       };
       if (saved.openError) toast.warning(t("import.ai.savedNotOpened", counts));
       else toast.success(t("import.ai.saved", counts));

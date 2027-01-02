@@ -1,5 +1,6 @@
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { GENERIC_IMPORT_RESPONSE_VERSION } from "@/prompts/shared/importMaterial";
+import { PLOT_PHASE_TYPES, type PlotPhaseType } from "@/db/schema";
 import {
   AI_IMPORT_CODEX_TYPES,
   AI_IMPORT_ROLES,
@@ -15,6 +16,8 @@ export class AiImportReplyError extends Error {
 const MAX_TITLE_LENGTH = 120;
 const MAX_DESCRIPTION_LENGTH = 1_000;
 const MAX_ALIASES = 20;
+/** A shorter quote could match a place the author did not mean. */
+const MIN_QUOTE_LENGTH = 4;
 
 type Row = Record<string, unknown>;
 
@@ -111,7 +114,23 @@ export interface AiImportReplyCodex {
 
 export type AiImportReplyText = AiImportReplyRange & { readonly title: string };
 
+export interface AiImportReplyThread extends AiImportReplyRange {
+  readonly name: string;
+  readonly steps: readonly (AiImportReplyRange & {
+    readonly phase: PlotPhaseType;
+    readonly place: string;
+  })[];
+}
+
+export interface AiImportReplyForeshadow extends AiImportReplyRange {
+  readonly title: string;
+  readonly setupQuote: string;
+  readonly payoffQuote: string;
+}
+
 export interface AiImportExtraction {
+  readonly threads: readonly AiImportReplyThread[];
+  readonly foreshadows: readonly AiImportReplyForeshadow[];
   readonly codex: readonly AiImportReplyCodex[];
   readonly notes: readonly AiImportReplyText[];
   readonly snippets: readonly AiImportReplyText[];
@@ -197,8 +216,48 @@ export function parseExtractReply(
       ),
     });
   }
+  const threads: AiImportReplyThread[] = [];
+  for (const row of rows(root, "threads")) {
+    const at = range(row);
+    const name = singleLine(row.name, MAX_TITLE_LENGTH);
+    if (!at || !normalizeName(name)) continue;
+    const steps = (Array.isArray(row.steps) ? row.steps : [])
+      .filter(isRow)
+      .flatMap((step) => {
+        const stepAt = range(step);
+        const phase = PLOT_PHASE_TYPES.find((known) => known === step.phase);
+        if (!stepAt || !phase) return [];
+        const place = singleLine(step.place, MAX_TITLE_LENGTH);
+        const isNamed = haystack.includes(normalizeName(place));
+        return [{ ...stepAt, phase, place: isNamed ? place : "" }];
+      });
+    threads.push({ ...at, name, steps });
+  }
+
+  // A quote is compared with the prose as it is, so it must be verbatim here.
+  const quote = (value: unknown): string => {
+    const text = typeof value === "string" ? value.trim() : "";
+    return text.length >= MIN_QUOTE_LENGTH &&
+      chunk.lines.some((line) => line.includes(text))
+      ? text
+      : "";
+  };
+  const foreshadows: AiImportReplyForeshadow[] = [];
+  for (const row of rows(root, "foreshadows")) {
+    const at = range(row);
+    const title = singleLine(row.title, MAX_TITLE_LENGTH);
+    if (!at || !normalizeName(title)) continue;
+    foreshadows.push({
+      ...at,
+      title,
+      setupQuote: quote(row.setupQuote),
+      payoffQuote: quote(row.payoffQuote),
+    });
+  }
   return {
     codex,
+    threads,
+    foreshadows,
     notes: texts("notes"),
     snippets: texts("snippets"),
     scenes: texts("scenes"),

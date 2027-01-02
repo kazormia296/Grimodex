@@ -4,6 +4,7 @@ import type {
   AiImportCandidates,
   AiImportCodexType,
   AiImportFile,
+  AiImportQuote,
   AiImportTreeItem,
 } from "./aiImportTypes";
 
@@ -95,9 +96,29 @@ export function selectedCandidates(review: AiImportReview): AiImportCandidates {
   }
 
   const tree = pick(result.tree);
+  const scenes = new Set(listScenes(tree).map(({ id }) => id));
+  // A link needs its scene; without it the text is still in the description.
+  const link = (sceneId: string | null): string | null =>
+    sceneId !== null && scenes.has(sceneId) ? sceneId : null;
+  const linkQuote = (quote: AiImportQuote | null): AiImportQuote | null =>
+    quote && { ...quote, sceneId: link(quote.sceneId) };
   return {
     // Chapters that hold only a heading come along with the prose, not alone.
     tree: listScenes(tree).length > 0 ? tree : [],
+    threads: result.threads.filter(isSelected).map((thread) => ({
+      ...thread,
+      name: titleOf({ id: thread.id, title: thread.name }),
+      steps: thread.steps.map((step) => ({
+        ...step,
+        sceneId: link(step.sceneId),
+      })),
+    })),
+    foreshadows: result.foreshadows.filter(isSelected).map((foreshadow) => ({
+      ...foreshadow,
+      title: titleOf(foreshadow),
+      setup: linkQuote(foreshadow.setup),
+      payoff: linkQuote(foreshadow.payoff),
+    })),
     codex: result.codex.filter(isSelected).map((entry) => ({
       ...entry,
       name: edits.get(entry.id)?.title?.trim() || entry.name,

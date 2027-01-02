@@ -3877,7 +3877,12 @@ function requireForeshadowPayload(
       payload,
       command,
       command === "foreshadow_create"
-        ? ["human-direct", "history-replay", "restore-or-migration"]
+        ? [
+            "human-direct",
+            "import-apply",
+            "history-replay",
+            "restore-or-migration",
+          ]
         : ["human-direct"],
     );
   }
@@ -14036,6 +14041,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       requireForeshadowRendererAuthority(a, "foreshadow_setup_create_ai", [
         "human-direct",
         "interactive-agent-command",
+        "import-apply",
       ]);
       return parseWire(await b.foreshadowSetupCreateAi(a));
     },

@@ -80,6 +80,17 @@ export function sceneLines(file: AiImportFile, scene: AiImportScene): string[] {
   return scene.titleFromFirstLine ? lines.slice(1) : lines;
 }
 
+/** The chapter heading a scene opens with, even when its title is a file name. */
+export function openingHeading(
+  file: AiImportFile,
+  scene: AiImportScene,
+): string {
+  const line = rangeLines(file, scene.range).find((text) => !isBlank(text));
+  return line && line.length <= MAX_HEADING_CHARS && HEADING.test(line)
+    ? headingText(line)
+    : "";
+}
+
 function makeScene(
   file: AiImportFile,
   startLine: number,
@@ -191,7 +202,11 @@ export function buildImportTree(
       parent.push(
         only.kind === "scene"
           ? { ...only, title: only.title || stem }
-          : { ...withTitles([only], untitled)[0]!, title: only.title || stem },
+          : {
+              ...withTitles([only], untitled)[0]!,
+              title: only.title || stem,
+              untitled: false,
+            },
       );
     } else if (filled.length === 1) {
       parent.push(...withTitles(items, untitled));
@@ -217,11 +232,14 @@ function withTitles(
       return {
         ...item,
         title: item.title || untitled(number + 1),
+        untitled: !item.title,
         children: item.children.map(name),
       };
     }
     number += 1;
-    return item.title ? item : { ...item, title: untitled(number) };
+    return item.title
+      ? item
+      : { ...item, title: untitled(number), untitled: true };
   };
   return items.map(name);
 }

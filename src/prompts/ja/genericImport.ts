@@ -73,15 +73,15 @@ ${wrapImportMaterial(renderImportCandidates(params))}`;
 
 const ROLE_GUIDE: Record<ImportExtractParams["role"], string> = {
   manuscript:
-    "このファイルは小説の本文です。codex だけを抽出し、notes・snippets・scenes は空の列にする。",
+    "このファイルは小説の本文です。codex だけを抽出し、ほかは空の列にする。",
   settings:
-    "このファイルは設定資料です。主に codex を抽出し、特定の項目に属さない説明は notes にする。scenes は空の列にする。",
+    "このファイルは設定資料です。主に codex を抽出し、特定の項目に属さない説明は notes にする。筋や伏線の計画があれば threads・foreshadows にする。scenes は空の列にする。",
   notes:
-    "このファイルは構想やメモです。内容のまとまりごとに notes にし、設定の説明があれば codex も抽出する。scenes は空の列にする。",
+    "このファイルは構想やメモです。話の筋は threads、伏線の計画は foreshadows、設定の説明は codex、残りは内容のまとまりごとに notes にする。scenes は空の列にする。",
   snippets:
-    "このファイルは本文の断片の書きためです。断片ごとに snippets にし、メモがあれば notes にする。scenes は空の列にする。",
+    "このファイルは本文の断片の書きためです。断片ごとに snippets にし、メモがあれば notes・threads・foreshadows にする。scenes は空の列にする。",
   mixed:
-    "このファイルは本文と資料が混ざっています。小説の本文は scenes、設定は codex、メモは notes、断片は snippets にする。",
+    "このファイルは本文と資料が混ざっています。小説の本文は scenes、設定は codex、話の筋は threads、伏線の計画は foreshadows、ほかのメモは notes、断片は snippets にする。",
 };
 
 export function buildImportExtractPromptJa(
@@ -106,6 +106,8 @@ ${ROLE_GUIDE[params.role]}
 - notes: 作者のための構想・メモ・資料。
 - snippets: 本文に使う予定の断片。
 - scenes: 小説の本文のひと続き（mixed の時だけ）。
+- threads: 複数の章や場面にまたがって進む話の筋（プロットスレッド）。作者が筋として書いているものだけ。
+- foreshadows: 作者が伏線として書いている計画（何を仕込み、どこで回収するか）。本文から推測して作らない。
 
 【ルール】
 1. 行番号（line、startLine、endLine）は、示した番号だけを使う。startLine は endLine 以下にする。
@@ -116,10 +118,13 @@ ${ROLE_GUIDE[params.role]}
 6. 本文に一度出るだけの通りすがりの人物や、ありふれた物・場所は codex にしない。
 7. ここまでに見つかった名前と同じものは、新しく分かった事実がある時だけ、同じ name で出す。
 8. notes・snippets・scenes の範囲は、同じ種類の中で重ねない。title は内容が分かる 30 字以内の短い名前にし、資料に見出しがあればそれを写す。
-9. 確信できないものは出さない。候補がなければ空の列にする。
+9. threads の name は筋の短い名前。steps は、その筋の段階が書かれている行ごとに書く。phase は "introduce"（始まり）、"develop"（進展）、"turn"（転機）、"climax"（山場）、"resolve"（決着）のどれか。place は、その段階が起こる章や場面の名前を資料の表記のまま写す。書かれていなければ空文字にする。
+10. foreshadows の setupQuote と payoffQuote は、資料が仕込み・回収の箇所として本文の文をそのまま引いている時だけ、かぎ括弧などの囲みを除いて 1 行以内で写す。なければ空文字にする。
+11. 同じ行を threads・foreshadows と notes の両方に入れない。
+12. 確信できないものは出さない。候補がなければ空の列にする。
 
 JSON 形式（version は ${VERSION}）:
-{"version":${VERSION},"codex":[{"type":"character","name":"…","aliases":["…"],"description":"…","evidence":[12],"sources":[{"startLine":10,"endLine":18}]}],"notes":[{"title":"…","startLine":1,"endLine":9}],"snippets":[{"title":"…","startLine":20,"endLine":24}],"scenes":[{"title":"…","startLine":30,"endLine":80}]}
+{"version":${VERSION},"codex":[{"type":"character","name":"…","aliases":["…"],"description":"…","evidence":[12],"sources":[{"startLine":10,"endLine":18}]}],"notes":[{"title":"…","startLine":1,"endLine":9}],"snippets":[{"title":"…","startLine":20,"endLine":24}],"scenes":[{"title":"…","startLine":30,"endLine":80}],"threads":[{"name":"…","startLine":90,"endLine":96,"steps":[{"phase":"introduce","place":"第三章","startLine":91,"endLine":91}]}],"foreshadows":[{"title":"…","startLine":98,"endLine":99,"setupQuote":"…","payoffQuote":""}]}
 ${JSON_ONLY}${known}
 
 ${wrapImportMaterial(renderImportLines(params))}`;

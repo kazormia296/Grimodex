@@ -1,3 +1,5 @@
+import type { PlotPhaseType } from "@/db/schema";
+
 /** What the author (or the AI) says a file is. `auto` asks the AI. */
 export const AI_IMPORT_ROLES = [
   "manuscript",
@@ -71,12 +73,15 @@ export interface AiImportScene {
   readonly range: AiImportLineRange;
   /** Set when line 1 of the range became the title, so the body starts after it. */
   readonly titleFromFirstLine: boolean;
+  /** The app made the title up; the author's material has none. */
+  readonly untitled?: boolean;
 }
 
 /** A folder holds scenes (chapter / file) or further folders (directories). */
 export interface AiImportFolder {
   readonly id: string;
   readonly title: string;
+  readonly untitled?: boolean;
   readonly children: readonly AiImportTreeItem[];
 }
 
@@ -105,7 +110,42 @@ export interface AiImportTextCandidate {
   readonly wholeFile?: boolean;
 }
 
+export interface AiImportThreadStep {
+  readonly phase: PlotPhaseType;
+  /** The chapter or scene the material names, or "". */
+  readonly place: string;
+  readonly range: AiImportLineRange;
+  /** The imported scene that name means, when it means exactly one. */
+  readonly sceneId: string | null;
+}
+
+export interface AiImportThreadCandidate {
+  readonly id: string;
+  readonly name: string;
+  /** The author's own text, saved as the description. */
+  readonly sources: readonly AiImportLineRange[];
+  readonly steps: readonly AiImportThreadStep[];
+}
+
+/** A passage the material quotes from the prose. */
+export interface AiImportQuote {
+  readonly text: string;
+  /** The scene that has it, when the imported prose has it exactly once. */
+  readonly sceneId: string | null;
+}
+
+export interface AiImportForeshadowCandidate {
+  readonly id: string;
+  readonly title: string;
+  /** The author's own text, saved as the memo. */
+  readonly sources: readonly AiImportLineRange[];
+  readonly setup: AiImportQuote | null;
+  readonly payoff: AiImportQuote | null;
+}
+
 export interface AiImportCandidates {
+  readonly threads: readonly AiImportThreadCandidate[];
+  readonly foreshadows: readonly AiImportForeshadowCandidate[];
   readonly tree: readonly AiImportTreeItem[];
   readonly codex: readonly AiImportCodexCandidate[];
   readonly notes: readonly AiImportTextCandidate[];

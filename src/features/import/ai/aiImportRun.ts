@@ -19,6 +19,7 @@ import {
   type AiImportExtraction,
   type AiImportSection,
 } from "./aiImportResponse";
+import { buildForeshadows, buildThreads } from "./aiImportStory";
 import { fileStem } from "./aiImportSource";
 import type {
   AiImportCandidates,
@@ -314,6 +315,11 @@ export class AiImportRun {
       snippets.push(...fileSnippets);
       if (role === "manuscript") continue;
       const covered = [
+        ...extractions.flatMap(({ threads }) => threads),
+        ...extractions
+          .flatMap(({ threads }) => threads)
+          .flatMap(({ steps }) => steps),
+        ...extractions.flatMap(({ foreshadows }) => foreshadows),
         ...fileNotes.map(({ range }) => range),
         ...fileSnippets.map(({ range }) => range),
         ...sceneRanges.filter(({ fileKey }) => fileKey === file.key),
@@ -343,8 +349,29 @@ export class AiImportRun {
         wholeFile: true,
       });
     }
+    // Prose itself is left to the app's own plot and foreshadowing review.
+    const found = <T>(
+      pick: (extraction: AiImportExtraction) => readonly T[],
+    ): { fileKey: string; entry: T }[] =>
+      this.options.files
+        .filter(({ key }) => this.roles.get(key) !== "manuscript")
+        .flatMap(({ key }) =>
+          (this.extractions.get(key) ?? [])
+            .flatMap(pick)
+            .map((entry) => ({ fileKey: key, entry })),
+        );
     return {
       tree,
+      threads: buildThreads(
+        found(({ threads }) => threads),
+        tree,
+        this.options.files,
+      ),
+      foreshadows: buildForeshadows(
+        found(({ foreshadows }) => foreshadows),
+        tree,
+        this.options.files,
+      ),
       codex: mergeCodex(
         this.options.files.flatMap((file) =>
           (this.extractions.get(file.key) ?? [])

@@ -329,19 +329,24 @@ function kanjiToNumber(value: string): number {
   return total + digit;
 }
 
+export function kanjiNumbersToDigits(text: string): string {
+  return text.replace(
+    /第([〇一二三四五六七八九十百千]+)/gu,
+    (_, digits: string) => `第${kanjiToNumber(digits)}`,
+  );
+}
+
 const collator = new Intl.Collator("ja", { numeric: true });
 
 /** Natural order, so 第2話 < 第10話 and 第二章 < 第十章. */
 function comparePaths(left: string, right: string): number {
-  const key = (path: string): string =>
-    path.replace(
-      /第([〇一二三四五六七八九十百千]+)/gu,
-      (_, digits: string) => `第${kanjiToNumber(digits)}`,
-    );
   const a = left.split("/");
   const b = right.split("/");
   for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
-    const order = collator.compare(key(a[index]!), key(b[index]!));
+    const order = collator.compare(
+      kanjiNumbersToDigits(a[index]!),
+      kanjiNumbersToDigits(b[index]!),
+    );
     if (order !== 0) return order;
   }
   return a.length - b.length;

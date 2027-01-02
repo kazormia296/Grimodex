@@ -839,18 +839,24 @@ export async function createForeshadowSetup(
   data: Omit<NewForeshadowSetup, "createdAt" | "updatedAt">,
   baseVersion: number,
   requestId = data.id,
+  options: {
+    /** An import writes into its own unpublished project, not the open one. */
+    importProjectId?: string;
+  } = {},
 ): Promise<{ setup: ForeshadowSetupRow; foreshadow: ForeshadowRow }> {
-  const projectId = getCurrentProjectId();
+  const projectId = options.importProjectId ?? getCurrentProjectId();
   const foreshadow = normalizeForeshadowRow(
     await invoke("foreshadow_setup_create_ai", {
       ...foreshadowMutationIdentity(
         projectId,
-        {
-          origin: data.attribution === "ai" ? "ai-apply" : "human",
-          ...(data.attribution === "ai"
-            ? { authorityRoute: "interactive-agent-command" as const }
-            : {}),
-        },
+        options.importProjectId
+          ? { origin: "import" }
+          : data.attribution === "ai"
+            ? {
+                origin: "ai-apply",
+                authorityRoute: "interactive-agent-command",
+              }
+            : { origin: "human" },
         requestId,
       ),
       id: data.id,
