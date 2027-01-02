@@ -7370,43 +7370,18 @@ mod tests {
         assert!(body.get("max_completion_tokens").is_none());
     }
 
+    /// 画面側の `isReasoningModelName` も同じ file を見る。規則を変える時は両方を直す。
     #[test]
     fn test_is_openrouter_reasoning_model() {
-        // 推論モデル(provider プレフィックス有無どちらも検出する)。
-        for m in [
-            "openai/gpt-5",
-            "openai/gpt-5-mini",
-            "openai/gpt-5-pro",
-            "gpt-5",
-            "openai/gpt-5-2025-08-01", // 日付サフィックスでも検出
-            "openai/gpt-5.1",
-            "openai/gpt-6-luna", // 次の世代も検出(4096 で JSON が切れた)
-            "gpt-6",
-            "openai/gpt-7-mini",
-            "openai/o1",
-            "openai/o1-mini",
-            "openai/o3-mini",
-            "openai/o4-mini",
-            "deepseek/deepseek-r1",
-            "deepseek-r1",
-        ] {
-            assert!(is_openrouter_reasoning_model(m), "expected reasoning: {m}");
-        }
-        // 非 reasoning(gpt-5-chat は明示除外・その他通常モデル)。
-        for m in [
-            "openai/gpt-5-chat",
-            "gpt-5-chat",
-            "openai/gpt-6-chat",
-            "openai/gpt-4o-mini",
-            "openai/gpt-4.1",
-            "openai/gpt-4o",
-            "anthropic/claude-opus-4-8",
-            "meta-llama/llama-3.1-70b-instruct",
-        ] {
-            assert!(
-                !is_openrouter_reasoning_model(m),
-                "expected non-reasoning: {m}"
-            );
+        let names: BTreeMap<String, Vec<String>> = serde_json::from_str(include_str!(
+            "../../../../src/features/ai-context/__fixtures__/reasoning-model-names.json"
+        ))
+        .unwrap();
+        for (kind, expected) in [("reasoning", true), ("other", false)] {
+            assert!(!names[kind].is_empty());
+            for m in &names[kind] {
+                assert_eq!(is_openrouter_reasoning_model(m), expected, "{kind}: {m}");
+            }
         }
     }
 
@@ -11534,6 +11509,41 @@ mod tests {
         )?;
         assert!(transport_error.is_none());
         assert_eq!(stop_reason, "length");
+        Ok(())
+    }
+
+    /// 提供元が断った理由（残高の不足など）を、画面に出す失敗の文に入れる。
+    #[tokio::test]
+    async fn chat_completions_refusal_keeps_the_provider_message() -> anyhow::Result<()> {
+        struct Ignore;
+        impl emit::StreamEmitter for Ignore {
+            fn emit(&self, _: &str, _: serde_json::Value) {}
+        }
+        const BODY: &str = r#"{"error":{"message":"This request requires more credits, or fewer max_tokens.","code":402}}"#;
+        for stream in [false, true] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let mut settings = AiSettings::default();
+            settings.openai_compatible.base_url = format!("http://{}/v1", listener.local_addr()?);
+            let mut params = anthropic_audit_test_params(&settings, "test-model");
+            params.provider = &AiProvider::OpenaiCompatible;
+            let server = async {
+                let (mut socket, _) = listener.accept().await?;
+                read_test_http_request(&mut socket).await?;
+                write_test_http_response(&mut socket, "402 Payment Required", &[], BODY).await
+            };
+            let send = async {
+                if stream {
+                    send_chat_stream(&params, &[], Arc::default(), &Ignore, "chat").await
+                } else {
+                    send_chat_with_tools(&params, &[], &[]).await.map(|_| ())
+                }
+            };
+            let (sent, served) = tokio::join!(send, server);
+            served?;
+            let text = format!("{:#}", sent.unwrap_err());
+            assert!(text.contains("402"), "{text}");
+            assert!(text.contains("requires more credits"), "{text}");
+        }
         Ok(())
     }
 
