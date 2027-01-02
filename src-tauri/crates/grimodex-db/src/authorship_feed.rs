@@ -230,5 +230,6 @@ pub(crate) fn write_and_append_feed_updates_in_tx(
 mod base_detail;
 mod codex_entry;
 mod phase;
+mod snippet;
 #[cfg(test)]
 mod tests;
