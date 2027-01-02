@@ -27704,20 +27704,15 @@ pub(crate) mod tests {
         let project_id = insert_project(&db);
         let scene_id = insert_scene(&db, &project_id);
         let (event_id, _) = create_event(&db, &project_id, "existing-kind", vec![], vec![]);
-        agent_scene_event_mutate_impl(
+        agent_scene_event_link_with_authority_impl(
             &db,
-            scene_payload(&project_id, &scene_id, &event_id),
-            true,
+            AgentSceneEventLinkPayload {
+                link: scene_payload(&project_id, &scene_id, &event_id),
+                kind: Some("touch".to_string()),
+            },
+            None,
         )
-        .expect("seed link");
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE scene_events SET kind = 'touch' WHERE scene_id = ?1 AND event_id = ?2",
-                rusqlite::params![scene_id, event_id],
-            )?;
-            Ok(())
-        })
-        .expect("seed touch kind");
+        .expect("seed touch link");
 
         let mut relink = scene_payload(&project_id, &scene_id, &event_id);
         relink.request_id = uuid::Uuid::new_v4().to_string();
