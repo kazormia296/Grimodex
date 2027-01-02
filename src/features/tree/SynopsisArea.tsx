@@ -74,7 +74,8 @@ export function SynopsisArea({ nodeId, bare = false }: SynopsisAreaProps) {
       await updateSynopsis(nodeId, trimmed);
       toast.success(t("tree.synopsis.generated"));
     } catch {
-      toast.error(t("tree.synopsis.generateFailed"));
+      if (!blockIfPolicyOff("bodyWrite"))
+        toast.error(t("tree.synopsis.generateFailed"));
     } finally {
       setIsGenerating(false);
     }

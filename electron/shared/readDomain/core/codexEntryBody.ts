@@ -44,6 +44,8 @@ export function codexEntryBody(
   extractPlainText: (json: string) => string,
 ): string {
   if (!raw) return "";
+  // 文字列でない本文は、従来どおり抽出器にそのまま渡す（文字列の整形は掛けない）。
+  if (typeof raw !== "string") return extractPlainText(raw);
   if (raw.trimStart().startsWith("{")) {
     if (!mayContainMention(raw)) return extractPlainText(raw);
     let doc: ProseMirrorNode;

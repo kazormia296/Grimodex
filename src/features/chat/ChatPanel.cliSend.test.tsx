@@ -408,7 +408,11 @@ async function returnOverflow(cancelRetry = false) {
   await act(async () => calls.at(-1)![2].onError("ENOENT"));
   await expectSettled(() => expect(state().error).toBe("ENOENT"));
   expect(editor.getText() === `最初\n\n続き\n\n${draft}`).toBe(true);
-  expect.soft(state().messages.map((row) => row.content)).toContain("最初");
+  expect(chatApi.addMessage).not.toHaveBeenCalled();
+  const first = state().messages.find((row) => row.content === "最初");
+  expect(JSON.parse(first!.metadata!)).toMatchObject({
+    runtime_error: "cli_input_returned",
+  });
   return { editor, calls, draft };
 }
 

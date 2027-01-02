@@ -1016,17 +1016,22 @@ function MountedSceneBlock({
     );
     return () => {
       const draft = recoveryProvider();
-      if (draft) {
+      const currentEditor = editorRef.current;
+      if (draft && currentEditor) {
         // 中央の保持と同じ条件。AI の差分が保留中（未採用の文が本文にある）の時、
         // 読み直しの間（基点が読めていない）の時は、基点を付けない。
         // 基点が無い下書きは中央の選択に出ず、保存済みの本文も変わらない。
         const pendingDiff =
-          useInlineAiStore.getState().activeEditor === editorRef.current;
+          useInlineAiStore.getState().activeEditor === currentEditor;
         const base =
           !pendingDiff && !loadFailedRef.current
             ? {
                 scope: retainScopeRef.current,
                 version: sceneVersionRef.current,
+                removedForeshadowMarks: removedForeshadowMarks(
+                  currentEditor,
+                  currentEditor.state.doc,
+                ),
                 beats: retainedBeatsOf(
                   sceneId,
                   useUnplacedBeatsStore.getState().getBeats(sceneId),

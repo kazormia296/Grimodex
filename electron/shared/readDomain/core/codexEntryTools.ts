@@ -263,6 +263,19 @@ export async function getCodexEntry(
     text.content,
     ...richDetails.values(),
   ]);
+  // 名前を見せた言及先も、参照先と同じく露出に残し、再開の照合に入れる。
+  const linkedIds = [...names.keys()].filter((linked) => linked !== id);
+  if (ctx.exposure && linkedIds.length > 0) {
+    const { texts: shownLinks } = await resolveCodexAiVisibility(ctx, {
+      entryIds: linkedIds,
+      projectId,
+      sceneId,
+    });
+    // 名前を見せた言及先の露出が欠けたら、露出を返さない（再開は照合できないとして扱う）。
+    if (linkedIds.some((linked) => !shownLinks.has(linked))) {
+      ctx.exposure.invalidate();
+    }
+  }
   return assembleCodexEntry(
     entry,
     text,

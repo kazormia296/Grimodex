@@ -1,4 +1,7 @@
 import { advanceActiveLifecycleTransition } from "@/application/lifecycle/lifecycleTrace";
+import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
+import { CLI_INPUT_RETURNED } from "./chatMessageMetadata";
+import { mentionedScenesMetadata, settleReplyRow } from "./chatTurnUserRow";
 import type { ImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
@@ -29,7 +32,11 @@ import type {
   InputTokenRouteSnapshot,
 } from "@/features/ai-usage/inputTokenDrift";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
-import { isFinalizingWord, terminalWordForStop } from "./agentRunTerminalWord";
+import {
+  failureWord,
+  isFinalizingWord,
+  terminalWordForStop,
+} from "./agentRunTerminalWord";
 import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 import {
   AGENT_RUN_NOTIFY_ENABLED,
@@ -44,6 +51,12 @@ import {
 type ChatApi = typeof import("@/features/chat/chatApi");
 type FinalizingWord = Parameters<AgentRunTurnHooks["finalizing"]>[0];
 type ClosingWord = Parameters<AgentRunTurnHooks["closed"]>[0];
+type FailedTurnResult = "skipped" | "saved" | "pending";
+type FailedAgent = {
+  assistantRow: AssistantRowReservation;
+  model: string;
+  resume?: { hasToolCalls: boolean; onSaved: (reply: ChatMessage) => void };
+};
 type CompletedTurn = {
   retry: () => Promise<void>;
   sessionId: string;
@@ -169,6 +182,8 @@ export function createTurnRecovery(input: {
   isCurrentTurn: () => boolean;
   isAborted: () => boolean;
   transportStarted: () => boolean;
+  control?: TurnControl;
+  regeneration?: { keptCreatedAt: string | null } | null;
   isAgentPath: boolean;
   mastraInBackground?: () => boolean;
   titleRoute?: SessionTitleRoute | null;
@@ -249,6 +264,11 @@ export function createTurnRecovery(input: {
     canPersist: () => boolean;
     showReply: (message: ChatMessage) => void;
   }) => Promise<void>;
+  preserveFailedTurn: (
+    error: unknown,
+    failure: string,
+    agent?: FailedAgent,
+  ) => Promise<FailedTurnResult>;
   preserveFailedAnchoredTurn: (
     error: unknown,
     current?: ReturnType<ChatStoreActionPorts["get"]>,
@@ -435,6 +455,154 @@ export function createTurnRecovery(input: {
     );
   };
 
+  const writable = () =>
+    input.isCapturedWorkspaceCurrent() &&
+    input.isCapturedProjectCurrent() &&
+    !input.isAiFeatureBlockedByPolicy("chat") &&
+    !input.isWriteRestrictedByLicense();
+  const canPreserve = () =>
+    input.transportStarted() &&
+    !input.isAborted() &&
+    input.isCurrentTurn() &&
+    writable() &&
+    canScheduleQuiescenceMutation();
+
+  // pending は保存待ちの通知済み。送信失敗の通知と重ねない。
+  const preserveFailedTurn = async (
+    error: unknown,
+    failure: string,
+    agent?: FailedAgent,
+  ): Promise<FailedTurnResult> => {
+    const sessionId = input.getSessionId();
+    const rows = input.control?.rows;
+    if (error instanceof ChatTurnPersistenceError) return "skipped";
+    if (
+      !sessionId ||
+      !canPreserve() ||
+      (agent && failureWord(error) === "abandoned") ||
+      parseMetadataRecord(rows?.user.metadata).runtime_error ===
+        CLI_INPUT_RETURNED
+    ) {
+      // 保存に進まない回も、予約済みの行を確定して閉じる。再開は呼び手が閉じる。
+      if (agent && !agent.resume)
+        await agent.assistantRow.finalizeAfterFailure(
+          error,
+          failure,
+          agent.model,
+          agentRun,
+        );
+      return "skipped";
+    }
+
+    const userMetadata =
+      userMessage.metadata ?? mentionedScenesMetadata(input.options);
+    const reply = rows?.assistant ?? input.assistantMessage;
+    const text = agent ? reply.content : input.getObservedResponseText();
+    const reserved = agent?.assistantRow.reserved;
+    const regeneration = reserved ? null : input.regeneration;
+    const failedAssistant =
+      text || reserved || agent?.resume?.hasToolCalls
+        ? {
+            ...reply,
+            sessionId,
+            content: text,
+            model: agent?.model ?? input.routeModel ?? input.model ?? null,
+            metadata: JSON.stringify({
+              ...parseMetadataRecord(reply.metadata),
+              runtime_error: failure,
+            }),
+            createdAt: regeneration
+              ? (regeneration.keptCreatedAt ?? new Date().toISOString())
+              : reply.createdAt,
+          }
+        : undefined;
+    if (input.control)
+      runtime.coordinator.transition(input.control, "persisting");
+    if (failedAssistant && rows) {
+      rows.assistant = failedAssistant;
+      input.set((state) => {
+        const messages = state.messages.map((row) =>
+          row.id === reply.id ? failedAssistant : row,
+        );
+        return {
+          messages: regeneration
+            ? settleReplyRow(messages, reply.id, failedAssistant.createdAt)
+            : messages,
+        };
+      });
+    }
+    // 登録済みの保存は、完了した回と同じく静止時や設定の変更後にも流す。
+    // 書込み先の作品と作業場は、各行の直前に照合する。
+    const assertSameTarget = () => {
+      if (
+        !input.isCapturedWorkspaceCurrent() ||
+        !input.isCapturedProjectCurrent() ||
+        !canScheduleQuiescenceMutation({ preexistingDraft: true })
+      )
+        throw new Error(
+          input.i18next.t("chat.pendingCompletedTurnPersistence"),
+        );
+    };
+    const retry = createRetryableCompletedTurnPersistence({
+      persistUser: async () => {
+        // 再開は DB の行を確かめ済み。作り直しは chatApi が行の有無を確かめる。
+        if (agent?.resume && input.userMessageAlreadySaved) return;
+        assertSameTarget();
+        await chatApi.addMessage(sessionId, "user", content, {
+          id: userMessage.id,
+          createdAt: userMessage.createdAt,
+          recordTimelapse: false,
+          ...(userMetadata ? { metadata: userMetadata } : {}),
+        });
+      },
+      persistAssistant: async () => {
+        if (!failedAssistant) return;
+        assertSameTarget();
+        const extra = {
+          model: failedAssistant.model || undefined,
+          metadata: failedAssistant.metadata,
+        };
+        if (agent) {
+          // 予約の確定も同じ再試行に含め、書込みの失敗を呼び手へ返す。
+          const saved = await agent.assistantRow.persist(sessionId, text, {
+            ...extra,
+            ...(regeneration ? { settledAt: failedAssistant.createdAt } : {}),
+          });
+          agent.resume?.onSaved(saved);
+        } else {
+          await chatApi.addMessage(sessionId, "assistant", text, {
+            ...extra,
+            id: failedAssistant.id,
+            createdAt: failedAssistant.createdAt,
+            recordTimelapse: false,
+          });
+        }
+      },
+    });
+    try {
+      await persistCompletedTurn({
+        retry,
+        sessionId,
+        ...(userMetadata ? { userMetadata } : {}),
+        ...(failedAssistant ? { assistantMessage: failedAssistant } : {}),
+        ...(text ? {} : { recordAssistantTimelapse: false as const }),
+        // 再開印は、返答の書込みが完了してから閉じる通知で外す。
+        ...(agent ? { closedWord: failureWord(error) } : {}),
+      });
+      return "saved";
+    } catch (persistenceError) {
+      input.debugLog.error(
+        "ChatStore",
+        "preserve failed turn",
+        input.errorDetail(persistenceError),
+      );
+      input.toast.error(
+        input.i18next.t("chat.pendingCompletedTurnPersistence"),
+      );
+      return "pending";
+    }
+  };
+
   const preserveFailedAnchoredTurn = async (
     error: unknown,
     current = get(),
@@ -444,9 +612,6 @@ export function createTurnRecovery(input: {
       input.chatScope === "codex" ||
       input.chatScope === "snippet";
     if (
-      !input.transportStarted() ||
-      input.isAborted() ||
-      !input.isCurrentTurn() ||
       input.isAgentPath ||
       input.transport !== "http" ||
       !input.getSessionId() ||
@@ -456,13 +621,9 @@ export function createTurnRecovery(input: {
       current.scopeAnchorId === null ||
       current.scopeAnchorId === input.scopeAnchorId ||
       current.activeProjectId !== projectId ||
-      !input.isCapturedWorkspaceCurrent() ||
-      !input.isCapturedProjectCurrent() ||
-      input.isAiFeatureBlockedByPolicy("chat") ||
-      input.isWriteRestrictedByLicense()
-    ) {
+      !canPreserve()
+    )
       return false;
-    }
 
     if (error instanceof ChatTurnPersistenceError) {
       input.toast.error(
@@ -470,70 +631,10 @@ export function createTurnRecovery(input: {
       );
       return true;
     }
-
     const { kind, msg, fixed } = input.chatFailure(error);
     const failureMessage = fixed ?? msg;
-    const userMetadata =
-      input.options?.mentionedSceneIds &&
-      input.options.mentionedSceneIds.length > 0
-        ? JSON.stringify({
-            mentioned_scene_ids: input.options.mentionedSceneIds,
-          })
-        : undefined;
-    const failedAssistant = input.getObservedResponseText()
-      ? {
-          ...input.assistantMessage,
-          sessionId: input.getSessionId()!,
-          content: input.getObservedResponseText(),
-          model: input.routeModel ?? input.model ?? null,
-          metadata: JSON.stringify({ runtime_error: failureMessage }),
-        }
-      : undefined;
-    const retry = createRetryableCompletedTurnPersistence({
-      persistUser: async () => {
-        await chatApi.addMessage(input.getSessionId()!, "user", content, {
-          id: userMessage.id,
-          createdAt: userMessage.createdAt,
-          recordTimelapse: false,
-          ...(userMetadata ? { metadata: userMetadata } : {}),
-        });
-      },
-      ...(failedAssistant
-        ? {
-            persistAssistant: async () => {
-              await chatApi.addMessage(
-                input.getSessionId()!,
-                "assistant",
-                failedAssistant.content,
-                {
-                  id: failedAssistant.id,
-                  model: failedAssistant.model ?? undefined,
-                  metadata: failedAssistant.metadata ?? undefined,
-                  createdAt: failedAssistant.createdAt,
-                  recordTimelapse: false,
-                },
-              );
-            },
-          }
-        : {}),
-    });
-    try {
-      await persistCompletedTurn({
-        retry,
-        sessionId: input.getSessionId()!,
-        ...(userMetadata ? { userMetadata } : {}),
-        ...(failedAssistant ? { assistantMessage: failedAssistant } : {}),
-      });
-    } catch (persistenceError) {
-      input.debugLog.error(
-        "ChatStore",
-        "preserve failed anchored turn",
-        input.errorDetail(persistenceError),
-      );
-      input.toast.error(
-        input.i18next.t("chat.pendingCompletedTurnPersistence"),
-      );
-    }
+    if ((await preserveFailedTurn(error, failureMessage)) === "pending")
+      return true;
 
     if (fixed || kind === "context") {
       input.toast.error(failureMessage);
@@ -997,6 +1098,7 @@ export function createTurnRecovery(input: {
     },
 
     persistCompletedTurn,
+    preserveFailedTurn,
     preserveFailedAnchoredTurn,
     hasManualSessionTitleInStore,
     hasManualSessionTitle,

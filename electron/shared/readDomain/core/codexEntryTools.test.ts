@@ -1,3 +1,4 @@
+import { createCodexToolExposure } from "./codexToolExposure.js";
 import { DatabaseSync } from "node:sqlite";
 
 import { describe, expect, it, vi } from "vitest";
@@ -676,6 +677,54 @@ describe("出力する本文と詳細の平文化", () => {
     const read = (id = "e-public") => getCodexEntry(ports, { id }, true);
     return { sqlite, visibleCodexNames, read };
   }
+
+  it("名前を見せた言及先は再開の露出に入り、名前を見せなかった言及先は入らない", async () => {
+    const { ctx, sqlite } = harness();
+    sqlite
+      .prepare("update codex_entries set content = ? where id = 'e-public'")
+      .run(doc(text("前"), mention("ok-link"), text("後"), mention("no-link")));
+    const insert = sqlite.prepare(
+      "insert into codex_entries (id, project_id, parent_id, type, name, aliases, excluded_aliases, readings, summary, content, icon, tags_cache, context_mode, children_budget, source_chat_message_id, notes, created_at, updated_at, version) values (?, 'p-main', null, 'character', ?, null, null, null, null, null, null, null, ?, null, null, null, ?, ?, 0)",
+    );
+    insert.run("ok-link", "見せる先", "always", T, T);
+    insert.run("no-link", "見せない先", "always", T, T);
+    const exposure = createCodexToolExposure();
+    const visibleCodexNames = vi.fn(
+      async (_project: string, ids: readonly string[]) =>
+        new Map(ids.filter((id) => id === "ok-link").map((id) => [id, name])),
+    );
+    await getCodexEntry(
+      { ...ctx, visibleCodexNames, exposure },
+      { id: "e-public" },
+      true,
+    );
+    const ids = exposure.finish()?.exposure.map((item) => item.entryId) ?? [];
+    expect(ids).toContain("ok-link");
+    expect(ids).not.toContain("no-link");
+  });
+
+  it("名前を見せた言及先の露出が判定で欠けたら、露出を返さない", async () => {
+    const { ctx, sqlite } = harness();
+    sqlite
+      .prepare("update codex_entries set content = ? where id = 'e-public'")
+      .run(doc(text("前"), mention("hid-link"), text("後")));
+    sqlite
+      .prepare(
+        "insert into codex_entries (id, project_id, parent_id, type, name, aliases, excluded_aliases, readings, summary, content, icon, tags_cache, context_mode, children_budget, source_chat_message_id, notes, created_at, updated_at, version) values ('hid-link', 'p-main', null, 'character', '隠す先', null, null, null, null, null, null, null, 'hidden', null, null, null, ?, ?, 0)",
+      )
+      .run(T, T);
+    const exposure = createCodexToolExposure();
+    const visibleCodexNames = vi.fn(
+      async (_project: string, ids: readonly string[]) =>
+        new Map(ids.filter((id) => id === "hid-link").map((id) => [id, name])),
+    );
+    await getCodexEntry(
+      { ...ctx, visibleCodexNames, exposure },
+      { id: "e-public" },
+      true,
+    );
+    expect(exposure.finish()).toBeUndefined();
+  });
 
   it.each([" 平文  \n", "2024", "a<b", "", null, "選択肢A"])(
     "doc と保存 HTML 以外の詳細値 %j はそのまま",

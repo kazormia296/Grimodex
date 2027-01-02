@@ -31,6 +31,17 @@ export function recordShownForeshadowMarks(editor: Editor) {
   shown.set(editor, markIdsIn(editor.state.doc));
 }
 
+/** 本文を入れ替える前に作者が消し、まだ保存で伝えていない印だけを引き継ぐ。 */
+export function carryRemovedForeshadowMarks(
+  editor: Editor,
+  removed: RemovedForeshadowMarks,
+) {
+  const ids = shown.get(editor);
+  if (!ids) return;
+  for (const id of removed.setupIds) ids.setupIds.add(id);
+  for (const id of removed.foreshadowIds) ids.foreshadowIds.add(id);
+}
+
 /** 保存で伝えた印を外す。保存を待つ間に足した印・消した印は、次の保存で伝える。 */
 export function forgetRemovedForeshadowMarks(
   editor: Editor,

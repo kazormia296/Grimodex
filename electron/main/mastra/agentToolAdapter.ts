@@ -185,7 +185,14 @@ export function createMastraAgentTools(input: {
             input.onToolResult?.({
               toolCallId,
               toolName: name,
-              tokens: result.tokensUsed,
+              // 切った時は、会話に積む文の分だけを数える。
+              tokens:
+                formatted.content === result.text
+                  ? result.tokensUsed
+                  : Math.min(
+                      result.tokensUsed,
+                      input.countTokens(formatted.content),
+                    ),
               summary: result.summary,
             });
             if (input.steps)
