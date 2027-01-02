@@ -5952,7 +5952,7 @@ struct ProseStageResult {
     status: String,
 }
 
-fn is_file_backed_scene(source_uri: Option<&str>) -> bool {
+pub(crate) fn is_file_backed_scene(source_uri: Option<&str>) -> bool {
     match source_uri {
         None => false,
         Some(uri) if uri.ends_with("/.mount") => false,
