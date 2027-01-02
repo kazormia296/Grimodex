@@ -71,7 +71,10 @@ import {
 } from "../shared/mastraWriteToolDefinitions.js";
 import { NAPI_COMMANDS, type CommandArgs } from "../shared/ipcContract.js";
 import type { AgentToolRequestIdInput } from "../shared/agentToolRequestId.js";
-import { normalizeMastraAgentWriteInput } from "../shared/agentWriteNormalization.js";
+import {
+  agentWriteInputError,
+  normalizeMastraAgentWriteInput,
+} from "../shared/agentWriteNormalization.js";
 import type {
   MastraAgentTurnCitation,
   MastraAgentTurnLoopResult,
@@ -3099,6 +3102,12 @@ export function createMastraTurnOwner(
         const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
         if (turn.missingExposure || (turn.recordingRefused && !needsApproval))
           throw new Error(MASTRA_WRITE_REFUSED);
+        // 承認を求める前、許可を使う前に断る。
+        const inputError = agentWriteInputError(
+          name,
+          args as Record<string, unknown>,
+        );
+        if (inputError) throw new Error(inputError);
         assertEventDetailRead(name, args, eventReads);
         const approval = turn.approval;
         const begin =

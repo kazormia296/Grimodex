@@ -282,14 +282,13 @@ describe("createEventTool", () => {
     expect(m.agentCreateEvent.mock.calls[0]?.[0]).not.toHaveProperty("secret");
   });
 
-  it("不正 kind は generic に丸める", async () => {
-    await createEventTool(
+  it("不正 kind は書く前に断る", async () => {
+    const result = await createEventTool(
       { title: "x", kind: "bogus", startTime: 1, precision: "exact" },
       "event-invalid-kind-request",
     );
-    expect(m.agentCreateEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: "generic" }),
-    );
+    expect(result.error).toBe("kind must be one of: generic, birth, death");
+    expect(m.agentCreateEvent).not.toHaveBeenCalled();
   });
 
   it("agentCreateEvent の例外は error として返す（throw しない）", async () => {

@@ -1,14 +1,10 @@
-import {
-  CHRONICLE_EVENT_DATE_REQUIRED,
-  defaultEventCreatePrecision,
-  validEventCreateDates,
-} from "@/../electron/shared/chronicleEventDate";
+import { defaultEventCreatePrecision } from "@/../electron/shared/chronicleEventDate";
 import {
   eventUpdateVersion,
   readEventDetailFirstText,
 } from "@/../electron/shared/agentEventReads";
 import { deleteAuthorityRefusalText } from "@/../electron/shared/agentDeleteRefusalText";
-import { eventUpdateNullError } from "@/../electron/shared/agentWriteNormalization";
+import { agentWriteInputError } from "@/../electron/shared/agentWriteNormalization";
 import i18next from "@/lib/i18n";
 import { countTokens } from "../contextBuilder";
 import {
@@ -181,26 +177,11 @@ export async function createEventTool(
   if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
     return fail("create_event", UNSUPPORTED_EVENT_SECRET_ERROR);
   }
+  const inputError = agentWriteInputError("create_event", params);
+  if (inputError) return fail("create_event", inputError);
   const title = str(params["title"]);
-  if (!title) return fail("create_event", "title is required");
-  if (
-    !validEventCreateDates(params) ||
-    [params.startGranularity, params.endGranularity].some(
-      (unit) => unit !== undefined && unit !== coerceGranularity(unit),
-    )
-  ) {
-    return fail("create_event", CHRONICLE_EVENT_DATE_REQUIRED);
-  }
   const precision =
-    params.precision === undefined
-      ? defaultEventCreatePrecision(params)
-      : coercePrecision(params.precision);
-  if (!precision) {
-    return fail(
-      "create_event",
-      "precision must be one of: exact, approx, unknown",
-    );
-  }
+    coercePrecision(params.precision) ?? defaultEventCreatePrecision(params);
   if (!requestId?.trim()) {
     return fail("create_event", "request identity is required");
   }
@@ -278,33 +259,10 @@ export async function updateEventTool(
   if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
     return fail("update_event", UNSUPPORTED_EVENT_SECRET_ERROR);
   }
+  const inputError = agentWriteInputError("update_event", params);
+  if (inputError) return fail("update_event", inputError);
   const eventId = str(params["eventId"]);
-  if (!eventId) return fail("update_event", "eventId is required");
-  if (
-    params["startTime"] !== undefined &&
-    (typeof params["startTime"] !== "number" ||
-      !Number.isFinite(params["startTime"]))
-  ) {
-    return fail("update_event", CHRONICLE_EVENT_DATE_REQUIRED);
-  }
-  const nullError = eventUpdateNullError(params);
-  if (nullError) return fail("update_event", nullError);
-  if (params["startGranularity"] !== undefined) {
-    const granularity = coerceGranularity(params["startGranularity"]);
-    if (!granularity || granularity === "none") {
-      return fail("update_event", CHRONICLE_EVENT_DATE_REQUIRED);
-    }
-  }
-  const precision =
-    params["precision"] !== undefined
-      ? coercePrecision(params["precision"])
-      : undefined;
-  if (params["precision"] !== undefined && !precision) {
-    return fail(
-      "update_event",
-      "precision must be one of: exact, approx, unknown",
-    );
-  }
+  const precision = coercePrecision(params["precision"]);
   const visibleEvent = await visibleEventForWrite(eventId);
   if (!visibleEvent) return fail("update_event", NOT_FOUND);
   const codexIds = [

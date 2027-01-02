@@ -79,7 +79,10 @@ import {
   agentToolRequestIdInput,
   type AgentToolRequestIdInput,
 } from "@/../electron/shared/agentToolRequestId";
-import { normalizeMastraAgentWriteInput } from "@/../electron/shared/agentWriteNormalization";
+import {
+  agentWriteInputError,
+  normalizeMastraAgentWriteInput,
+} from "@/../electron/shared/agentWriteNormalization";
 import {
   agentCreateForeshadow,
   agentUpdateForeshadow,
@@ -590,13 +593,14 @@ async function createCodexEntryTool(
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const type = String(params["type"] ?? "").trim();
   const name = String(params["name"] ?? "").trim();
-  if (!type || !name) {
+  const inputError = agentWriteInputError("create_codex_entry", params);
+  if (inputError) {
     return {
       name: "create_codex_entry",
       content: null,
-      summary: "type and name are required",
+      summary: inputError,
       tokensUsed: 0,
-      error: "type and name are required",
+      error: inputError,
     };
   }
   const recordReceipt = context?.includeSourceBasis === true;
@@ -681,6 +685,16 @@ async function updateCodexEntryTool(
       summary: "id is required",
       tokensUsed: 0,
       error: "id is required",
+    };
+  }
+  const inputError = agentWriteInputError("update_codex_entry", params);
+  if (inputError) {
+    return {
+      name: "update_codex_entry",
+      content: null,
+      summary: inputError,
+      tokensUsed: 0,
+      error: inputError,
     };
   }
   const recordReceipt = context?.includeSourceBasis === true;
@@ -1065,13 +1079,14 @@ async function createSnippetTool(
   context?: ChatToolRunContext,
 ): Promise<Omit<ToolResult, "toolCallId">> {
   const title = String(params["title"] ?? "").trim();
-  if (!title) {
+  const inputError = agentWriteInputError("create_snippet", params);
+  if (inputError) {
     return {
       name: "create_snippet",
       content: null,
-      summary: "title is required",
+      summary: inputError,
       tokensUsed: 0,
-      error: "title is required",
+      error: inputError,
     };
   }
   try {
@@ -1261,13 +1276,14 @@ async function createForeshadowTool(
     };
   }
   const title = String(params["title"] ?? "").trim();
-  if (!title) {
+  const inputError = agentWriteInputError("create_foreshadow", params);
+  if (inputError) {
     return {
       name: "create_foreshadow",
       content: null,
-      summary: "title is required",
+      summary: inputError,
       tokensUsed: 0,
-      error: "title is required",
+      error: inputError,
     };
   }
   try {
@@ -1358,6 +1374,16 @@ async function updateForeshadowTool(
       summary: "id is required",
       tokensUsed: 0,
       error: "id is required",
+    };
+  }
+  const inputError = agentWriteInputError("update_foreshadow", params);
+  if (inputError) {
+    return {
+      name: "update_foreshadow",
+      content: null,
+      summary: inputError,
+      tokensUsed: 0,
+      error: inputError,
     };
   }
   const baseVersion = params["baseVersion"];

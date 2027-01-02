@@ -391,6 +391,21 @@ function run(name: string, turn = context(), params = fixtures[name][1]) {
   return executeTool(name, "call", params, grant, turn);
 }
 
+it.each([
+  ["update_codex_entry", "name"],
+  ["update_foreshadow", "title"],
+  ["update_event", "title"],
+] as const)("%s は空の %s を書く前に断る", async (name, field) => {
+  const result = await executeTool(
+    name,
+    "call",
+    { ...fixtures[name][1], [field]: " " },
+    grant,
+  );
+  expect(result.error).toBe(`${field} must not be empty`);
+  expect(m.invoke).not.toHaveBeenCalled();
+});
+
 type Guard = { allow(): boolean; cancelledValue: unknown };
 function dispatch(
   name: string,

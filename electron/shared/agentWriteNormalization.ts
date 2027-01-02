@@ -1,5 +1,14 @@
 import { agentMarkdownToProseMirrorJson } from "./agentMarkdownToProseMirror.js";
-import { defaultEventCreatePrecision } from "./chronicleEventDate.js";
+import {
+  CHRONICLE_EVENT_DATE_REQUIRED,
+  defaultEventCreatePrecision,
+  validEventCreateDates,
+} from "./chronicleEventDate.js";
+import {
+  EVENT_GRANULARITY_VALUES,
+  EVENT_KIND_VALUES,
+  EVENT_PRECISION_VALUES,
+} from "./chronicleEventValues.js";
 
 export { agentMarkdownToProseMirrorJson } from "./agentMarkdownToProseMirror.js";
 
@@ -50,12 +59,110 @@ export function eventUpdateNullError(
   return null;
 }
 
+const LOAD_BEARING_VALUES = ["critical", "supporting", "optional"];
+const EVENT_LINK_FIELDS = [
+  "primaryCodexId",
+  "locationCodexId",
+  "revealSceneId",
+] as const;
+const isOneOf = (values: readonly string[], value: unknown) =>
+  typeof value === "string" && values.includes(value);
+
+/** 伏線の重みの検査。断る時は AI へ返す文、通る時は null。 */
+export function loadBearingInputError(value: unknown): string | null {
+  return value == null || isOneOf(LOAD_BEARING_VALUES, value)
+    ? null
+    : `loadBearing must be one of critical|supporting|optional, got '${String(value)}'`;
+}
+
+/**
+ * 書込みの道具の引数の検査。断る時は AI へ返す文、通る時は null。従来の loop と Mastra の回で共有する。
+ * 値を黙って直したり落としたりすると許可の照合に合わないので、許可を使う前に断る。
+ */
+export function agentWriteInputError(
+  name: string,
+  input: Record<string, unknown>,
+): string | null {
+  const isBlank = (field: string) => !String(input[field] ?? "").trim();
+  const blankError = (...fields: string[]) => {
+    const field = fields.find((key) => input[key] != null && isBlank(key));
+    return field ? `${field} must not be empty` : null;
+  };
+  switch (name) {
+    case "create_codex_entry":
+      return isBlank("type") || isBlank("name")
+        ? "type and name are required"
+        : blankError("parentId");
+    case "update_codex_entry":
+      return blankError("name");
+    case "create_snippet":
+      return isBlank("title") ? "title is required" : blankError("sceneId");
+    case "create_foreshadow":
+      if (isBlank("title")) return "title is required";
+      return loadBearingInputError(input.loadBearing);
+    case "update_foreshadow":
+      return blankError("title") ?? loadBearingInputError(input.loadBearing);
+    case "create_event": {
+      if (isBlank("title")) return "title is required";
+      const idError = blankError(...EVENT_LINK_FIELDS);
+      if (idError) return idError;
+      if (
+        !validEventCreateDates(input) ||
+        [input.startGranularity, input.endGranularity].some(
+          (unit) =>
+            unit !== undefined && !isOneOf(EVENT_GRANULARITY_VALUES, unit),
+        )
+      )
+        return CHRONICLE_EVENT_DATE_REQUIRED;
+      break;
+    }
+    case "update_event": {
+      if (isBlank("eventId")) return "eventId is required";
+      const titleError = blankError("title");
+      if (titleError) return titleError;
+      // 空文字は結び付けを外す指定。空白だけの値は、外す指定とも ID とも扱わない。
+      const linkError = blankError(
+        ...EVENT_LINK_FIELDS.filter((field) => input[field] !== ""),
+      );
+      if (linkError) return linkError;
+      const { startTime, startGranularity, endGranularity } = input;
+      if (startTime !== undefined && !Number.isFinite(startTime))
+        return CHRONICLE_EVENT_DATE_REQUIRED;
+      const nullError = eventUpdateNullError(input);
+      if (nullError) return nullError;
+      if (
+        startGranularity === "none" ||
+        [startGranularity, endGranularity].some(
+          (unit) =>
+            unit !== undefined && !isOneOf(EVENT_GRANULARITY_VALUES, unit),
+        )
+      )
+        return CHRONICLE_EVENT_DATE_REQUIRED;
+      break;
+    }
+    default:
+      return null;
+  }
+  if (
+    input.precision !== undefined &&
+    !isOneOf(EVENT_PRECISION_VALUES, input.precision)
+  )
+    return `precision must be one of: ${EVENT_PRECISION_VALUES.join(", ")}`;
+  return input.kind == null || isOneOf(EVENT_KIND_VALUES, input.kind)
+    ? null
+    : `kind must be one of: ${EVENT_KIND_VALUES.join(", ")}`;
+}
+
 /** Convert public model tool fields to the native writer's established names. */
 export function normalizeMastraAgentWriteInput(
   name: string,
   input: Record<string, unknown>,
 ): Record<string, unknown> {
   const payload = { ...input };
+  // 許可の照合も、この欄は前後の空白を除いて比べる。
+  for (const field of ["title", "name", "type", "id", "eventId"])
+    if (typeof payload[field] === "string")
+      payload[field] = payload[field].trim();
   switch (name) {
     case "update_foreshadow":
       payload.foreshadowId = payload.id;
@@ -83,16 +190,13 @@ export function normalizeMastraAgentWriteInput(
       break;
     case "create_event":
     case "update_event":
-      if (name === "update_event") {
-        if (payload.startTime === null) {
-          throw new Error(
-            "invalid args `startTime` for command `agent_event_update`: expected a number",
-          );
+      if (name === "create_event") {
+        for (const field of ["participantCodexIds", "sceneIds"]) {
+          const ids = payload[field];
+          if (Array.isArray(ids))
+            payload[field] = ids.map((id) => String(id).trim()).filter(Boolean);
         }
-        const error = eventUpdateNullError(payload);
-        if (error) throw new Error(error);
-      } else if (payload.precision === undefined) {
-        payload.precision = defaultEventCreatePrecision(payload);
+        payload.precision ??= defaultEventCreatePrecision(payload);
       }
       if (payload.detail !== undefined && payload.detail !== null) {
         if (typeof payload.detail !== "string")
