@@ -284,7 +284,7 @@ export const shots = {
     product: () => evaluateSetupStrength(strength),
     live: async () => [
       prompts().foreshadow.buildEvaluateSetupStrengthPrompt(
-        await strengthInput(strength),
+        await strengthInput(strength, "ja"),
       ),
     ],
   },
