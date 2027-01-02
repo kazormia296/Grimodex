@@ -197,9 +197,16 @@ it("carries scene order through a drawn event and leaves touch links unconnected
     ...drawn,
     sceneBindings: [{ sceneId: "s", kind: "touch" as const }],
   };
+  const unclassified = {
+    ...drawn,
+    sceneBindings: [{ sceneId: "s", kind: "unclassified" as const }],
+  };
   const result = buildChronicleTemporalLayout(input([drawn], { scenes }));
   const touchResult = buildChronicleTemporalLayout(
     input([touched], { scenes }),
+  );
+  const unclassifiedResult = buildChronicleTemporalLayout(
+    input([unclassified], { scenes }),
   );
   expect(
     Object.fromEntries(result.sections.map(({ id, stage }) => [id, stage])),
@@ -214,6 +221,13 @@ it("carries scene order through a drawn event and leaves touch links unconnected
   ]);
   expect(touchResult.storageEventIds).toEqual(["e"]);
   expect(touchResult.sections.some(({ id }) => id === "e")).toBe(false);
+  expect(unclassifiedResult.storageEventIds).toEqual(["e"]);
+  expect(unclassifiedResult.sections.some(({ id }) => id === "e")).toBe(false);
+  expect(
+    unclassifiedResult.sections
+      .find(({ id }) => id === "s")
+      ?.reasons.some(({ kind }) => kind === "間に起きる"),
+  ).toBe(false);
 });
 
 it("rejects cyclic carried edges and deduplicates identical carried lines", () => {
