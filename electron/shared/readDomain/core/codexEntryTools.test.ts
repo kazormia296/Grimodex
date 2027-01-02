@@ -1,6 +1,7 @@
+import { createCodexToolExposure } from "./codexToolExposure.js";
 import { DatabaseSync } from "node:sqlite";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   CoreProjectRequiredError,
@@ -192,6 +193,14 @@ it("詳細の文字欄は、文書の保存値でも平文だけを返し、印�
     .run(stored);
   const expected = [{ field: "年齢", value: "十八歳 満年齢" }];
   expect(await details("e-public")).toEqual(expected);
+  // AI に渡す文だけを変え、保存値は文書のまま残す。
+  expect(
+    sqlite
+      .prepare(
+        "SELECT value FROM codex_detail_values WHERE entry_id = 'e-public'",
+      )
+      .get(),
+  ).toEqual({ value: stored });
   // 段階で解決した値も同じ。
   expect(await details("e-release")).toEqual(expected);
 
@@ -634,6 +643,288 @@ describe("get_codex_entry の共有 core", () => {
     const result = await getCodexEntry(h.ctx, { id: "e-public" });
     expect(h.treeReads()).toBe(3);
     expect(result.content).toMatchObject({ children: [{ id: "e-child" }] });
+  });
+});
+
+describe("出力する本文と詳細の平文化", () => {
+  const text = (value: string) => ({ type: "text", text: value });
+  const ruby = { type: "ruby", attrs: { base: "港", annotation: "みなと" } };
+  const mention = (id: string, kind = "codex") => ({
+    type: "mention",
+    attrs: { id, kind, label: "旧名" },
+  });
+  const doc = (...content: unknown[]) =>
+    JSON.stringify({ type: "doc", content: [{ type: "paragraph", content }] });
+  const span = (id: string, kind = "codex") =>
+    `<span data-type="mention" data-kind="${kind}" data-id="${id}">@旧名</span>`;
+  const name = `名<波>&"'`;
+
+  function fixture(body: string, value: string | null) {
+    const { ctx, sqlite } = harness();
+    sqlite
+      .prepare("update codex_entries set content = ? where id = 'e-public'")
+      .run(body);
+    sqlite
+      .prepare("update codex_detail_values set value = ? where id = 'v-public'")
+      .run(value);
+    const visibleCodexNames = vi.fn(
+      async (_project: string, ids: readonly string[]) =>
+        new Map(
+          ids.filter((id) => id.startsWith("ok")).map((id) => [id, name]),
+        ),
+    );
+    const ports = { ...ctx, visibleCodexNames };
+    const read = (id = "e-public") => getCodexEntry(ports, { id }, true);
+    return { sqlite, visibleCodexNames, read };
+  }
+
+  it("名前を見せた言及先は再開の露出に入り、名前を見せなかった言及先は入らない", async () => {
+    const { ctx, sqlite } = harness();
+    sqlite
+      .prepare("update codex_entries set content = ? where id = 'e-public'")
+      .run(doc(text("前"), mention("ok-link"), text("後"), mention("no-link")));
+    const insert = sqlite.prepare(
+      "insert into codex_entries (id, project_id, parent_id, type, name, aliases, excluded_aliases, readings, summary, content, icon, tags_cache, context_mode, children_budget, source_chat_message_id, notes, created_at, updated_at, version) values (?, 'p-main', null, 'character', ?, null, null, null, null, null, null, null, ?, null, null, null, ?, ?, 0)",
+    );
+    insert.run("ok-link", "見せる先", "always", T, T);
+    insert.run("no-link", "見せない先", "always", T, T);
+    const exposure = createCodexToolExposure();
+    const visibleCodexNames = vi.fn(
+      async (_project: string, ids: readonly string[]) =>
+        new Map(ids.filter((id) => id === "ok-link").map((id) => [id, name])),
+    );
+    await getCodexEntry(
+      { ...ctx, visibleCodexNames, exposure },
+      { id: "e-public" },
+      true,
+    );
+    const ids = exposure.finish()?.exposure.map((item) => item.entryId) ?? [];
+    expect(ids).toContain("ok-link");
+    expect(ids).not.toContain("no-link");
+  });
+
+  it("名前を見せた言及先の露出が判定で欠けたら、露出を返さない", async () => {
+    const { ctx, sqlite } = harness();
+    sqlite
+      .prepare("update codex_entries set content = ? where id = 'e-public'")
+      .run(doc(text("前"), mention("hid-link"), text("後")));
+    sqlite
+      .prepare(
+        "insert into codex_entries (id, project_id, parent_id, type, name, aliases, excluded_aliases, readings, summary, content, icon, tags_cache, context_mode, children_budget, source_chat_message_id, notes, created_at, updated_at, version) values ('hid-link', 'p-main', null, 'character', '隠す先', null, null, null, null, null, null, null, 'hidden', null, null, null, ?, ?, 0)",
+      )
+      .run(T, T);
+    const exposure = createCodexToolExposure();
+    const visibleCodexNames = vi.fn(
+      async (_project: string, ids: readonly string[]) =>
+        new Map(ids.filter((id) => id === "hid-link").map((id) => [id, name])),
+    );
+    await getCodexEntry(
+      { ...ctx, visibleCodexNames, exposure },
+      { id: "e-public" },
+      true,
+    );
+    expect(exposure.finish()).toBeUndefined();
+  });
+
+  it.each([" 平文  \n", "2024", "a<b", "", null, "選択肢A"])(
+    "doc と保存 HTML 以外の詳細値 %j はそのまま",
+    async (value) => {
+      const h = fixture(document("本文"), value);
+      if (value === "選択肢A")
+        h.sqlite.exec(
+          "update codex_detail_definitions set field_type = 'dropdown'",
+        );
+      expect((await h.read()).content).toMatchObject({
+        details: [{ field: "年齢", value }],
+      });
+      expect(h.visibleCodexNames).not.toHaveBeenCalled();
+    },
+  );
+
+  it("詳細の文書の改行（hardBreak）は、前後を空白で分けて渡す", async () => {
+    const hardBreakDoc = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [text("身長180cm"), { type: "hardBreak" }, text("体重70kg")],
+        },
+      ],
+    });
+    const h = fixture(document("本文"), hardBreakDoc);
+    expect((await h.read()).content).toMatchObject({
+      details: [{ field: "年齢", value: "身長180cm 体重70kg" }],
+    });
+  });
+
+  it("壊れた節と印の属性を含む詳細の文書は、JSON を出さず平文だけを渡す", async () => {
+    const brokenDoc = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "前",
+              marks: [{ type: "authorship", attrs: { chatMessageId: "m1" } }],
+            },
+            null,
+            { type: "text", text: "後" },
+          ],
+        },
+      ],
+    });
+    const h = fixture(document("本文"), brokenDoc);
+    const result = await h.read();
+    expect(result.content).toMatchObject({
+      details: [{ field: "年齢", value: "前 後" }],
+    });
+    expect(JSON.stringify(result.content)).not.toContain("chatMessageId");
+  });
+
+  // 型の付いたオブジェクトの文字列は、文字欄では平文にして空になる（master の扱い）。直さず引き継ぎに記録する。
+  it.each(["{}", '{"type":"other"}'])(
+    "文字欄の型の付いたオブジェクト %j は AI に渡す値が空になり、保存値は変わらない",
+    async (value) => {
+      const h = fixture(document("本文"), value);
+      expect((await h.read()).content).toMatchObject({
+        details: [{ field: "年齢", value: "" }],
+      });
+      expect(
+        h.sqlite
+          .prepare(
+            "SELECT value FROM codex_detail_values WHERE entry_id = 'e-public'",
+          )
+          .get(),
+      ).toEqual({ value });
+    },
+  );
+
+  it("本文・doc・HTML の出力対象だけを一括で引き、参照 id は変換しない", async () => {
+    const h = fixture(
+      doc(text("前"), mention("ok1"), ruby, mention("ok1"), text("後")),
+      doc(text("東"), ruby, mention("ok2"), mention("s", "scene"), text("へ")),
+    );
+    h.sqlite.exec(`
+      insert into codex_detail_definitions (id,project_id,type_slug,name,field_type,include_in_context,version) values
+        ('html','p-main','character','説明','text',1,0),
+        ('ref','p-main','character','参照','codex_reference',1,0),
+        ('hidden','p-main','character','不可','codex_reference',1,0);
+    `);
+    const ref = `<p>${span("ref-id")}</p>`;
+    h.sqlite
+      .prepare(
+        "insert into codex_entries (id,project_id,context_mode) values (?, 'p-main','mentioned')",
+      )
+      .run(ref);
+    const add = h.sqlite.prepare(
+      "insert into codex_detail_values values (?, 'e-public', ?, ?, 0, null, null)",
+    );
+    add.run(
+      "v1",
+      "html",
+      `<p>${span("ok3")}${span("s", "scene")}</p><p>次<br><br></p>`,
+    );
+    add.run("v2", "ref", ref);
+    add.run("v3", "hidden", doc(mention("hidden-ref")));
+    add.run("v4", "d-private", doc(mention("private")));
+    const result = await h.read();
+    expect(result.content).toMatchObject({
+      body: `前@${name}港@${name}後`,
+      details: [
+        { field: "年齢", value: `東港@${name}へ` },
+        { field: "説明", value: `@${name} 次` },
+        { field: "参照", value: ref },
+      ],
+    });
+    expect(h.visibleCodexNames).toHaveBeenCalledTimes(1);
+    expect(h.visibleCodexNames.mock.calls[0]![0]).toBe("p-main");
+    expect([...h.visibleCodexNames.mock.calls[0]![1]].sort()).toEqual([
+      "ok1",
+      "ok2",
+      "ok3",
+    ]);
+    expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
+  });
+
+  it("公開 Phase の上書き値と本文だけを解決する", async () => {
+    const h = fixture("", null);
+    h.sqlite
+      .prepare(
+        "update codex_detail_values set value = ? where id = 'v-release-base'",
+      )
+      .run(doc(mention("base")));
+    h.sqlite
+      .prepare("update codex_phase_detail_overrides set value = ?")
+      .run(doc(ruby, mention("ok")));
+    h.sqlite
+      .prepare(
+        "update codex_entry_phases set content_override = ? where id = 'ph-release'",
+      )
+      .run(`<p>前${span("ok")}後</p>`);
+    expect((await h.read("e-release")).content).toMatchObject({
+      body: `前@${name}後`,
+      details: [{ field: "年齢", value: `港@${name}` }],
+    });
+    expect(h.visibleCodexNames.mock.calls).toEqual([["p-main", ["ok"]]]);
+  });
+
+  it.each([false, true])(
+    "名前が無い時と取得失敗時はラベルも id も返さない (失敗: %s)",
+    async (fail) => {
+      const h = fixture(
+        doc(
+          text("前"),
+          mention("不可id"),
+          mention("場面id", "scene"),
+          text("後"),
+        ),
+        `<p>残る${span("不可id")}</p>`,
+      );
+      if (fail)
+        h.visibleCodexNames.mockRejectedValueOnce(new Error("取得失敗"));
+      const result = await h.read();
+      expect(JSON.stringify(result)).not.toMatch(/旧名|不可id|場面id/);
+      expect(result.content).toMatchObject({
+        body: "前後",
+        details: [{ value: "残る" }],
+      });
+      expect(h.visibleCodexNames.mock.calls).toEqual([["p-main", ["不可id"]]]);
+    },
+  );
+
+  it.each([
+    ["  平文 \n  次  ", "平文 次"],
+    ["2024", "2024"],
+    [
+      `<p>東<ruby>港<rt>みなと</rt></ruby>${span("ok")}</p><p> 次 </p>`,
+      `東港@${name} 次`,
+    ],
+    [doc(text("前"), null, { content: 42 }, text("後")), "前 後"],
+    ['  {"type":"doc",壊れた本文', ""],
+  ])("本文 %s を一行で読む", async (input, body) => {
+    expect((await fixture(input, null).read()).content).toMatchObject({ body });
+  });
+
+  it("言及なしの本文と共有抽出器の既存の区切り・読めない時の結果を保つ", async () => {
+    const input = doc(
+      text("一"),
+      text("二"),
+      ruby,
+      text("三"),
+      { type: "hardBreak" },
+      text("四  \n五"),
+    );
+    expect((await fixture(input, null).read()).content).toMatchObject({
+      body: "一 二港三 四 五",
+    });
+    expect(extractPlainText(input)).toBe("一 二港三 四 五");
+    expect(extractPlainText(doc(text("前"), mention("ok"), text("後")))).toBe(
+      "前 後",
+    );
+    expect(extractPlainText("<p>本文</p>")).toBe("");
+    expect(extractPlainText("平文")).toBe("");
   });
 });
 

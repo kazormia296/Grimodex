@@ -170,26 +170,28 @@ export async function createTurnReadBindings(
         return events;
       },
     };
+    const visibleCodexNames: CoreCodexEntryContext["visibleCodexNames"] =
+      async (projectId, ids) => {
+        try {
+          const rows = await ctx.chronicle.getCodexNameRows(projectId);
+          const hidden = await listHiddenCodexIds(codexEntry, {
+            projectId,
+            entryIds: ids,
+            sceneId: turn.inputs.currentSceneId,
+          });
+          const requested = new Set(ids);
+          const names = new Map<string, string>();
+          for (const { id, name } of rows) {
+            if (requested.has(id) && !hidden.has(id)) names.set(id, name);
+          }
+          return names;
+        } catch {
+          return new Map();
+        }
+      };
     const executors: Readonly<Record<M4ReadToolName, CoreReadExecutor>> = {
       ...createReadExecutors({
-        visibleCodexNames: async (projectId, ids) => {
-          try {
-            const rows = await ctx.chronicle.getCodexNameRows(projectId);
-            const hidden = await listHiddenCodexIds(codexEntry, {
-              projectId,
-              entryIds: ids,
-              sceneId: turn.inputs.currentSceneId,
-            });
-            const requested = new Set(ids);
-            const names = new Map<string, string>();
-            for (const { id, name } of rows) {
-              if (requested.has(id) && !hidden.has(id)) names.set(id, name);
-            }
-            return names;
-          } catch {
-            return new Map();
-          }
-        },
+        visibleCodexNames,
         getDb: () => db,
         getTreeState: ctx.getTreeState,
         body,
@@ -204,7 +206,7 @@ export async function createTurnReadBindings(
           native,
         }),
       ),
-      ...createCodexEntryExecutors(codexEntry),
+      ...createCodexEntryExecutors({ ...codexEntry, visibleCodexNames }),
       ...createChronicleReadExecutors({
         ...ctx,
         chronicle,

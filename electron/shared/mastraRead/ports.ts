@@ -283,7 +283,10 @@ export type CoreCodexVisibilityPorts = Pick<
  * 切り替わりうるため `getProjectEpoch` を渡す。Main は turn の入力から組み立て、epoch を持たない。
  */
 export type CoreCodexEntryContext = Omit<CoreCodexVisibilityPorts, "codex"> &
-  Pick<CoreReadPorts, "getTreeState" | "countTokens"> & {
+  Pick<
+    CoreReadContext,
+    "getTreeState" | "countTokens" | "visibleCodexNames"
+  > & {
     readonly codex: CoreCodexData & CoreCodexDetailData;
     readonly extractPlainText: (json: string) => string;
   };

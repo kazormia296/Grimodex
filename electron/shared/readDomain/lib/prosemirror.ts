@@ -31,7 +31,7 @@ export function prosemirrorToThreadNoteText(
   return toPlainText(content, false, names);
 }
 
-function mayContainMention(content: string): boolean {
+export function mayContainMention(content: string): boolean {
   return (
     typeof content === "string" &&
     content.trimStart().startsWith("{") &&
@@ -95,14 +95,14 @@ export function prosemirrorToSavedQueryText(content: string): string {
   }
 }
 
-interface ProseMirrorNode {
+export interface ProseMirrorNode {
   type?: string;
   text?: string;
   attrs?: { base?: unknown; id?: unknown; kind?: unknown };
   content?: ProseMirrorNode[];
 }
 
-function codexId({ attrs }: ProseMirrorNode): string | undefined {
+export function codexId({ attrs }: ProseMirrorNode): string | undefined {
   if ((attrs?.kind ?? "codex") !== "codex") return;
   if (typeof attrs?.id === "string" && attrs.id) return attrs.id;
 }
