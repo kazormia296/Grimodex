@@ -751,7 +751,7 @@ interface ChapterAuditRequest {
   scenes: Array<{
     sceneId: string;
     title: string;
-    bodyText: string;  // フル本文（prosemirrorToText で平文変換済み）
+    bodyText: string;  // ビートを除いたフル本文（prosemirrorToSceneText で平文変換済み）
     orderIndex: number;
   }>;
   existingForeshadows: Array<{ id: string; title: string; intent: string | null }>;  // 除外リスト
@@ -760,6 +760,8 @@ interface ChapterAuditRequest {
 ```
 
 空シーン（bodyText 空文字）は送信前に除外。章全体が空の場合は即時 `[]` を返す。
+
+`withoutSceneBeats` で本文中のビートを外してから平文にするので、ビートしかないシーンも空シーンと同じに扱う。ビートから生成した本文は残す。関連 Codex の照合も、ビートを除いた本文で行う。既存伏線の除外リストは設置の登録から作るため、Setup がビートの中だけにある伏線も残る。
 
 **出力**
 
@@ -1196,7 +1198,7 @@ Phase 1 デフォルトは執筆モード。
   - 二重送信防止: `proposingForForeshadowIds: Set<string>` を store に追加（`evaluatingSetupIds` パターン踏襲）
 
 - **B. AI 監査パス（`auditChapter`）**
-  - 章配下の全シーン本文を AI に渡し、登録漏れ伏線候補を JSON で取得
+  - 章配下の全シーンの、ビートを除いた本文を AI に渡し、登録漏れ伏線候補を JSON で取得
   - 入力: `ChapterAuditRequest`（chapterId / scenes / existingForeshadows / relatedCodex）
   - 出力: `AuditCandidate[]`（suggestedTitle / suggestedIntent / evidenceSceneId / evidenceExcerpt / rationale / confidence）
   - 空シーン（bodyText 空文字）は事前除外
