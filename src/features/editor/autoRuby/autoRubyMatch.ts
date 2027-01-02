@@ -1,4 +1,5 @@
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import type { Mapping } from "@tiptap/pm/transform";
 import {
   createCodexMatcher,
   excludedAliasColumnUnreadable,
@@ -10,11 +11,15 @@ import {
   normalizeReading,
   resolveReadingForSurface,
   resolveUnsetReadingTargetForSurface,
+  surfacesForEntry,
 } from "@/features/codex/reading";
 import { flattenDocForCodex } from "../codexDocFlatten";
 
 /** 照合と読みの両方に要る、Codex の軽量行（codexStore.completionTargets の形）。 */
-export type AutoRubyEntry = CodexMatchTarget & { readings?: string | null };
+export type AutoRubyEntry = CodexMatchTarget & {
+  readings?: string | null;
+  contextMode?: string | null;
+};
 
 /** 作者が今回の入力で打った範囲。 */
 export interface TypedRange {
@@ -55,20 +60,29 @@ let cached: {
   entries: readonly AutoRubyEntry[];
   match: (text: string) => CodexMatch[];
   surfaces: string[];
+  hidden: Set<string>;
   longest: number;
 } | null = null;
 
 /** 項目一覧が同じ間は、照合の正規表現を作り直さない。 */
 function matcherFor(entries: readonly AutoRubyEntry[]) {
   if (cached?.entries !== entries) {
-    const surfaces = entries.flatMap((entry) => [
-      entry.name,
-      ...parseAliases(entry.aliases),
-    ]);
+    const hidden = new Set<string>();
+    const surfaces = entries.flatMap((entry) => {
+      const aliases = parseAliases(entry.aliases);
+      if (entry.contextMode === "hidden") {
+        const excluded = new Set(parseAliases(entry.excludedAliases));
+        for (const name of surfacesForEntry(entry.name, aliases)) {
+          if (!excluded.has(name)) hidden.add(name);
+        }
+      }
+      return [entry.name, ...aliases];
+    });
     cached = {
       entries,
       match: createCodexMatcher([...entries]),
       surfaces,
+      hidden,
       longest: Math.max(0, ...surfaces.map((surface) => surface.length)),
     };
   }
@@ -140,22 +154,27 @@ function kanaAliases(entry: AutoRubyEntry): string[] {
   ];
 }
 
-/** その表記が、pos より前に名前として出ているか（ルビの親文字も数え、Beat の中は数えない）。 */
-function appearsBefore(
+/** 付与候補が残った時だけ初出をまとめて引き、同じ確定中のルビによる位置の変化を追う。 */
+export function createAppearsBefore(
   doc: ProseMirrorNode,
-  pos: number,
-  surface: string,
-  match: (text: string) => CodexMatch[],
-): boolean {
-  const { text, flatPmPos } = flattenDocForCodex(doc);
-  if (text.indexOf(surface) < 0) return false;
-  return match(text).some(
-    (m) =>
-      flatPmPos[m.from]! < pos &&
-      text.slice(m.from, m.to) === surface &&
-      looksLikeName(surface, text[m.to]) &&
-      !isInside(doc, flatPmPos[m.from]!, "sceneBeat"),
-  );
+  entries: readonly AutoRubyEntry[],
+  mapping: Mapping,
+) {
+  let first: Map<string, number> | undefined;
+  return (pos: number, surface: string): boolean => {
+    if (!first) {
+      first = new Map();
+      const { text, flatPmPos } = flattenDocForCodex(doc);
+      for (const m of matcherFor(entries).match(text)) {
+        const name = text.slice(m.from, m.to);
+        if (first.has(name) || !looksLikeName(name, text[m.to])) continue;
+        const from = flatPmPos[m.from]!;
+        if (!isInside(doc, from, "sceneBeat")) first.set(name, from);
+      }
+    }
+    const from = first.get(surface);
+    return from !== undefined && mapping.map(from, -1) < pos;
+  };
 }
 
 /**
@@ -170,9 +189,10 @@ export function findAutoRuby(
   caret: number | null,
   entries: readonly AutoRubyEntry[],
   shouldAsk: (entryId: string, surface: string) => boolean,
+  appearsBefore: (pos: number, surface: string) => boolean,
 ): AutoRubyResult | null {
   if (entries.length === 0 || !doc.type.schema.nodes.ruby) return null;
-  const { match, surfaces } = matcherFor(entries);
+  const { match, surfaces, hidden } = matcherFor(entries);
   let found: AutoRubyResult | null = null;
 
   doc.nodesBetween(typed.from, typed.to, (block, blockPos) => {
@@ -187,7 +207,7 @@ export function findAutoRuby(
       if (to <= typed.from || from >= typed.to) continue;
       const surface = text.slice(m.from, m.to);
       if (to - from !== surface.length) continue;
-      if (KANA_ONLY.test(surface)) continue;
+      if (hidden.has(surface) || KANA_ONLY.test(surface)) continue;
       if (!looksLikeName(surface, text[m.to])) continue;
 
       if (
@@ -222,7 +242,7 @@ export function findAutoRuby(
         result = { kind: "ask", ...name, entryId: entry.id, aliases };
       }
       // 場面の全文を見るのは、ここまで残った名前だけ。
-      if (appearsBefore(doc, from, surface, match)) continue;
+      if (appearsBefore(from, surface)) continue;
       found = result;
       return false;
     }
@@ -237,8 +257,9 @@ export function findFirstName(
   surface: string,
   entries: readonly AutoRubyEntry[],
 ): AutoRubyName | null {
+  const { match, hidden } = matcherFor(entries);
+  if (hidden.has(surface)) return null;
   const { text, flatPmPos } = flattenDocForCodex(doc);
-  const { match } = matcherFor(entries);
   for (const m of match(text)) {
     if (text.slice(m.from, m.to) !== surface) continue;
     if (!looksLikeName(surface, text[m.to])) continue;

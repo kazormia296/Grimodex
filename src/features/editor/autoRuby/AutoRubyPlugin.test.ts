@@ -3,6 +3,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Editor } from "@tiptap/core";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createAiEditedPlugin } from "@/features/attribution/AiEditedPlugin";
+import { useSettingsStore } from "@/features/settings/settingsStore";
+import { convertBeatToText, moveBeatToPosition } from "../beat/beatOperations";
+import { buildCodexCompletionIndex } from "../codexCompletion/codexCompletionIndex";
+import {
+  codexCompletionKey,
+  createCodexCompletionPlugin,
+} from "../codexCompletion/CodexCompletionPlugin";
+import { resolveParagraphAtPos } from "../reorder/paragraphFlat";
+import { buildParagraphReorderTransaction } from "../reorder/reorderTransaction";
+import * as flatten from "../codexDocFlatten";
+import { swapBlockAt } from "../ParagraphMoveExtension";
 import { removeRubyAt, rubyTargetAt } from "../rubyRange";
 import { autoRubyKey, createAutoRubyPlugin } from "./AutoRubyPlugin";
 import type { AutoRubyEntry } from "./autoRubyMatch";
@@ -67,6 +78,22 @@ describe("自動ルビ", () => {
     editor.view.dispatch(editor.state.tr.insertText(text));
     vi.advanceTimersByTime(100);
   };
+  const inputRule = (text: string) => {
+    const { view } = editor;
+    const { from, to } = view.state.selection;
+    expect(
+      view.someProp("handleTextInput", (handle) =>
+        handle(view, from, to, text, () => view.state.tr.insertText(text)),
+      ),
+    ).toBe(true);
+  };
+  const commit = (text: string) => {
+    const { view } = editor;
+    view.dom.dispatchEvent(new Event("compositionstart"));
+    view.dispatch(view.state.tr.insertText(text).setMeta("composition", 1));
+    view.dom.dispatchEvent(new Event("compositionend"));
+    vi.advanceTimersByTime(10);
+  };
   const show = () => {
     const blocks: string[] = [];
     editor.state.doc.forEach((block) => {
@@ -101,6 +128,220 @@ describe("自動ルビ", () => {
     expect(show()).toBe("[霧島|きりしま]は笑った。");
     type("霧島は帰った。");
     expect(show()).toBe("[霧島|きりしま]は笑った。霧島は帰った。");
+  });
+
+  it("自動で入った閉じ括弧を打って通過した時も、直前の名前に付ける", () => {
+    inputRule("「");
+    type("霧島");
+    inputRule("」");
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("「[霧島|きりしま]」");
+  });
+
+  it("閉じ括弧までまとめて確定して重複を消した時も付ける", () => {
+    inputRule("「");
+    commit("霧島」");
+    vi.advanceTimersByTime(300);
+    expect(show()).toBe("「[霧島|きりしま]」");
+  });
+
+  it("開き括弧まで確定して対を補った時も付ける", () => {
+    commit("霧島「");
+    vi.advanceTimersByTime(300);
+    expect(show()).toBe("[霧島|きりしま]「」");
+  });
+
+  it("末尾を一字消して打ち直すまで、残った字を覚えている", () => {
+    type("霧島");
+    editor.view.dispatch(editor.state.tr.delete(2, 3));
+    expect(autoRubyKey.getState(editor.state)?.typed).toEqual({
+      from: 1,
+      to: 2,
+    });
+    type("島は");
+    expect(show()).toBe("[霧島|きりしま]は");
+  });
+
+  it("確定直後に一字消しても、残った名前に静まってから付ける", () => {
+    commit("霧島は。");
+    editor.view.dispatch(editor.state.tr.delete(4, 5));
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("霧島は");
+    vi.advanceTimersByTime(200);
+    expect(show()).toBe("[霧島|きりしま]は");
+  });
+
+  it("Tab で確定した Codex の補完にも次の字で付ける", () => {
+    const index = buildCodexCompletionIndex([
+      { id: "k", name: "霧島", type: "character" },
+    ]);
+    const plugin = createCodexCompletionPlugin(() => index);
+    editor.registerPlugin(plugin);
+    editor.view.dispatch(
+      editor.state.tr.setMeta(codexCompletionKey, { type: "focus" }),
+    );
+    type("霧");
+    const tab = new KeyboardEvent("keydown", { key: "Tab" });
+    expect(plugin.props.handleKeyDown?.call(plugin, editor.view, tab)).toBe(
+      true,
+    );
+    expect(show()).toBe("霧島");
+    type("は");
+    expect(show()).toBe("[霧島|きりしま]は");
+  });
+
+  it("Shift+Enter の改行の直前にも付ける", () => {
+    type("霧島");
+    expect(editor.commands.setHardBreak()).toBe(true);
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("[霧島|きりしま]");
+    expect(editor.state.doc.firstChild?.lastChild?.type.name).toBe("hardBreak");
+  });
+
+  it("引用符の入力変換でも待っていた名前に付ける", () => {
+    const { cache } = useSettingsStore.getState();
+    useSettingsStore.setState({
+      cache: { ...cache, "editor.smartQuotes": "true" },
+    });
+    try {
+      type("霧島");
+      inputRule('"');
+      vi.advanceTimersByTime(100);
+      expect(show()).toBe("[霧島|きりしま]“");
+    } finally {
+      useSettingsStore.setState({ cache });
+    }
+  });
+
+  it("青空記法の変換より前の名前も残し、指定の読みを保つ", () => {
+    editor.view.dispatch(editor.state.tr.insertText("霧島は｜月《つき"));
+    inputRule("》");
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("[霧島|きりしま]は[月|つき]");
+  });
+
+  it("名前の末尾から一字を選んで打ち直せる", () => {
+    type("霧島");
+    editor.commands.setTextSelection({ from: 3, to: 2 });
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("霧島");
+    type("山");
+    expect(show()).toBe("霧山");
+  });
+
+  it("段落を移しても、外したルビを付け直さない", () => {
+    start("<p>朝。</p><p></p>");
+    type("霧島は");
+    expect(
+      removeRubyAt(editor.view, rubyTargetAt(editor.state.doc, 5, [])!),
+    ).toBe(true);
+    expect(swapBlockAt(editor.view, 1, -1)).toBe(true);
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("霧島は/朝。");
+  });
+
+  it("変換の確定で読みの範囲を置き換えた時は付ける", () => {
+    start("<p>きりしま</p>");
+    editor.view.dispatch(
+      editor.state.tr.insertText("霧島は", 1, 5).setMeta("composition", 1),
+    );
+    vi.advanceTimersByTime(300);
+    expect(show()).toBe("[霧島|きりしま]は");
+  });
+
+  it("段落を移しても待っていた名前だけが移動先に残る", () => {
+    start("<p>明は</p><p></p>");
+    type("霧島");
+    editor.commands.moveLineUp();
+    type("は");
+    expect(show()).toBe("[霧島|きりしま]は/明は");
+  });
+
+  it("並べ替えでは打った部分だけを移動先に写す", () => {
+    start("<p>明は</p>");
+    type("霧島");
+    const result = buildParagraphReorderTransaction(
+      editor.state,
+      resolveParagraphAtPos(editor.state, 0)!,
+      [
+        { from: 0, to: 2, surface: "明は" },
+        { from: 2, to: 4, surface: "霧島" },
+      ],
+      [1, 0],
+    );
+    editor.view.dispatch(result!.tr);
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("[霧島|きりしま]明は");
+  });
+
+  it("一括置換の挿入は対象にせず、置換されなかった名前だけに付ける", () => {
+    editor.view.dispatch(editor.state.tr.insertText("霧島は榛名は澪は"));
+    editor.commands.setFindQuery("榛名");
+    editor.commands.replaceAll("明");
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("[霧島|きりしま]は明は[澪|みお]は");
+  });
+
+  it("Lint の修正で待っていた文字がすべて置き換わったら範囲を捨てる", () => {
+    type("霧島");
+    editor.view.dispatch(
+      editor.state.tr.insertText("明は", 1, 3).setMeta("lintFix", true),
+    );
+    expect(autoRubyKey.getState(editor.state)?.typed).toBeNull();
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("明は");
+  });
+
+  it.each([
+    ["別の段落", 5, "[霧島|きりしま]は/明は/"],
+    ["ビート内", 3, "/明は[霧島|きりしま]は/"],
+  ] as const)(
+    "ビートの移動と文字化をまたいで%sで打った所だけを追う",
+    (_, pos, expected) => {
+      start({
+        type: "doc",
+        content: [
+          {
+            type: "sceneBeat",
+            attrs: { id: "b" },
+            content: [{ type: "text", text: "明は" }],
+          },
+          { type: "paragraph" },
+        ],
+      });
+      editor.commands.setTextSelection(pos);
+      editor.view.dispatch(editor.state.tr.insertText("霧島は"));
+      expect(
+        moveBeatToPosition(editor, "b", editor.state.doc.content.size),
+      ).toBe(true);
+      expect(convertBeatToText(editor, "b")).toBe(true);
+      vi.advanceTimersByTime(100);
+      expect(show()).toBe(expected);
+    },
+  );
+
+  it("ビートを段落に変えても付けない", () => {
+    start({
+      type: "doc",
+      content: [
+        {
+          type: "sceneBeat",
+          attrs: { id: "b" },
+          content: [{ type: "text", text: "霧島は" }],
+        },
+      ],
+    });
+    expect(convertBeatToText(editor, "b")).toBe(true);
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("霧島は/");
+  });
+
+  it("一括置換した名前には付けない", () => {
+    start("<p>榛名は榛名を</p>");
+    editor.commands.setFindQuery("榛名");
+    editor.commands.replaceAll("霧島");
+    vi.advanceTimersByTime(100);
+    expect(show()).toBe("霧島は霧島を");
   });
 
   it("別名ごとに初出を数える", () => {
@@ -139,6 +380,22 @@ describe("自動ルビ", () => {
   it("まとめて確定した文の、複数の名前に付ける", () => {
     type("朝、霧島は澪を見た。");
     expect(show()).toBe("朝、[霧島|きりしま]は[澪|みお]を見た。");
+  });
+
+  it("複数の候補と既出の名前があっても、確定ごとに全文を一度だけ調べる", () => {
+    start("<p>明は来た。</p><p></p>");
+    const spy = vi.spyOn(flatten, "flattenDocForCodex");
+    try {
+      type("明は霧島と澪を見た。霧島は");
+      expect(show()).toBe(
+        "明は来た。/明は[霧島|きりしま]と[澪|みお]を見た。霧島は",
+      );
+      expect(
+        spy.mock.calls.filter(([node]) => node.type.name === "doc"),
+      ).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("長く打ち続けても、見直す範囲はキャレットの近くだけ", () => {
@@ -240,6 +497,30 @@ describe("自動ルビ", () => {
       type("笑った。");
       expect(show()).toBe("霧島は笑った。");
     }
+  });
+
+  it("同じ読みでも、表記の一致する別名が一つでも hidden なら付けない", () => {
+    entries = [
+      entry("x", "霧島", "きりしま"),
+      { ...MIO, contextMode: "hidden" },
+    ];
+    type("霧島は");
+    expect(show()).toBe("霧島は");
+  });
+
+  it("hidden の長い名前まで待ち、その読みを聞かない", () => {
+    entries = [
+      MIO,
+      {
+        ...entry("j", "霧島神宮", null, [["じんぐう"]]),
+        contextMode: "hidden",
+      },
+    ];
+    type("霧島神");
+    expect(show()).toBe("霧島神");
+    type("宮へ");
+    expect(show()).toBe("霧島神宮へ");
+    expect(onAsk).not.toHaveBeenCalled();
   });
 
   it("同じ表記で読みの違う項目があれば、付けも聞きもしない", () => {

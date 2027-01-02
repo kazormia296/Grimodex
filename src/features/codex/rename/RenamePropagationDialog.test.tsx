@@ -184,6 +184,79 @@ describe("RenamePropagationDialog のルビの付いた名前", () => {
     );
   });
 
+  it("読みが複数ならルビの行だけ既定で外し、選び直しても未編集の欄で読みを統一しない", async () => {
+    h.apply.mockResolvedValue({ applied: 3 });
+    const occurrences = [undefined, "きりしま", "あいつ"].map(
+      (rubyReading, i) => ({
+        ...occurrence,
+        hit: "霧島",
+        from: i * 3,
+        to: i * 3 + 2,
+        rubyReading,
+      }),
+    );
+    useRenamePropagationStore.getState().open({
+      entryId: "e1",
+      oldName: "霧島",
+      newName: "榛名",
+      result: { occurrences, ambiguous: false },
+    });
+    render(<RenamePropagationDialog />);
+    const rows = await screen.findAllByRole("checkbox");
+    expect(rows[0]).toBeChecked();
+    expect.soft(rows[1]).not.toBeChecked();
+    expect.soft(rows[2]).not.toBeChecked();
+    await userEvent.click(
+      screen.getByText(i18next.t("codex.rename.selectAll")),
+    );
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: i18next.t("codex.rename.applyButton", { count: 3 }),
+      }),
+    );
+    expect(h.apply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        selected: occurrences,
+        rubyReading: undefined,
+      }),
+    );
+  });
+
+  it("読みの欄を初期値に書き戻した時は選んだ行をその読みに揃える", async () => {
+    h.apply.mockResolvedValue({ applied: 2 });
+    const occurrences = ["きりしま", "あいつ"].map((rubyReading, i) => ({
+      ...occurrence,
+      hit: "霧島",
+      from: i * 3,
+      to: i * 3 + 2,
+      rubyReading,
+    }));
+    useRenamePropagationStore.getState().open({
+      entryId: "e1",
+      oldName: "霧島",
+      newName: "榛名",
+      result: { occurrences, ambiguous: false },
+    });
+    render(<RenamePropagationDialog />);
+    const input = await screen.findByTestId("rename-ruby-reading");
+    await userEvent.clear(input);
+    await userEvent.type(input, "きりしま");
+    await userEvent.click(
+      screen.getByText(i18next.t("codex.rename.selectAll")),
+    );
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: i18next.t("codex.rename.applyButton", { count: 2 }),
+      }),
+    );
+    expect(h.apply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        selected: occurrences,
+        rubyReading: "きりしま",
+      }),
+    );
+  });
+
   it("ルビの付いた名前が無ければ、欄を出さない", async () => {
     h.apply.mockResolvedValue({ applied: 1, skipped: 0 });
     await openAndApply();

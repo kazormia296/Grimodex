@@ -18,6 +18,8 @@ import {
 export const AUTO_RUBY_SETTING_KEY = "editor.autoRuby";
 
 const ASK_TOAST_ID = "auto-ruby-reading";
+// 縦並びでは複数のエディタが同じトースト欄を使う。
+let currentQuestion: symbol | undefined;
 const ASK_DURATION_MS = 20000;
 const COMPOSITION_RETRY_MS = 300;
 
@@ -44,11 +46,18 @@ export function useAutoRuby(
     if (!editor || editor.isDestroyed || !enabled) return;
     // 答えずに閉じた名前を、同じ場面で何度も聞かない。別の場面では、もう一度聞く。
     const asked = new Set<string>();
+    let disposed = false;
+    let question: symbol | undefined;
+    const retries = new Set<ReturnType<typeof setTimeout>>();
 
     const apply = (surface: string, reading: string) => {
-      if (editor.isDestroyed) return;
+      if (disposed || editor.isDestroyed) return;
       if (isEditorComposing(editor)) {
-        setTimeout(() => apply(surface, reading), COMPOSITION_RETRY_MS);
+        const timer = setTimeout(() => {
+          retries.delete(timer);
+          apply(surface, reading);
+        }, COMPOSITION_RETRY_MS);
+        retries.add(timer);
         return;
       }
       const name = findFirstName(
@@ -66,8 +75,16 @@ export function useAutoRuby(
       asked.add(`${entryId}\n${surface}`);
       const readings = [...new Set(aliases.map(normalizeReading))];
       const translate = tRef.current;
-      const accept = async (reading: string) => {
+      const token = Symbol();
+      question = currentQuestion = token;
+      const close = () => {
+        if (currentQuestion !== token) return false;
+        currentQuestion = undefined;
         toast.dismiss(ASK_TOAST_ID);
+        return true;
+      };
+      const accept = async (reading: string) => {
+        if (!close() || editor.isDestroyed) return;
         const saved = await useCodexStore
           .getState()
           .registerRubyReading(entryId, surface, reading);
@@ -106,6 +123,7 @@ export function useAutoRuby(
         cancel: {
           label: translate("editor.autoRuby.decline"),
           onClick: () => {
+            if (!close() || editor.isDestroyed) return;
             const settings = useSettingsStore.getState();
             settings.set(
               AUTO_RUBY_DECLINED_SETTING_KEY,
@@ -120,7 +138,6 @@ export function useAutoRuby(
                 ),
               ),
             );
-            toast.dismiss(ASK_TOAST_ID);
           },
         },
       });
@@ -143,6 +160,12 @@ export function useAutoRuby(
       }),
     );
     return () => {
+      disposed = true;
+      for (const timer of retries) clearTimeout(timer);
+      if (question && currentQuestion === question) {
+        currentQuestion = undefined;
+        toast.dismiss(ASK_TOAST_ID);
+      }
       if (!editor.isDestroyed) editor.unregisterPlugin(autoRubyKey);
     };
   }, [editor, sceneId, enabled]);

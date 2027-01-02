@@ -1,8 +1,12 @@
+import { beatRubyBase } from "./listPlacedBeats";
 import { clipPreview } from "./placedBeatPreview";
 
 const MAX_BEATS = 8;
 
-type UnplacedBeatLike = { id?: string; content: { text?: string }[] };
+type UnplacedBeatLike = {
+  id?: string;
+  content: { type?: string; text?: string; attrs?: Record<string, unknown> }[];
+};
 
 /**
  * Unplaced beats の配列から先頭 MAX_BEATS 件 × 60 文字の
@@ -31,7 +35,9 @@ export function buildUnplacedBeatPreview(beats: UnplacedBeatLike[]) {
     if (items.length >= MAX_BEATS) break;
     if (!Array.isArray(beat.content)) continue;
     const raw = beat.content
-      .map((n) => n?.text ?? "")
+      .map((n) =>
+        n?.type === "ruby" ? beatRubyBase(n.attrs) : (n?.text ?? ""),
+      )
       .join("")
       .trim();
     if (!raw) continue;

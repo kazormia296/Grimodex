@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Editor } from "@tiptap/core";
+import { Plugin } from "@tiptap/pm/state";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { applyRubyToRange, removeRubyAt, rubyTargetAt } from "./rubyRange";
 
@@ -50,6 +51,22 @@ describe("rubyRange", () => {
       annotation: "きりしま",
     });
   });
+
+  it.each([true, false])(
+    "本文の変更が拒まれた時は成功を返さない（付与: %s）",
+    (add) => {
+      if (!add) applyRubyToRange(editor.view, at(1)!, "きりしま");
+      const doc = editor.state.doc;
+      editor.registerPlugin(
+        new Plugin({ filterTransaction: (tr) => !tr.docChanged }),
+      );
+      const changed = add
+        ? applyRubyToRange(editor.view, at(1)!, "きりしま")
+        : removeRubyAt(editor.view, at(1)!);
+      expect(editor.state.doc).toBe(doc);
+      expect(changed).toBe(false);
+    },
+  );
 
   it("メニューを開いた後に本文が変わっていたら、何もしない", () => {
     const target = at(1)!;

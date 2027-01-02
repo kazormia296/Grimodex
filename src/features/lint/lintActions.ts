@@ -198,7 +198,8 @@ function applyFixes(
   if (!fixes.length) return false;
   const beforeDisableCount = map.disables.length;
   const autoResolveIds: string[] = [];
-  let chain = editor.chain().focus();
+  // キャレット位置への挿入も、直接の打鍵とは区別する。
+  let chain = editor.chain().focus().setMeta("lintFix", true);
   fixes.sort((a, b) => b.from - a.from);
   let boundary = doc.content.size;
   for (const { from, to, replacement, content } of fixes) {
