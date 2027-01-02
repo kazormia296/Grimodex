@@ -141,20 +141,8 @@ vi.mock("./chatApi", () => ({
   deleteSession: vi.fn(),
   clearProjectChatHistory: vi.fn(),
   listMessages: vi.fn(),
-  listSummaries: vi.fn(() => Promise.resolve([])),
-  addSummary: vi.fn(() =>
-    Promise.resolve({
-      id: "summary-1",
-      sessionId: "session-1",
-      summary: "summary",
-      sourceMessageIds: [],
-      tokenCount: 1,
-      generation: 1,
-      sourceMsgCount: 1,
-      lastMsgId: null,
-      createdAt: "2026-01-01T00:00:00.000Z",
-    }),
-  ),
+  listSummaries: vi.fn(),
+  addSummary: vi.fn(),
   markMessagesSummarized: vi.fn(() => Promise.resolve()),
   addMessage: vi.fn(),
   deleteMessage: vi.fn(() => Promise.resolve()),
@@ -652,6 +640,31 @@ const msg2: ChatMessage = {
   createdAt: "2025-01-01T00:00:01.000Z",
 };
 
+/** 要約の無い保存先にする。DB と同じく、保存した要約を次の読取りで返す。 */
+function resetSavedSummaries() {
+  const savedSummaries: ChatSummary[] = [];
+  vi.mocked(chatApi.listSummaries).mockImplementation(async () => [
+    ...savedSummaries,
+  ]);
+  vi.mocked(chatApi.addSummary).mockImplementation(
+    async (sessionId, summary, sourceMessageIds, options) => {
+      const row: ChatSummary = {
+        id: `summary-${savedSummaries.length + 1}`,
+        sessionId,
+        summary,
+        sourceMessageIds,
+        tokenCount: options?.tokenCount ?? null,
+        generation: options?.generation ?? 1,
+        sourceMsgCount: options?.sourceMsgCount ?? sourceMessageIds.length,
+        lastMsgId: options?.lastMsgId ?? null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+      savedSummaries.push(row);
+      return row;
+    },
+  );
+}
+
 function configurePlainCaptureTurn(baseUrl = "http://127.0.0.1:12345/v1") {
   const activeSession = { ...session1, model: "local-test-model" };
   useAiSettingsStore.setState({
@@ -828,6 +841,7 @@ describe("useChatStore", () => {
     mockListAiModels.mockResolvedValue([]);
     // 再生成の保存は、元の user 行が DB にあるかを一覧で確かめる。
     mockListMessages.mockResolvedValue([]);
+    resetSavedSummaries();
     const previousWorkspace = getCurrentImeWorkspaceIdentity();
     onTestFinished(() => setCurrentImeWorkspaceIdentity(previousWorkspace));
     setCurrentImeWorkspaceIdentity({
@@ -11456,6 +11470,7 @@ describe("useChatStore", () => {
           vi.useRealTimers();
         });
         for (const include of [false, true]) {
+          resetSavedSummaries();
           setupSummarizationTurn();
           if (include) {
             const messages = [...useChatStore.getState().messages];
@@ -15139,6 +15154,8 @@ describe("useChatStore", () => {
         ["要約を読める", false, true],
         ["要約を読めず、原文が窓に収まらない", true, false],
       ])("%s時の送信", async (_, unreadable, sends) => {
+        const { settings } = useAiSettingsStore.getState();
+        onTestFinished(() => useAiSettingsStore.setState({ settings }));
         configurePlainCaptureTurn();
         mockCountTokens.mockImplementation((text) =>
           Math.ceil(text.length / 4),
