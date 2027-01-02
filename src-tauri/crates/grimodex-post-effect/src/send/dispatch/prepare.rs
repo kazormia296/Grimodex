@@ -383,6 +383,7 @@ impl<H: DispatchHost> Registry<H> {
             next_issue: 0,
             next_save: 0,
             stop: None,
+            closing: false,
             recovering: false,
             recovery_audit_failed: false,
             finished: false,
@@ -396,6 +397,12 @@ impl<H: DispatchHost> Registry<H> {
         if directory.stopping {
             return Err(PermitRejected);
         }
+        let signal = {
+            let mut binding = rt.abort_registry().lock();
+            let signal = tokio::sync::watch::Sender::new(binding.aborted.contains(&id));
+            binding.signals.insert(id.clone(), signal.clone());
+            signal
+        };
         directory.owners.insert(
             owner.clone(),
             Arc::new(Entry {
@@ -406,6 +413,7 @@ impl<H: DispatchHost> Registry<H> {
                 host,
                 rt: rt.clone(),
                 stopping: false.into(),
+                signal,
                 run: Mutex::new(run),
             }),
         );

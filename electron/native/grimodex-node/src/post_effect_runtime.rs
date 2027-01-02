@@ -182,24 +182,11 @@ impl NodePostEffectAiClient {
     }
 
     fn resolve_api_key(&self, settings: &grimodex_ai::AiSettings) -> anyhow::Result<String> {
-        use grimodex_ai::AiProvider;
-
-        // Tauri keyring resolverはこの2 providerでストアに触れない。main側の
-        // snapshot取得が失敗していても、不要なsecret errorは観測しない。
-        if matches!(settings.provider, AiProvider::Ollama | AiProvider::Cli) {
-            return Ok(String::new());
-        }
-        if let Some(error) = &self.api_key_error {
-            anyhow::bail!(error.clone());
-        }
-        if let Some(key) = &self.api_key {
-            return Ok(key.clone());
-        }
-        // ローカルLLM等のkey無しendpointを許容する既存契約。
-        if matches!(settings.provider, AiProvider::OpenaiCompatible) {
-            return Ok(String::new());
-        }
-        anyhow::bail!("No API key configured for {}", settings.provider)
+        grimodex_post_effect::send::dispatch::resolve_api_key(
+            settings,
+            self.api_key.as_deref(),
+            self.api_key_error.as_deref(),
+        )
     }
 }
 

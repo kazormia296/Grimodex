@@ -55,6 +55,7 @@ impl<H: DispatchHost> Registry<H> {
             entry
                 .stopping
                 .store(true, std::sync::atomic::Ordering::Release);
+            entry.signal.send_replace(true);
         }
         Ok(d.owners.len())
     }
@@ -102,9 +103,14 @@ impl<H: DispatchHost> Registry<H> {
         }
         let cancelled = entry.rt.is_aborted(&entry.id);
         if cancelled || run.stop.is_some() {
+            entry.signal.send_replace(true);
             entry.close_unsent(&mut run, cancelled);
         }
         if !entry.host.transports_closed(&entry.id) {
+            // 通常 finish で受付が閉じたら先頭場面は来ない。worker 終了までは通信自体は切らない。
+            run.closing = true;
+            let exited = entry.host.worker_exited(&entry.id);
+            entry.signal.send_modify(|stop| *stop |= exited);
             return Err(StateChanged);
         }
         if run.recovering {
@@ -133,6 +139,7 @@ impl<H: DispatchHost> Registry<H> {
         entry.rt.clear_abort(&entry.id);
         self.directory().owners.remove(owner);
         run.finished = true;
+        entry.signal.send_replace(true);
         if run.recovery_audit_failed {
             return Err(AuditRejected);
         }
@@ -195,7 +202,8 @@ impl<H: DispatchHost> Entry<H> {
             }
         }
         // 共有の中止印だけでは DB は running のまま。個別中止の勝敗は終端 CAS に任せる。
-        let aborted = cancelled && stop.is_none();
+        let aborted =
+            cancelled && (stop.is_none() || self.stopping() || self.host.stop_requested());
         let outcome = if aborted {
             MultiRunOutcome::Failed(ABORTED_MESSAGE.into())
         } else if let Some(message) = stop {

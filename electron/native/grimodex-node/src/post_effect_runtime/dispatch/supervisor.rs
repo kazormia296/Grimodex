@@ -10,7 +10,7 @@ pub(super) struct Pinned {
     db: PinnedWorkspaceDb,
     events: crate::state::EventQueue,
     abort: PostEffectAbortRegistry,
-    _participant: WorkspaceParticipant,
+    participant: WorkspaceParticipant,
     lease: ProfileDispatchPermit,
 }
 
@@ -80,6 +80,18 @@ impl DispatchHost for Host {
         let permit = crate::begin_profile_egress_dispatch(&state, Some(&self.caller)).ok()?;
         Some(Box::new(move || permit.ensure_open().is_ok()))
     }
+    fn stop_requested(&self) -> bool {
+        self.state
+            .upgrade()
+            .is_none_or(|state| self.life.epoch != state.post_effect_dispatch.epoch())
+            || self
+                .life
+                .pinned
+                .participant
+                .stop_requested()
+                .unwrap_or(true)
+            || self.life.pinned.lease.ensure_open().is_err()
+    }
     fn transports_closed(&self, _: &str) -> bool {
         self.life.transports.load(SeqCst) == 0
     }
@@ -96,14 +108,34 @@ pub(crate) struct Supervisor {
     lives: Mutex<HashMap<String, Arc<Life>>>,
 }
 
+pub(super) struct Transport {
+    life: Arc<Life>,
+    state: Arc<AppState>,
+    owner: String,
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        if self.life.transports.fetch_sub(1, SeqCst) == 1 && self.life.exited.load(SeqCst) {
+            let state = self.state.clone();
+            let owner = self.owner.clone();
+            tokio::task::spawn_blocking(move || state.post_effect_dispatch.receipt(&owner));
+        }
+    }
+}
+
 impl Supervisor {
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(SeqCst)
     }
 
+    pub(super) fn advance_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, SeqCst) + 1
+    }
+
     pub(crate) fn stop(&self, state: &AppState) -> (usize, u64) {
         let _stop = self.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let epoch = self.epoch.fetch_add(1, SeqCst) + 1;
+        let epoch = self.advance_epoch();
         let _ = self.registry.abort_all_post_effect_runs(epoch);
         (state.post_effect_abort.abort_all(), epoch)
     }
@@ -143,7 +175,7 @@ impl Supervisor {
             db: scoped.db.ok_or(Reject::OwnerInvalid)?,
             events: state.events.clone(),
             abort: state.post_effect_abort.clone(),
-            _participant: scoped._participant.ok_or(Reject::OwnerInvalid)?,
+            participant: scoped._participant.ok_or(Reject::OwnerInvalid)?,
             lease,
         };
         let life = Arc::new(Life {
@@ -175,12 +207,17 @@ impl Supervisor {
     }
 
     fn life(&self, owner: &str) -> Result<Arc<Life>, Reject> {
-        self.lives
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(owner)
-            .cloned()
-            .ok_or(Reject::OwnerInvalid)
+        self.with_life(owner, |life| Ok(life.clone()))
+    }
+
+    // 受付確認と加算を、finish・worker 終了による受付の閉鎖と直列化する。
+    fn with_life<T>(
+        &self,
+        owner: &str,
+        f: impl FnOnce(&Arc<Life>) -> Result<T, Reject>,
+    ) -> Result<T, Reject> {
+        let lives = self.lives.lock().unwrap_or_else(|e| e.into_inner());
+        f(lives.get(owner).ok_or(Reject::OwnerInvalid)?)
     }
 
     #[cfg(test)]
@@ -198,27 +235,31 @@ impl Supervisor {
         Ok(())
     }
 
-    pub(super) fn reserve(&self, owner: &str) -> Result<(), Reject> {
-        let life = self.life(owner)?;
-        life.transports.fetch_add(1, SeqCst);
-        if life.exited.load(SeqCst) {
-            self.receipt(owner, false);
-            return Err(Reject::OwnerInvalid);
-        }
-        Ok(())
+    pub(super) fn reserve(state: &Arc<AppState>, owner: &str) -> Result<Transport, Reject> {
+        state.post_effect_dispatch.with_life(owner, |life| {
+            if life.exited.load(SeqCst) {
+                return Err(Reject::OwnerInvalid);
+            }
+            if life.finish_requested.load(SeqCst) {
+                return Err(Reject::StateChanged);
+            }
+            life.transports.fetch_add(1, SeqCst);
+            Ok(Transport {
+                life: life.clone(),
+                state: state.clone(),
+                owner: owner.into(),
+            })
+        })
     }
 
-    pub(super) fn observe<F, E>(state: Arc<AppState>, owner: String, worker: bool, receipt: F)
+    pub(super) fn observe<F, E>(state: Arc<AppState>, owner: String, receipt: F)
     where
         F: Future<Output = Result<String, E>> + Send + 'static,
     {
         // reject・停止要求・時間切れはいずれも handle が終了した証拠ではない。
         tokio::spawn(async move {
-            let expected = if worker { "exited" } else { "closed" };
-            if receipt.await.is_ok_and(|value| value == expected) {
-                tokio::task::spawn_blocking(move || {
-                    state.post_effect_dispatch.receipt(&owner, worker)
-                });
+            if receipt.await.is_ok_and(|value| value == "exited") {
+                tokio::task::spawn_blocking(move || state.post_effect_dispatch.receipt(&owner));
             }
         });
     }
@@ -239,23 +280,16 @@ impl Supervisor {
         }
     }
 
-    pub(super) fn receipt(&self, owner: &str, worker: bool) {
-        let Ok(life) = self.life(owner) else { return };
-        if worker {
+    pub(super) fn receipt(&self, owner: &str) {
+        let Ok(requested) = self.with_life(owner, |life| {
             life.exited.store(true, SeqCst);
-        } else {
-            life.transports.fetch_sub(1, SeqCst);
-        }
-        if !life.exited.load(SeqCst) {
+            Ok(life.finish_requested.load(SeqCst))
+        }) else {
             return;
-        }
-        let closed = life.transports.load(SeqCst) == 0;
-        if life.finish_requested.load(SeqCst) {
-            if closed {
-                // 呼出元が再試行する前に終了した場合も、まず共有台帳で全枠の確定を確認する。
-                let _ = self.finish(owner, None);
-            }
-        } else if worker || closed {
+        };
+        if requested {
+            let _ = self.finish(owner, None);
+        } else {
             self.recover(owner, "worker");
         }
     }
@@ -265,10 +299,12 @@ impl Supervisor {
         owner: &str,
         abnormal: Option<wire::Abnormal>,
     ) -> Result<Finished, Reject> {
-        let life = self.life(owner)?;
-        if abnormal.is_none() {
-            life.finish_requested.store(true, SeqCst);
-        }
+        let life = self.with_life(owner, |life| {
+            if abnormal.is_none() {
+                life.finish_requested.store(true, SeqCst);
+            }
+            Ok(life.clone())
+        })?;
         let finish = || {
             self.registry.finish_post_effect_run(
                 owner,

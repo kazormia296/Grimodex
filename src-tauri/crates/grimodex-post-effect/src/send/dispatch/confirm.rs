@@ -32,12 +32,13 @@ impl<H: DispatchHost> Entry<H> {
         }
     }
 
-    fn confirm(
+    pub(super) fn confirm(
         &self,
         run: &mut Run,
         i: usize,
-        envelope: Option<Envelope>,
+        envelope: impl FnOnce(&Run) -> Result<Option<Envelope>, Reject>,
         step: Step,
+        native: bool,
     ) -> Result<Confirmation, Reject> {
         let s = &run.slots[i];
         let issue = matches!(step, Step::Issue);
@@ -130,6 +131,10 @@ impl<H: DispatchHost> Entry<H> {
                 Err(error) => return self.reject(run, i, Reject::Database(error.into())),
             }
         }
+        let envelope = match envelope(run) {
+            Ok(value) => value,
+            Err(error) => return self.reject(run, i, error),
+        };
         if matches!(current, Material::Empty) {
             if envelope.is_some() {
                 return self.reject(run, i, BodyNotAuthorized);
@@ -168,10 +173,13 @@ impl<H: DispatchHost> Entry<H> {
             slot.material = current;
             slot.version = Uuid::new_v4().to_string();
             slot.state = State::Refresh;
-            return Ok(Confirmation::Refresh { plan: run.plan(i) });
+            return Ok(Confirmation::Refresh {
+                #[cfg(test)]
+                plan: run.plan(i),
+            });
         }
         if issue {
-            return self.authorize(run, i, e.body_utf8);
+            return self.authorize(run, i, e.body_utf8, native);
         }
         let State::Authorized(d, bytes) = &s.state else {
             return Err(InvalidResult);
@@ -206,9 +214,15 @@ impl<H: DispatchHost> Entry<H> {
         Ok(Confirmation::DispatchNow)
     }
 
-    fn authorize(&self, run: &mut Run, i: usize, bytes: Vec<u8>) -> Result<Confirmation, Reject> {
+    fn authorize(
+        &self,
+        run: &mut Run,
+        i: usize,
+        bytes: Vec<u8>,
+        native: bool,
+    ) -> Result<Confirmation, Reject> {
         let request = run.request(i);
-        let Ok(prepared) = prepare_post_effect_request(
+        let Ok(mut prepared) = prepare_post_effect_request(
             &run.settings,
             request.system_prompt,
             request.codex_content,
@@ -229,6 +243,10 @@ impl<H: DispatchHost> Entry<H> {
                 .is_ok_and(|wire| super::super::body::matches_body(wire, prepared.body.clone()))
         {
             return self.reject(run, i, BodyNotAuthorized);
+        }
+        if native {
+            prepared.body =
+                Value::String(String::from_utf8(bytes.clone()).map_err(|_| BodyNotAuthorized)?);
         }
         let context = &run.slots[i].context;
         let execution = Uuid::new_v4().to_string();
@@ -259,7 +277,15 @@ impl<H: DispatchHost> Entry<H> {
         }
         let authorization = Uuid::new_v4().to_string();
         run.slots[i].token = authorization.clone();
-        run.slots[i].state = State::Authorized(Box::new(Dispatch { permit, guard }), bytes);
+        run.slots[i].state = State::Authorized(
+            Box::new(Dispatch {
+                permit,
+                guard,
+                #[cfg(test)]
+                native,
+            }),
+            bytes,
+        );
         Ok(Confirmation::Authorized { authorization })
     }
 
@@ -357,7 +383,8 @@ impl Run {
 }
 
 impl<H: DispatchHost> Registry<H> {
-    pub fn confirm_post_effect_scene_dispatch(
+    #[cfg(test)]
+    pub(crate) fn confirm_post_effect_scene_dispatch(
         &self,
         owner: &str,
         key: &SceneKey,
@@ -369,6 +396,8 @@ impl<H: DispatchHost> Registry<H> {
         if caller != &entry.caller {
             return Err(OwnerInvalid);
         }
-        entry.scene(key, |run, i| entry.confirm(run, i, envelope, step))
+        entry.scene(key, |run, i| {
+            entry.confirm(run, i, |_| Ok(envelope), step, false)
+        })
     }
 }

@@ -4,9 +4,18 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 impl Run {
     pub(super) fn diagnostic(&self, owner: &str, message: &str) -> AuditDiagnostic {
+        self.provider_diagnostic(owner, "", message)
+    }
+
+    pub(super) fn provider_diagnostic(
+        &self,
+        owner: &str,
+        api_key: &str,
+        message: &str,
+    ) -> AuditDiagnostic {
         const MASK: &str = "[REDACTED:credential]";
         let mut diagnostic = AuditDiagnostic::from(message);
-        let mut secrets = vec![MASK, owner, self.system.as_str()];
+        let mut secrets = vec![MASK, owner, api_key, self.system.as_str()];
         for s in &self.slots {
             secrets.extend([s.token.as_str(), &s.version, &s.input.codex_payload_json]);
             let scene = s.input.scene_text.as_str();
@@ -36,7 +45,7 @@ impl Run {
         diagnostic
     }
 
-    fn contains_private(&self, owner: &str, text: &str) -> bool {
+    pub(super) fn contains_private(&self, owner: &str, text: &str) -> bool {
         text.contains(owner)
             || self.slots.iter().any(|s| {
                 text.contains(&s.version) || !s.token.is_empty() && text.contains(&s.token)
@@ -52,6 +61,7 @@ impl<H: DispatchHost> Entry<H> {
     ) -> Result<T, Reject> {
         let mut run = self.run.lock().map_err(|_| StateChanged)?;
         let i = run.index(key)?;
+        let next = run.next_issue;
         let result = catch_unwind(AssertUnwindSafe(|| f(&mut run, i))).unwrap_or_else(|_| {
             run.stop = Some(StateChanged.message().into());
             let s = &mut run.slots[i];
@@ -62,6 +72,11 @@ impl<H: DispatchHost> Entry<H> {
             Err(StateChanged)
         });
         self.drain(&mut run);
+        if run.stop.is_some() {
+            self.signal.send_replace(true);
+        } else if next != run.next_issue {
+            self.signal.send_modify(|_| {});
+        }
         result
     }
 
@@ -157,54 +172,24 @@ impl<H: DispatchHost> Entry<H> {
 }
 
 impl<H: DispatchHost> Registry<H> {
-    pub fn record_post_effect_dispatch_result(
+    #[cfg(test)]
+    pub(crate) fn record_post_effect_dispatch_result(
         &self,
         owner: &str,
         key: &SceneKey,
         authorization: &str,
         outcome: Outcome,
     ) -> Result<Recorded, Reject> {
-        let entry = self.entry(owner)?;
-        entry.scene(key, |run, i| {
-            let slot = &run.slots[i];
-            if !matches!(slot.state, State::InFlight(_)) || authorization != slot.token {
-                return Err(InvalidResult);
-            }
-            entry.validate(true)?;
-            let result = match &outcome {
-                Outcome::Success(output)
-                    if output.detected_model == run.route.model
-                        && !run.contains_private(owner, &output.raw_response) =>
-                {
-                    Ok(output)
-                }
-                Outcome::Failure { message } => Err(run.diagnostic(owner, message)),
-                _ => return Err(InvalidResult),
+        let response_audited =
+            match self
+                .entry(owner)?
+                .record(owner, key, authorization, outcome, "")
+            {
+                Ok(_) => true,
+                Err(ProviderFailed(_)) => false,
+                Err(error) => return Err(error),
             };
-            let state = &mut run.slots[i].state;
-            let State::InFlight(mut d) = std::mem::replace(
-                state,
-                State::Failed(Phase::ResponseAudit, AuditRejected.message().into()),
-            ) else {
-                unreachable!()
-            };
-            let response_audited = result.is_ok();
-            let failure_message = result.as_ref().err().map(|error| error.message.clone());
-            let cancelled_after_dispatch =
-                !run.multi && entry.rt.is_aborted(&entry.id) && response_audited;
-            if cancelled_after_dispatch {
-                d.guard
-                    .append_cancelled(result)
-                    .map_err(|_| AuditRejected)?;
-            } else {
-                d.guard.append(result).map_err(|_| AuditRejected)?;
-            }
-            *state = match failure_message {
-                Some(message) => State::Failed(Phase::ProviderCall, message),
-                None => State::Audited,
-            };
-            Ok(Recorded { response_audited })
-        })
+        Ok(Recorded { response_audited })
     }
 
     pub fn record_post_effect_failure(
@@ -223,6 +208,7 @@ impl<H: DispatchHost> Registry<H> {
                 Ok(mut run) if !run.finished && phase == Phase::Worker && run.stop.is_none() => {
                     entry.validate(true)?;
                     run.stop = Some(run.diagnostic(owner, message).message);
+                    entry.signal.send_replace(true);
                     return Ok(());
                 }
                 Ok(run) => (run, InvalidResult),

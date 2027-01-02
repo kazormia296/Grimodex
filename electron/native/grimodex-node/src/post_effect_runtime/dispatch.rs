@@ -1,4 +1,4 @@
-//! Main 専用。製品の start/abort や従来の送信・保存口とは別の owner を使う。
+//! Main 専用。製品の start/abort とは別の owner で Native が送信と監査を担う。
 use super::results::SavedPostEffectScene;
 use super::*;
 use grimodex_post_effect::send::dispatch::*;
@@ -41,7 +41,7 @@ impl Backend {
             Ok(match prepared {
                 Prepared::Cached { run_id } => json!({"runId":run_id, "fromCache":true}),
                 Prepared::Ready { run_id, owner, route, scenes } => {
-                    Supervisor::observe(state, owner.clone(), true, worker_exit);
+                    Supervisor::observe(state, owner.clone(), worker_exit);
                     json!({
                         "runId":run_id, "fromCache":false, "owner":owner, "route":wire::route(*route),
                         "scenes":scenes.into_iter().map(wire::plan).collect::<Vec<_>>()
@@ -49,56 +49,6 @@ impl Backend {
                 }
             })
         }).await
-    }
-
-    async fn confirm_dispatch<F, E>(
-        &self,
-        owner: String,
-        key: Value,
-        envelope: Option<Value>,
-        caller: Value,
-        step: Value,
-        close: Option<F>,
-    ) -> napi::Result<Value>
-    where
-        F: Future<Output = Result<String, E>> + Send + 'static,
-    {
-        self.dispatch_task(move |state| {
-            let supervisor = &state.post_effect_dispatch;
-            let caller = wire::caller(&wire::identity(caller)?);
-            let key = wire::key(key)?;
-            let envelope = envelope.map(wire::envelope).transpose()?;
-            supervisor.ensure_scene_open(&owner)?;
-            let step = match wire::read(step)? {
-                wire::Action::Issue if close.is_none() => Step::Issue,
-                wire::Action::Consume { authorization } if close.is_some() => {
-                    supervisor.reserve(&owner)?;
-                    Step::Consume { authorization }
-                }
-                _ => return Err(Reject::InvalidResult),
-            };
-            let result = supervisor
-                .registry
-                .confirm_post_effect_scene_dispatch(&owner, &key, envelope, &caller, step);
-            if let Some(close) = close {
-                if matches!(result, Ok(Confirmation::DispatchNow)) {
-                    Supervisor::observe(state, owner, false, close);
-                } else {
-                    supervisor.receipt(&owner, false);
-                }
-            }
-            Ok(match result? {
-                Confirmation::Authorized { authorization } => {
-                    json!({"kind":"authorized", "authorization":authorization})
-                }
-                Confirmation::DispatchNow => json!({"kind":"dispatch_now"}),
-                Confirmation::Refresh { plan } => {
-                    json!({"kind":"refresh", "plan":wire::plan(plan)})
-                }
-                Confirmation::Empty => json!({"kind":"empty"}),
-            })
-        })
-        .await
     }
 }
 
@@ -127,48 +77,61 @@ impl Backend {
         .await
     }
 
-    /// Consume requires a distinct receipt of actual transport completion/close.
     #[napi(
-        ts_args_type = "owner: string, key: PostEffectSceneKey, envelope: { route: PostEffectDispatchRoute; materialRef: string; bodyUtf8: string } | null, caller: Parameters<Backend['preparePostEffectRun']>[2], ...action: [step: { kind: 'issue' }] | [step: { kind: 'consume'; authorization: string }, transportClose: Promise<'closed'>]",
-        ts_return_type = "Promise<{ kind: 'authorized'; authorization: string } | { kind: 'dispatch_now' } | { kind: 'refresh'; plan: PostEffectScenePlan } | { kind: 'empty' }>"
+        ts_args_type = "owner: string, key: PostEffectSceneKey, request: { messages: [{ role: 'system'; content: string }, { role: 'user'; content: string }]; callerIdentity: Parameters<Backend['preparePostEffectRun']>[2]; provider?: string; model?: string; endpointId?: string; apiVariant?: string; requestMaxOutputTokens?: number } | null, caller: Parameters<Backend['preparePostEffectRun']>[2], apiKey: string | null, apiKeyError: string | null",
+        ts_return_type = "Promise<{ kind: 'empty' } | { kind: 'sent'; rawResponse: string; response: { blocks: Array<{ type: 'text'; content: string } | { type: 'thinking'; content: string; signature?: string; summary?: string } | { type: 'tool_use'; id: string; name: string; input: unknown }>; stopReason: string; inputTokens: number | null; outputTokens: number | null; cacheReadTokens?: number; cacheWriteTokens?: number; citations: Array<{ url: string; title: string; citedText: string; snippet?: string; publishedDate?: string }>; cost: number | null } }>"
     )]
-    pub async fn confirm_post_effect_scene_dispatch(
+    pub async fn send_post_effect_scene(
         &self,
         owner: String,
         key: Value,
-        envelope: Option<Value>,
+        request: Option<Value>,
         caller: Value,
-        step: Value,
-        transport_close: Option<Promise<String>>,
+        api_key: Option<String>,
+        api_key_error: Option<String>,
     ) -> napi::Result<Value> {
-        self.confirm_dispatch(owner, key, envelope, caller, step, transport_close)
-            .await
-    }
-
-    #[napi(
-        ts_args_type = "owner: string, key: PostEffectSceneKey, authorization: string, outcome: { kind: 'success'; rawResponse: string; detectedModel: string } | { kind: 'failure'; message: string }",
-        ts_return_type = "Promise<{ responseAudited: boolean }>"
-    )]
-    pub async fn record_post_effect_dispatch_result(
-        &self,
-        owner: String,
-        key: Value,
-        authorization: String,
-        outcome: Value,
-    ) -> napi::Result<Value> {
-        self.dispatch_task(move |state| {
-            let supervisor = &state.post_effect_dispatch;
+        let state = self.state.clone();
+        // JS 側の待機が消えても、通信を閉じて監査を終えるまでこの task が所有する。
+        tokio::spawn(async move {
+            let caller = wire::caller(&wire::identity(caller)?);
             let key = wire::key(key)?;
-            let result = supervisor.registry.record_post_effect_dispatch_result(
-                &owner,
-                &key,
-                &authorization,
-                wire::outcome(outcome)?,
-            );
-            supervisor.check(&owner, &key, &result);
-            Ok(json!({"responseAudited":result?.response_audited}))
+            let _transport = Supervisor::reserve(&state, &owner)?;
+            let result = state
+                .post_effect_dispatch
+                .registry
+                .send_post_effect_scene(
+                    &owner,
+                    &key,
+                    request,
+                    &caller,
+                    Credentials {
+                        api_key,
+                        api_key_error,
+                    },
+                    SEND_DEADLINE,
+                )
+                .await;
+            let result = if matches!(result, Err(Reject::StateChanged | Reject::Database(_))) {
+                tokio::task::spawn_blocking(move || {
+                    state.post_effect_dispatch.check(&owner, &key, &result);
+                    result
+                })
+                .await
+                .map_err(|_| Reject::StateChanged)?
+            } else {
+                result
+            };
+            Ok(match result? {
+                SentScene::Empty => json!({"kind":"empty"}),
+                SentScene::Sent {
+                    raw_response,
+                    response,
+                } => json!({"kind":"sent", "rawResponse":raw_response, "response":response}),
+            })
         })
         .await
+        .map_err(crate::join_err_to_napi)?
+        .map_err(rejection)
     }
 
     #[napi(

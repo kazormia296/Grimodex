@@ -231,6 +231,16 @@ struct PostEffectAbortState {
     /// start 時の pinned DB。workspace switch 後の abort command も開始元 run を
     /// cancel できるよう run_id と一緒に保持する。
     databases: HashMap<String, PinnedWorkspaceDb>,
+    signals: HashMap<String, tokio::sync::watch::Sender<bool>>,
+}
+
+impl PostEffectAbortState {
+    fn mark(&mut self, run_id: &str) {
+        self.aborted.insert(run_id.to_owned());
+        if let Some(signal) = self.signals.get(run_id) {
+            signal.send_replace(true);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -249,14 +259,14 @@ impl PostEffectAbortRegistry {
     }
 
     pub fn request(&self, run_id: &str) {
-        self.lock().aborted.insert(run_id.to_string());
+        self.lock().mark(run_id);
     }
 
     pub fn bind_database(&self, run_id: &str, db: PinnedWorkspaceDb) {
         let mut state = self.lock();
         state.databases.insert(run_id.to_string(), db);
         if state.abort_all_pending {
-            state.aborted.insert(run_id.to_string());
+            state.mark(run_id);
         }
     }
 
@@ -269,7 +279,7 @@ impl PostEffectAbortRegistry {
         let mut state = self.lock();
         let changed = request(state.databases.get(run_id))?;
         if changed {
-            state.aborted.insert(run_id.to_string());
+            state.mark(run_id);
         }
         Ok(changed)
     }
@@ -286,7 +296,9 @@ impl PostEffectAbortRegistry {
         state.abort_all_pending = true;
         let run_ids: Vec<String> = state.databases.keys().cloned().collect();
         let count = run_ids.len();
-        state.aborted.extend(run_ids);
+        for id in run_ids {
+            state.mark(&id);
+        }
         count
     }
 
@@ -307,6 +319,7 @@ impl PostEffectAbortRegistry {
         let mut state = self.lock();
         state.aborted.remove(run_id);
         state.databases.remove(run_id);
+        state.signals.remove(run_id);
     }
 }
 
