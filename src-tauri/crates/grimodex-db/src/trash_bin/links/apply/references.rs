@@ -38,6 +38,18 @@ impl Owner<'_> {
         let (Some(mut target), Some(value)) = (key(row, field), key(row, column)) else {
             return Ok(Some(UNREADABLE));
         };
+        let undo = self.id == self.original;
+        if undo {
+            if outgoing || value != self.original {
+                return Ok(Some(MISMATCH));
+            }
+            // 写しへの復元と違い、取消しは相手の番号を置き換えず、保留もしない。
+            if table != "codex_entry_phases" {
+                if let Some(reason) = self.peer(table, target)? {
+                    return Ok(Some(reason));
+                }
+            }
+        }
         let value = if outgoing { value } else { self.id };
         if table == "codex_entry_phases" {
             let Some(entry) = (if outgoing {
@@ -50,9 +62,9 @@ impl Owner<'_> {
             let found: Option<String> = conn.query_row(
                 &format!("{RESTORED_IDS}
                     SELECT p.id FROM codex_entry_phases p JOIN codex_entries e ON p.entry_id=e.id
-                    WHERE e.project_id=?1 AND e.id=?4 AND p.id IN copies
+                    WHERE e.project_id=?1 AND e.id=?4 AND p.id IN copies AND (NOT ?5 OR p.id=?3)
                     ORDER BY p.id=?3 DESC LIMIT 1"),
-                [project, "codex-phase", target, entry],
+                params![project, "codex-phase", target, entry, undo],
                 |r| r.get(0),
             ).optional()?;
             let Some(found) = found else {
@@ -63,11 +75,18 @@ impl Owner<'_> {
         } else if outgoing {
             target = self.id;
         }
-        let occupied: bool = conn.query_row(
-            &format!("SELECT {column} IS NOT NULL FROM {table} WHERE id=?1"),
-            [target],
-            |r| r.get(0),
+        let (occupied, same): (bool, bool) = conn.query_row(
+            &format!("SELECT {column} IS NOT NULL, {column} IS ?2 FROM {table} WHERE id=?1"),
+            [target, value],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        if undo && same {
+            return Ok(None);
+        }
+        // 子の親は項目の履歴が版と一緒に戻す。そこで見送った子をここで付け直さない。
+        if undo && name == "childEntry" {
+            return Ok(Some(NOT_RESTORED));
+        }
         if occupied {
             return Ok(Some(OCCUPIED));
         }

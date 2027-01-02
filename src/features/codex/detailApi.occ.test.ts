@@ -245,6 +245,103 @@ describe("detailApi OCC", () => {
     expect(saved.version).toBe(3);
   });
 
+  describe("upsertValue が送る文字欄の値", () => {
+    const sent = async (value: string | null, fieldType = "text") => {
+      selectQueue.push(
+        [{ ...definition, fieldType, fieldConfig: null }],
+        [existingValue],
+        [{ projectId: "p1" }],
+        [{ ...existingValue, version: 3 }],
+      );
+      await upsertValue("e1", "d1", value, { baseVersion: 2 });
+      return invokeMock.mock.lastCall?.[1].payload.value;
+    };
+    const paragraph = (text?: string) => ({
+      type: "paragraph",
+      ...(text === undefined ? {} : { content: [{ type: "text", text }] }),
+    });
+
+    it.each([
+      [
+        "太字・作者の印・2 段落",
+        {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                { type: "text", text: "甲", marks: [{ type: "bold" }] },
+                {
+                  type: "text",
+                  text: "乙",
+                  marks: [{ type: "authorship", attrs: { source: "ai" } }],
+                },
+              ],
+            },
+            paragraph("丙"),
+          ],
+        },
+      ],
+      [
+        "改行と、この欄の編集器が持たない言及",
+        {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                { type: "text", text: "甲" },
+                { type: "hardBreak" },
+                { type: "mention", attrs: { id: "e2", label: "相手" } },
+              ],
+            },
+          ],
+        },
+      ],
+      ["空の段落だけ", { type: "doc", content: [paragraph()] }],
+    ])("読める文書はそのまま送る：%s", async (_name, document) => {
+      // 空白も含めて、渡した文字列のまま。
+      for (const value of [
+        JSON.stringify(document),
+        JSON.stringify(document, null, 2),
+      ]) {
+        expect(await sent(value)).toBe(value);
+      }
+    });
+
+    it.each([
+      ["旧い平文", " 背が高い\n赤い髪 ", " 背が高い\n赤い髪 "],
+      ["JSON に見える平文", "2026", "2026"],
+      ["空の文字列", "", undefined],
+      ["空の object", "{}", undefined],
+    ])("文書でない値は文書にする：%s", async (_name, value, text) => {
+      expect(JSON.parse(await sent(value))).toEqual({
+        type: "doc",
+        content: [paragraph(text)],
+      });
+    });
+
+    it("null は消去として送り、選択の値は変えない", async () => {
+      expect(await sent(null)).toBeNull();
+      expect(await sent('{"type":"doc"}', "dropdown")).toBe('{"type":"doc"}');
+    });
+
+    it.each([
+      ["文書でない object", '{"type":"paragraph"}'],
+      ["配列", "[1]"],
+      ["content が配列でない文書", '{"type":"doc","content":{}}'],
+      [
+        "文字の無い text",
+        '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text"}]}]}',
+      ],
+    ])("壊れた文書は断り、書き込まない：%s", async (_name, value) => {
+      await expect(sent(value)).rejects.toMatchObject({
+        name: "DetailValueCodecError",
+      });
+      expect(invokeMock).not.toHaveBeenCalled();
+    });
+  });
+
   it("preserves an explicit import write context for value creation", async () => {
     selectQueue.push(
       [definition],

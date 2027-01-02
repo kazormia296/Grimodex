@@ -18,10 +18,11 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::chunker::extract_paragraph_texts;
+use crate::chunker::{extract_candidate_ai_text, extract_paragraph_texts};
 use crate::entity_seeds::{
-    extract_codex_entity_seeds_for_legacy, CanonicalRangeV1, EntitySeedCanonicalSourceV1,
-    ExtractCodexEntitySeedsRequestV1, ENTITY_SEED_NORMALIZER_VERSION_V1,
+    extract_codex_entity_seeds_for_legacy, CanonicalRangeV1, DeterministicEntitySeedV1,
+    EntitySeedCanonicalSourceV1, ExtractCodexEntitySeedsRequestV1,
+    ExtractCodexEntitySeedsResponseV1, SegmentCache, ENTITY_SEED_NORMALIZER_VERSION_V1,
     ENTITY_SEED_SCHEMA_VERSION_V1,
 };
 
@@ -37,8 +38,29 @@ pub struct CodexCandidate {
     pub count: usize,
     /// 読書順で最初に出現したシーン (初出シーンへのジャンプ用)。
     pub first_scene_id: String,
-    /// 初出箇所の周辺一文 (LLM 種別判定の文脈サンプル用)。
+    /// 初出箇所の周辺一文。
     pub context: String,
+    pub for_ai: Option<CandidateForAi>,
+}
+
+/// Codex の言及を除いた本文での評価用の出現。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CandidateForAi {
+    pub surface: String,
+    pub lemma: String,
+    pub count: usize,
+    pub context: String,
+}
+
+impl From<&DeterministicEntitySeedV1> for CandidateForAi {
+    fn from(seed: &DeterministicEntitySeedV1) -> Self {
+        Self {
+            surface: seed.legacy_surface().to_string(),
+            lemma: seed.legacy_lemma().to_string(),
+            count: seed.legacy_count(),
+            context: seed.legacy_context().to_string(),
+        }
+    }
 }
 
 /// tree_nodes の 1 行 (読書順 DFS 用の最小情報)。
@@ -281,6 +303,7 @@ fn aggregate_candidates(
             count: a.count,
             first_scene_id: a.first_scene_id,
             context: a.context,
+            for_ai: None,
         })
         .collect()
 }
@@ -424,8 +447,12 @@ pub fn extract_codex_candidates(
     // フェーズ 2 (DB lock 外): 保存済み Scene を canonical source view へ投影し、
     // workspace 非依存の Entity Seed core を compatibility adapter として呼ぶ。
     let mut sources = Vec::with_capacity(scenes.len());
+    let mut replacements = Vec::new();
     for (scene_id, content_json) in scenes {
         let text = plaintext_of(&content_json);
+        if let Some(ai_text) = ai_replacement(&content_json, &text)? {
+            replacements.push((sources.len(), ai_text));
+        }
         let text_utf16 = u32::try_from(text.encode_utf16().count())
             .map_err(|_| anyhow::anyhow!("scene {scene_id} text exceeds the UTF-16 range limit"))?;
         sources.push(EntitySeedCanonicalSourceV1 {
@@ -439,15 +466,65 @@ pub fn extract_codex_candidates(
         });
     }
 
-    let request = ExtractCodexEntitySeedsRequestV1 {
+    let mut request = ExtractCodexEntitySeedsRequestV1 {
         schema_version: ENTITY_SEED_SCHEMA_VERSION_V1,
         normalizer_version: ENTITY_SEED_NORMALIZER_VERSION_V1.to_string(),
         language: "ja".to_string(),
         minimum_occurrence_count: u32::try_from(min_count).unwrap_or(u32::MAX),
         sources,
     };
-    let response = extract_codex_entity_seeds_for_legacy(&request, &known)?;
-    Ok(response
+    let mut cache = (!replacements.is_empty()).then(SegmentCache::default);
+    let response = extract_codex_entity_seeds_for_legacy(&request, &known, cache.as_mut())?;
+    let ai = extract_ai_seeds(&mut request, &known, replacements, cache.as_mut());
+    Ok(assemble_candidates(response, ai))
+}
+
+fn ai_replacement(content_json: &str, text: &str) -> anyhow::Result<Option<String>> {
+    // 平文の言及は必ず @ で始まる。地の文の @ や場面の言及だけなら再解析しない。
+    if !text.contains('@') {
+        return Ok(None);
+    }
+    let ai_text = extract_candidate_ai_text(&serde_json::from_str(content_json)?);
+    Ok((ai_text != text).then_some(ai_text))
+}
+
+fn extract_ai_seeds(
+    request: &mut ExtractCodexEntitySeedsRequestV1,
+    known: &HashSet<String>,
+    replacements: Vec<(usize, String)>,
+    cache: Option<&mut SegmentCache>,
+) -> Option<anyhow::Result<ExtractCodexEntitySeedsResponseV1>> {
+    if replacements.is_empty() {
+        return None;
+    }
+    for (index, text) in replacements {
+        let source = &mut request.sources[index];
+        // @ とその後の表記を 1 単位に置き換えるため、元の UTF-16 長を超えない。
+        source.document_range.end = text.encode_utf16().count() as u32;
+        source.text = text;
+    }
+    request.minimum_occurrence_count = 1;
+    Some(extract_codex_entity_seeds_for_legacy(request, known, cache))
+}
+
+fn assemble_candidates(
+    response: ExtractCodexEntitySeedsResponseV1,
+    ai: Option<anyhow::Result<ExtractCodexEntitySeedsResponseV1>>,
+) -> Vec<CodexCandidate> {
+    // 再解析なしは表示用を共用し、再解析の失敗は評価対象なしとして扱う。
+    let mut by_surface = ai.map(|result| {
+        let mut map = HashMap::new();
+        if let Ok(response) = result {
+            for seed in response.seeds {
+                let fields = CandidateForAi::from(&seed);
+                map.insert(seed.normalized_surface, fields);
+            }
+        } else {
+            tracing::warn!("[codex_candidates] AI candidate extraction failed");
+        }
+        map
+    });
+    response
         .seeds
         .into_iter()
         .map(|seed| CodexCandidate {
@@ -456,8 +533,12 @@ pub fn extract_codex_candidates(
             count: seed.legacy_count(),
             first_scene_id: seed.legacy_first_source_ref().to_string(),
             context: seed.legacy_context().to_string(),
+            for_ai: match &mut by_surface {
+                None => Some(CandidateForAi::from(&seed)),
+                Some(map) => map.remove(&seed.normalized_surface),
+            },
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -734,6 +815,38 @@ mod tests {
         assert_eq!(cands[0].surface, "光");
         assert_eq!(cands[0].count, 1);
         assert_eq!(cands[0].first_scene_id, "s2");
+    }
+
+    #[test]
+    fn scene_mentions_alone_need_no_second_pass() {
+        let doc = r#"{"type":"doc","content":[{"type":"paragraph","content":[
+            {"type":"text","text":"京都の"},
+            {"type":"mention","attrs":{"kind":"scene","label":"朝"}}]}]}"#;
+        let text = plaintext_of(doc);
+        assert_eq!(text, "京都の@朝");
+        assert!(ai_replacement(doc, &text).unwrap().is_none());
+    }
+
+    #[test]
+    fn unchanged_sources_skip_reanalysis_and_errors_keep_display_candidates() {
+        let mut request = ExtractCodexEntitySeedsRequestV1 {
+            schema_version: ENTITY_SEED_SCHEMA_VERSION_V1,
+            normalizer_version: ENTITY_SEED_NORMALIZER_VERSION_V1.to_string(),
+            language: "ja".into(),
+            minimum_occurrence_count: 1,
+            sources: vec![EntitySeedCanonicalSourceV1 {
+                source_ref: "s".into(),
+                document_ref: "s".into(),
+                document_range: CanonicalRangeV1 { start: 0, end: 6 },
+                text: "京都と東京。".into(),
+            }],
+        };
+        let known = HashSet::new();
+        let display = extract_codex_entity_seeds_for_legacy(&request, &known, None).unwrap();
+        assert!(extract_ai_seeds(&mut request, &known, vec![], None).is_none());
+        let result = assemble_candidates(display, Some(Err(anyhow::anyhow!("test"))));
+        assert_eq!(result.len(), 2);
+        assert!(result.iter().all(|c| c.for_ai.is_none()));
     }
 
     #[test]

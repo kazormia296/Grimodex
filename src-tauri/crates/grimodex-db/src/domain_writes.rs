@@ -32,7 +32,10 @@ use crate::narrative_extraction::{
     mint_c2zc_project_birth_epoch_in_tx, mint_c2zc_scan_publish_project_birth_epoch_in_tx,
     scene_scope_create_event_in_tx, scene_scope_delete_event_in_tx, with_immediate_transaction,
 };
-use crate::scene_body::{rebuild_scene_authorship_in_tx, SceneWrite};
+use crate::scene_body::{
+    foreshadow_receipt, rebuild_scene_authorship_in_tx, replay_foreshadow_receipt,
+    ForeshadowRealign, SceneWrite,
+};
 
 fn json_pointer_segment(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
@@ -860,6 +863,7 @@ struct CodexRenameApplyOutcome {
     versions: Vec<Value>,
     feed_events: Vec<NarrativeChangeEventInput>,
     targets: Vec<CodexWriteTarget>,
+    foreshadow_rows: Vec<Value>,
 }
 
 fn apply_codex_rename_updates_in_tx(
@@ -872,6 +876,8 @@ fn apply_codex_rename_updates_in_tx(
     let mut targets = Vec::new();
     let mut versions = vec![Value::Null; updates.len()];
     let mut feed_events = Vec::with_capacity(updates.len());
+    let now_ms = event_timestamp(updated_at);
+    let mut foreshadows = ForeshadowRealign::default();
     let mut ordered_indices = (0..updates.len()).collect::<Vec<_>>();
     let mut keyed_indices = ordered_indices
         .drain(..)
@@ -1056,6 +1062,14 @@ fn apply_codex_rename_updates_in_tx(
                     updated_at,
                     SceneWrite::Edit(before_state["content"].as_str().unwrap_or_default()),
                 )?;
+                foreshadows.scene(
+                    conn,
+                    project_id,
+                    &update.ref_id,
+                    before_state["content"].as_str().unwrap_or_default(),
+                    &update.value,
+                    now_ms,
+                )?;
                 targets.push(CodexWriteTarget::SceneBody(update.ref_id.clone()));
                 crate::narrative_extraction::record_human_field_write(
                     conn,
@@ -1173,10 +1187,13 @@ fn apply_codex_rename_updates_in_tx(
     // scene's body Source token (`version` is advanced above) and is carried by
     // the `scene` feed events pushed in the loop. It does not touch the Scope
     // generation, so no Scope binding refresh is made here (X1-2).
+    let (foreshadow_events, foreshadow_rows) = foreshadows.finish(conn, project_id, now_ms)?;
+    feed_events.extend(foreshadow_events);
     Ok(CodexRenameApplyOutcome {
         versions,
         feed_events,
         targets,
+        foreshadow_rows,
     })
 }
 
@@ -1207,6 +1224,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
     db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         if let Some(response) = load_idempotent_response(&tx, &idempotency_request)? {
+            let response = replay_foreshadow_receipt(&tx, &payload.project_id, response)?;
             tx.commit()?;
             return Ok(response);
         }
@@ -1214,6 +1232,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
             versions,
             feed_events,
             targets,
+            foreshadow_rows,
         } = apply_codex_rename_updates_in_tx(
             &tx,
             &payload.project_id,
@@ -1272,10 +1291,16 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
         append_target_events(&tx, &payload.project_id, session_id, timestamp, &targets)?;
         let response = json!({
             "versions": versions,
+            "foreshadowRows": foreshadow_rows,
             "changeEventUid": payload.event_uid,
             "maintenanceTransactionId": append.narrative.transaction_id,
         });
-        insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
+        insert_idempotent_response(
+            &tx,
+            &idempotency_request,
+            &payload.project_id,
+            &foreshadow_receipt(response.clone()),
+        )?;
         flush_codex_fts_before_commit(&tx);
         tx.commit()?;
         Ok(response)
@@ -1357,7 +1382,7 @@ pub fn apply_codex_rename(
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<Value> {
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
-                return Ok(response);
+                return replay_foreshadow_receipt(conn, &payload.project_id, response);
             }
             let entry_owned: i64 = conn.query_row(
                 "SELECT EXISTS(
@@ -1376,6 +1401,7 @@ pub fn apply_codex_rename(
                 versions,
                 feed_events,
                 mut targets,
+                foreshadow_rows,
             } = apply_codex_rename_updates_in_tx(
                 conn,
                 &payload.project_id,
@@ -1467,6 +1493,7 @@ pub fn apply_codex_rename(
                 "entityId": payload.entry_id,
                 "version": versions.last().and_then(|item| item.get("version")).and_then(Value::as_i64).unwrap_or(0),
                 "versions": versions,
+                "foreshadowRows": foreshadow_rows,
                 "changeEventUid": payload.event_uid,
                 "undoJournalId": undo_id,
                 "maintenanceTransactionId": append.narrative.transaction_id,
@@ -1475,7 +1502,7 @@ pub fn apply_codex_rename(
                 conn,
                 &idempotency_request,
                 &payload.project_id,
-                &response,
+                &foreshadow_receipt(response.clone()),
             )?;
             Ok(response)
         })();
@@ -4564,8 +4591,8 @@ pub fn tree_node_create_wire_with_authority(
                         context.authority_route == "history-replay"
                     });
                 Some(if author_undo {
-                    crate::trash_bin::links::undo(
-                        &tx, &payload.project_id, "scene", &payload.id, &journal_id, Some(receipt),
+                    crate::trash_bin::links::undo_scene(
+                        &tx, &payload.project_id, &payload.id, &journal_id, receipt,
                     )?
                 } else {
                     crate::trash_bin::links::skipped_scene_links(

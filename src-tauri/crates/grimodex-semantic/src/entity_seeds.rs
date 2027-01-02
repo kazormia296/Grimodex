@@ -5,7 +5,7 @@
 //! document references; the extractor returns source-grounded UTF-16 evidence.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::{bail, Context, Result};
@@ -535,7 +535,7 @@ pub fn extract_codex_entity_seeds(
     request: &ExtractCodexEntitySeedsRequestV1,
 ) -> Result<ExtractCodexEntitySeedsResponseV1> {
     validate_request(request, PUBLIC_POLICY)?;
-    extract_validated(request, &HashSet::new(), PUBLIC_POLICY)
+    extract_validated(request, &HashSet::new(), PUBLIC_POLICY, None)
 }
 
 /// Compatibility entry point for the legacy project-DB adapter. Its input was
@@ -545,9 +545,10 @@ pub fn extract_codex_entity_seeds(
 pub(crate) fn extract_codex_entity_seeds_for_legacy(
     request: &ExtractCodexEntitySeedsRequestV1,
     known_names: &HashSet<String>,
+    cache: Option<&mut SegmentCache>,
 ) -> Result<ExtractCodexEntitySeedsResponseV1> {
     validate_request(request, LEGACY_POLICY)?;
-    extract_validated(request, known_names, LEGACY_POLICY)
+    extract_validated(request, known_names, LEGACY_POLICY, cache)
 }
 
 fn validate_request(
@@ -652,10 +653,48 @@ fn validate_public_entity_text(quote: &str, normalized_surface: &str) -> Result<
     Ok(())
 }
 
+type IndexedNames = Vec<(usize, MorphToken)>;
+pub(crate) type SegmentCache = HashMap<String, (usize, IndexedNames)>;
+
+fn tokenize_names(text: &str, cache: Option<&mut SegmentCache>) -> Result<IndexedNames, String> {
+    let analyze = |part: &str| -> Result<_, String> {
+        let tokens = tokenize_block(part)?;
+        let count = tokens.len();
+        let names = tokens
+            .into_iter()
+            .enumerate()
+            .filter(|(_, t)| t.pos_major == "名詞" && t.pos_sub1 == "固有名詞")
+            .collect::<IndexedNames>();
+        Ok((count, names))
+    };
+    let Some(cache) = cache else {
+        return analyze(text).map(|(_, names)| names);
+    };
+
+    // Lindera が独立に解析する境界だけで区切り、場面全体での位置と出現順に戻す。
+    let mut out = Vec::new();
+    let (mut byte_base, mut token_base) = (0, 0);
+    for part in text.split_inclusive(['。', '\n']) {
+        let (count, names) = match cache.entry(part.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(analyze(part)?),
+        };
+        for (index, mut token) in names.iter().cloned() {
+            token.byte_start += byte_base;
+            token.byte_end += byte_base;
+            out.push((token_base + index, token));
+        }
+        byte_base += part.len();
+        token_base += *count;
+    }
+    Ok(out)
+}
+
 fn extract_validated(
     request: &ExtractCodexEntitySeedsRequestV1,
     known_names: &HashSet<String>,
     policy: ExtractionPolicy,
+    mut cache: Option<&mut SegmentCache>,
 ) -> Result<ExtractCodexEntitySeedsResponseV1> {
     if request.language != "ja"
         || (policy.output_caps && request.minimum_occurrence_count as usize > MAX_TOTAL_OCCURRENCES)
@@ -677,7 +716,7 @@ fn extract_validated(
         let tokens = if normalized.normalized_text.is_empty() {
             Vec::new()
         } else {
-            match tokenize_block(&normalized.normalized_text) {
+            match tokenize_names(&normalized.normalized_text, cache.as_deref_mut()) {
                 Ok(tokens) => tokens,
                 Err(error) if policy.tokenization_fail_soft => {
                     tracing::warn!(
@@ -698,10 +737,7 @@ fn extract_validated(
         let known_spans =
             name_occurrence_spans(&normalized.normalized_text, known_matcher.as_ref());
 
-        for (token_index, token) in tokens.iter().enumerate() {
-            if token.pos_major != "名詞" || token.pos_sub1 != "固有名詞" {
-                continue;
-            }
+        for (token_index, token) in tokens {
             if is_fragment_of_known_name(&known_spans, token.byte_start, token.byte_end) {
                 continue;
             }
@@ -724,7 +760,7 @@ fn extract_validated(
                 record_legacy_token(
                     &mut aggregates,
                     &normalized,
-                    token,
+                    &token,
                     normalized_surface,
                     source_index,
                     token_index,
@@ -1081,6 +1117,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn segment_tokens_match_whole_text_with_original_indices_and_byte_offsets() {
+        let text: String =
+            "東京から、京都へ。\n\n「大阪！？\t神戸た\u{3099}」🌸　奈良。京都へ。\n東京へ"
+                .nfc()
+                .collect();
+        let fields = |t: MorphToken| {
+            (
+                t.surface,
+                t.lemma,
+                t.pos_major,
+                t.pos_sub1,
+                t.byte_start,
+                t.byte_end,
+            )
+        };
+        let whole: Vec<_> = tokenize_block(&text)
+            .unwrap()
+            .into_iter()
+            .map(fields)
+            .collect();
+        let mut split = Vec::new();
+        let mut offset = 0;
+        for part in text.split_inclusive(['。', '\n']) {
+            for mut t in tokenize_block(part).unwrap() {
+                t.byte_start += offset;
+                t.byte_end += offset;
+                split.push(fields(t));
+            }
+            offset += part.len();
+        }
+        assert_eq!(split, whole);
+        let expected: Vec<_> = whole
+            .into_iter()
+            .enumerate()
+            .filter(|(_, t)| t.2 == "名詞" && t.3 == "固有名詞")
+            .collect();
+        let mut cache = SegmentCache::default();
+        for _ in 0..2 {
+            let names: Vec<_> = tokenize_names(&text, Some(&mut cache))
+                .unwrap()
+                .into_iter()
+                .map(|(index, t)| (index, fields(t)))
+                .collect();
+            assert_eq!(names, expected);
+        }
+        assert_eq!(cache.len(), 5);
+    }
+
+    #[test]
     fn context_is_clamped_to_utf16_limits_on_scalar_boundaries() {
         let text = format!("{}京都{}", "🎉".repeat(40), "🚀".repeat(40));
         let index = OriginalTextIndex::new(&text).expect("text index should build");
@@ -1257,7 +1342,7 @@ mod tests {
             }],
         };
 
-        let response = extract_codex_entity_seeds_for_legacy(&request, &HashSet::new())
+        let response = extract_codex_entity_seeds_for_legacy(&request, &HashSet::new(), None)
             .expect("legacy extraction should succeed");
         let kyoto = response
             .seeds

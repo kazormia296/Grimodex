@@ -2,6 +2,10 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { blockIfUnlicensed } from "@/features/license/gate";
+import {
+  confirmBeforeProjectCreate,
+  ProjectCreateDeclinedError,
+} from "@/features/project/projectCreateConfirm";
 import { buildScanImportPlan } from "../scan/scanImportPlan";
 import {
   applyScanImportPlan,
@@ -61,6 +65,8 @@ export function ScanImportFlow({ onClose, onComplete, onBusyChange }: Props) {
     setError(undefined);
     setIsApplying(true);
     try {
+      // この取り込みはいつも新しい作品を作り、最後にそこへ切り替える。
+      await confirmBeforeProjectCreate();
       const result = await applyScanImportPlan(
         plan,
         createScanImportOperationsForPlan(plan),
@@ -74,6 +80,7 @@ export function ScanImportFlow({ onClose, onComplete, onBusyChange }: Props) {
       );
       (onComplete ?? onClose)();
     } catch (cause) {
+      if (cause instanceof ProjectCreateDeclinedError) return;
       const message =
         cause instanceof ScanImportApplyError
           ? `${cause.stage}: ${String(cause.cause ?? cause.message)}`

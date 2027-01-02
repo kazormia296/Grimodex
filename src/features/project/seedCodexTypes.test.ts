@@ -15,6 +15,7 @@ import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildDuplicateCodexEntry } from "@/features/codex/buildDuplicateCodexEntry";
 import { listCodexEntries } from "@/features/codex/api";
 import * as codex from "@/features/codex/api";
+import { captureImportDestination } from "@/features/import/importDestination";
 import { importCodexEntries } from "@/features/import/importApi";
 import { createScanImportOperations } from "@/features/import/scan/scanImportOperations";
 import { restoreCodexEntry } from "@/features/trash-bin/restorers/codex";
@@ -207,7 +208,7 @@ describe("seedCodexTypesFromProject", () => {
       summary: '{"type":"doc"}',
       aliases: [],
     };
-    await importCodexEntries([
+    await importCodexEntries(captureImportDestination(), [
       {
         ...entry,
         ncId: "source",

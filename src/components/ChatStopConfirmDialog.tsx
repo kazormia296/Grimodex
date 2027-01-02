@@ -20,6 +20,8 @@ export default function ChatStopConfirmDialog({
     <Dialog open onOpenChange={(open) => !open && answer(false)}>
       <DialogContent
         className="sm:max-w-md"
+        // 下の作成・設定の窓は window で Escape を受けるので、この確認だけを閉じる。
+        onEscapeKeyDown={(event) => event.stopPropagation()}
         data-testid="chat-stop-confirm"
         data-blocking-confirm={
           kind === "close" ? "app-close" : "workspace-switch"

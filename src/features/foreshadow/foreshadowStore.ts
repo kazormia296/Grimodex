@@ -9,6 +9,7 @@ import {
   updateForeshadow,
   listSetups,
   deleteSetup,
+  discardOrphanSetup,
   reanchorOrphanSetup,
   reinsertOrphanSetup,
   updateSetup,
@@ -16,6 +17,7 @@ import {
   proposePastSetups,
   createForeshadowSetup,
   auditChapter as auditChapterApi,
+  readAiVisibleForeshadowIds,
   detectRelatedCodex,
   type SceneForeshadowInfo,
 } from "./api";
@@ -24,9 +26,17 @@ import {
   isCreateResultEntityPresent,
 } from "@/lib/createResultMetadata";
 import { loadSceneContents } from "@/features/tree/api";
-import { blockHiddenNote } from "@/features/tree/noteAiVisibility";
-import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  blockHiddenNote,
+  isNoteExclusionPending,
+} from "@/features/tree/noteAiVisibility";
+import { isNoteHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
+import {
+  getCurrentProjectId,
+  getProjectRevision,
+} from "@/application/project/currentProjectAuthority";
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
+import { markRangeIn } from "@/features/editor/anchorLoads";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
 import { prosemirrorToSceneText, prosemirrorToText } from "@/lib/prosemirror";
@@ -45,6 +55,7 @@ import {
 import type { ProposedSetup } from "./api";
 import { safeParseAiEvaluation } from "./types";
 import type { AuditCandidate } from "./types";
+import { buildForeshadowsWithLabels } from "@/../electron/shared/readDomain/features/foreshadow/readRows";
 import { deriveLabel } from "./deriveLabel";
 import {
   foreshadowHistoryStep,
@@ -635,7 +646,12 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
   removeSetup: async (setupId, foreshadowId) => {
     try {
-      const row = await deleteSetup(
+      // 取り消しで付き直した印が未保存なら、先に保存して native に見せる。
+      const setup = get().setupsByForeshadowId[foreshadowId]?.find(
+        (row) => row.id === setupId,
+      );
+      if (setup) await saveScene(setup.sceneId);
+      const row = await discardOrphanSetup(
         setupId,
         loadedForeshadowVersion(foreshadowId),
       );
@@ -657,6 +673,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         ),
       );
       debugLog.error("ForeshadowStore", "removeSetup failed", errorDetail(e));
+      await get().loadSetups(foreshadowId);
     }
   },
 
@@ -672,8 +689,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       );
       return;
     }
-    const { from, to } = editor.state.selection;
-    if (from === to) {
+    const { doc, selection } = editor.state;
+    const range = markRangeIn(doc, selection.from, selection.to);
+    if (!range) {
       toast.error(
         i18next.t(
           "foreshadow.store.reanchorNoSelection",
@@ -683,6 +701,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
+    const { from, to } = range;
     try {
       const row = await reanchorOrphanSetup(
         setupId,
@@ -769,8 +788,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       );
       return;
     }
-    const { from, to } = editor.state.selection;
-    if (from === to) {
+    const { doc, selection } = editor.state;
+    const range = markRangeIn(doc, selection.from, selection.to);
+    if (!range) {
       toast.error(
         i18next.t(
           "foreshadow.store.reinsertNoSelection",
@@ -780,6 +800,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
+    const { from, to } = range;
     try {
       const inserted = await reinsertOrphanSetup(
         setupId,
@@ -1314,6 +1335,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
   auditChapter: async (chapterId) => {
     if (get().auditingChapterIds.has(chapterId)) return;
+    const projectId = getCurrentProjectId();
+    const revision = getProjectRevision();
+    const inScope = foreshadowScope(projectId);
+    const isCurrent = () => inScope() && getProjectRevision() === revision;
 
     set((s) => ({
       auditingChapterIds: new Set([...s.auditingChapterIds, chapterId]),
@@ -1346,25 +1371,44 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         { sceneIds: scenes.map((s) => s.sceneId) },
       );
 
-      const { items } = get();
-      const candidates = await auditChapterApi({
-        chapterId,
-        scenes,
-        existingForeshadows: items.map((f) => ({
-          id: f.id,
-          title: f.title,
-          intent: f.intent,
-        })),
-        relatedCodex,
-      });
+      // 仕掛けの判定は保存値に任せ、判定中・依頼文の準備中に始まった除外は送出時にも止める。
+      // 一度外して戻した除外も分かるように、更新の時刻も控える。
+      const hiddenBeforeRead = new Map(
+        listTreeNodes()
+          .filter(isNoteHiddenFromAi)
+          .map((n) => [n.id, n.updatedAt]),
+      );
+      const canSend = () =>
+        isCurrent() &&
+        !listTreeNodes().some(
+          (n) =>
+            n.nodeType === "note" &&
+            (isNoteExclusionPending(n.id) ||
+              (isNoteHiddenFromAi(n) &&
+                (!hiddenBeforeRead.has(n.id) ||
+                  hiddenBeforeRead.get(n.id) !== n.updatedAt))),
+        );
+      if (!canSend()) throw new Error("send-authority-lost");
+      const visible = await readAiVisibleForeshadowIds(projectId);
+      if (!canSend()) throw new Error("send-authority-lost");
+      const existingForeshadows = get()
+        .items.filter((f) => f.projectId === projectId && visible.has(f.id))
+        .map(({ id, title, intent }) => ({ id, title, intent }));
+      const candidates = await auditChapterApi(
+        { chapterId, scenes, existingForeshadows, relatedCodex },
+        canSend,
+      );
 
       set((s) => ({
         auditResults: { ...s.auditResults, [chapterId]: candidates },
       }));
     } catch (e) {
-      toast.error(
-        i18next.t("foreshadow.store.auditFailed", "監査に失敗しました"),
-      );
+      // 作品や作業場を切り替えた後の画面には、前の監査の失敗を出さない。
+      if (isCurrent()) {
+        toast.error(
+          i18next.t("foreshadow.store.auditFailed", "監査に失敗しました"),
+        );
+      }
       debugLog.error("ForeshadowStore", "auditChapter failed", errorDetail(e));
     } finally {
       set((s) => {
@@ -1376,9 +1420,32 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   },
 }));
 
-setAuthoritativeForeshadowRowsSink((rows) => {
+/** 表示中の設置の一覧を読み直し、件数と見出しも合わせる。 */
+async function reloadShownSetups(foreshadowId: string) {
+  await useForeshadowStore.getState().loadSetups(foreshadowId);
+  useForeshadowStore.setState((state) => ({
+    items: state.items.map((item) =>
+      item.id === foreshadowId
+        ? buildForeshadowsWithLabels(
+            [item],
+            state.setupsByForeshadowId[foreshadowId] ?? [],
+          )[0]!
+        : item,
+    ),
+  }));
+}
+
+setAuthoritativeForeshadowRowsSink((rows, setupsMoved) => {
   for (const row of rows) setForeshadowHistoryVersion(row);
   const byId = new Map(rows.map((row) => [row.id, row]));
+  const shown = useForeshadowStore.getState();
+  const moved = shown.items.filter(
+    (item) =>
+      setupsMoved &&
+      shown.setupsByForeshadowId[item.id] &&
+      byId.get(item.id) &&
+      byId.get(item.id)!.version !== item.version,
+  );
   useForeshadowStore.setState((state) => ({
     items: state.items.map((item) => {
       const authoritative = byId.get(item.id);
@@ -1391,4 +1458,5 @@ setAuthoritativeForeshadowRowsSink((rows) => {
         : item;
     }),
   }));
+  for (const { id } of moved) void reloadShownSetups(id);
 });

@@ -11,6 +11,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import {
+  beatsBeforeTyping,
   isUnplacedBeatReadStale,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
@@ -19,7 +20,11 @@ import {
   useBeginUnplacedBeatLoad,
 } from "./beat/unplacedBeatLoad";
 import { getUnplacedBeatBasis } from "./beat/unplacedBeatBasis";
-import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
+import {
+  followLoadedBeats,
+  useUnplacedBeatsStore,
+} from "./beat/unplacedBeatsStore";
+import type { UnplacedBeatsAccess } from "./retainedEditorDraft";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { holdConflict } from "@/features/concurrency/keepConflictHold";
@@ -89,7 +94,7 @@ import {
   useFocusedContentEditorStore,
 } from "@/store/focusedContentEditorStore";
 import { hasPendingNir1EvidenceNavigation } from "@/features/related-scenes/nir1EvidenceNavigation";
-import { revealJumpTarget } from "./revealJumpTarget";
+import { revealJumpTarget, selectAndReveal } from "./revealJumpTarget";
 import { handlePreSwitchFlushFailure } from "@/features/editor/document/editorSwitchPolicy";
 import type { RefObject } from "react";
 import type { EditorInstanceId } from "./document/documentKey";
@@ -167,6 +172,15 @@ interface EditorPaneDocumentLoadOptions {
   ) => void;
   setChronicleEventTitle: (title: string) => void;
 }
+
+/** 選ばれた下書きの列の入れ先。作者の選択なので、表示中の欄も合わせる。 */
+const restoredBeatsAccess: UnplacedBeatsAccess = {
+  getBeats: (sceneId) => useUnplacedBeatsStore.getState().getBeats(sceneId),
+  setBeats(sceneId, beats, source) {
+    followLoadedBeats(sceneId, beats, false);
+    useUnplacedBeatsStore.getState().setBeats(sceneId, beats, source);
+  },
+};
 
 export function useEditorPaneDocumentLoad({
   documentSession,
@@ -519,6 +533,8 @@ export function useEditorPaneDocumentLoad({
           ? undefined
           : beginApplyingExternalUpdate();
         let onStagedProseLoaded: (() => void) | undefined;
+        // 列を読み直す前からある帯。読込みの終わりに外すのはこれだけで、読み直しが出した帯は残す。
+        let heldBeforeRead = held;
         try {
           const phaseContext =
             target.kind !== "codex"
@@ -586,6 +602,7 @@ export function useEditorPaneDocumentLoad({
           }
           attemptedKey = documentKeyFromBinding(loaded.binding);
           const nextDocumentKey = attemptedKey;
+          heldBeforeRead ??= holdConflict(nextDocumentKey);
           const committedProjectId = loaded.projectId ?? loadProjectId;
           const scope = draftScope(committedProjectId);
           const draft =
@@ -661,6 +678,10 @@ export function useEditorPaneDocumentLoad({
                 },
                 isLoadStale,
               )
+                .then((adopted) => {
+                  // 帯を出した時は、DB の列が前の基点と違う。「戻す」は出さない。
+                  if (!adopted) beatListUnread = true;
+                })
                 .catch((error: unknown) => {
                   // 読み直せなかった。前の基点は今の DB の列とは限らないので、「戻す」は出さない。
                   beatListUnread = true;
@@ -786,10 +807,8 @@ export function useEditorPaneDocumentLoad({
               await pendingBeatReread;
               if (isLoadStale()) return;
             }
-            // 選ぶ画面を出した時点の置き場の列。戻すときは、読んだ DB の列との差を組の列へ当てる。
-            const shownBeats = useUnplacedBeatsStore
-              .getState()
-              .getBeats(nodeId);
+            // 戻すときは、この列の後に変わった行（読込みの間に打った字を含む）を今の版のまま残す。
+            const shownBeats = beatsBeforeTyping(nodeId);
             const restore = await chooseDraft(
               abandoned.signal,
               (choice) => setFailure({ nodeId, hideBody: true, choice }),
@@ -836,7 +855,7 @@ export function useEditorPaneDocumentLoad({
                   loadedBinding,
                   draft,
                   shownBeats,
-                  beatLoad ? useUnplacedBeatsStore.getState() : null,
+                  beatLoad ? restoredBeatsAccess : null,
                 ),
               );
               // 写すまでは退避元が下書きを持つ。表示だけを戻し、保存の対象にはしない。
@@ -854,7 +873,7 @@ export function useEditorPaneDocumentLoad({
               }
             } else {
               pauseDraft();
-              useExternalWriteStore.getState().shiftConflict(nextDocumentKey);
+              heldBeforeRead.release();
             }
             setFailure(null);
           }
@@ -950,16 +969,7 @@ export function useEditorPaneDocumentLoad({
           requestAnimationFrame(() => {
             if (cancelled) return;
             const ed = editorRef.current;
-            if (!ed) return;
-            const docSize = ed.state.doc.content.size;
-            if (fJump.toPos > docSize) {
-              revealJumpTarget(ed);
-              return;
-            }
-            const from = Math.min(fJump.fromPos, Math.max(0, docSize - 1));
-            const to = Math.min(fJump.toPos, Math.max(0, docSize - 1));
-            ed.chain().setTextSelection({ from, to }).run();
-            revealJumpTarget(ed);
+            if (ed) selectAndReveal(ed, fJump);
           });
         } else if (sJump && !cancelled) {
           requestAnimationFrame(() => {
@@ -996,9 +1006,7 @@ export function useEditorPaneDocumentLoad({
               documentSession.isDirtyRef.current,
               editorInstanceIdRef.current,
             );
-          if (held) held.release();
-          else
-            useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
+          heldBeforeRead?.release();
         }
         if (!isLoadStale()) {
           onStagedProseLoaded?.();

@@ -11,7 +11,7 @@ use super::{NarrativeChangeEventInput, SkippedLink};
 
 mod apply;
 pub(super) use apply::finish;
-mod history;
+pub(crate) mod history;
 mod unsaved;
 
 pub(crate) use unsaved::foreshadow_unsaved;
@@ -25,11 +25,6 @@ const DELETED_VERSIONS: &str = "entity_id=?1
 const VERSION_BYTES: usize = 2 * 1024 * 1024;
 
 const SCENE_DIRECT: [&str; 2] = ["label", "scenePin"];
-const NEW_LINKS: &[&str] = &[
-    "sceneEvent", "plot", "plotBranch",
-    "plotStart", "plotEnd", "phaseAnchor", "snippetScene", "povCharacter", "location",
-    "eventPrimary", "eventLocation", "childEntry",
-];
 
 fn notice_kind(name: &str) -> &str {
     match name {
@@ -613,6 +608,29 @@ pub(crate) fn undo(
     journal: &str,
     receipt: Option<&str>,
 ) -> anyhow::Result<Outcome> {
+    undo_inner(conn, project, kind, original, journal, receipt, false)
+}
+
+/// 場面を履歴から作り直した取引だけが、その場面に直接付くラベルとピンを戻せる。
+pub(crate) fn undo_scene(
+    conn: &Connection,
+    project: &str,
+    scene: &str,
+    journal: &str,
+    receipt: &str,
+) -> anyhow::Result<Outcome> {
+    undo_inner(conn, project, "scene", scene, journal, Some(receipt), true)
+}
+
+fn undo_inner(
+    conn: &Connection,
+    project: &str,
+    kind: &str,
+    original: &str,
+    journal: &str,
+    receipt: Option<&str>,
+    recreated_scene: bool,
+) -> anyhow::Result<Outcome> {
     let Some(receipt) = receipt else {
         return Ok(Outcome::default());
     };
@@ -656,7 +674,23 @@ pub(crate) fn undo(
             ..Outcome::default()
         }
     } else {
-        apply::write(conn, project, kind, original, original, (receipt, &raw), false)?
+        let after = if kind == "snippet" {
+            None
+        } else {
+            history::deletion_sequence(conn, project, journal)?
+        };
+        apply::write(
+            conn,
+            project,
+            kind,
+            original,
+            original,
+            (receipt, &raw),
+            apply::Mode::Undo {
+                after,
+                recreated_scene,
+            },
+        )?
     };
     if unbound {
         conn.execute(
@@ -725,7 +759,7 @@ pub(super) fn restore(
                 original,
                 scene.as_deref().unwrap_or(new_id),
                 (receipt, raw),
-                withhold_sessions,
+                apply::Mode::Copy { withhold_sessions },
             )
         })
         .transpose()?;

@@ -63,13 +63,94 @@ describe("loadSceneSidecars", () => {
 });
 
 describe("applySceneSidecars", () => {
+  it("keeps a mark on its text in the body when the stored position is older", () => {
+    const editor = new Editor({
+      extensions: [StarterKit, ForeshadowSetupMark, ForeshadowPayoffMark],
+      content:
+        '<p>ハリソンは<span data-foreshadow-setup data-fs-setup-id="key" data-fs-id="fs-1">銀<strong>の鍵</strong></span>を<span data-foreshadow-payoff data-fp-id="fs-2">持つ</span></p>',
+    });
+    onTestFinished(() => editor.destroy());
+    const marked = (name: string) => {
+      const texts: string[] = [];
+      editor.state.doc.descendants((node) => {
+        const mark = node.marks.find(({ type }) => type.name === name);
+        if (mark) texts.push(`${node.text}@${mark.attrs.baseVersion}`);
+      });
+      return texts;
+    };
+
+    // 名前を 2 字から 4 字にする前の位置。
+    applySceneSidecars(
+      editor,
+      "scene-1",
+      {
+        spans: [],
+        foreshadowMarks: [
+          {
+            from: 4,
+            to: 7,
+            markName: "foreshadowSetup",
+            attrs: { setupId: "key", foreshadowId: "fs-1", baseVersion: 3 },
+          },
+          {
+            from: 8,
+            to: 10,
+            markName: "foreshadowPayoff",
+            attrs: { foreshadowId: "fs-2", baseVersion: 5 },
+          },
+        ],
+        annotations: null,
+        errors: [],
+      },
+      () => false,
+    );
+
+    expect(marked("foreshadowSetup")).toEqual(["銀@3", "の鍵@3"]);
+    expect(marked("foreshadowPayoff")).toEqual(["持つ@5"]);
+  });
+
+  it("does not let a row without a mark cut a mark in the body", () => {
+    const editor = new Editor({
+      extensions: [StarterKit, ForeshadowSetupMark],
+      content:
+        '<p>太郎は<span data-foreshadow-setup data-fs-setup-id="key" data-fs-id="fs-1">銀の鍵</span>を持つ</p>',
+    });
+    onTestFinished(() => editor.destroy());
+    const mark = (setupId: string, from: number, to: number) => ({
+      from,
+      to,
+      markName: "foreshadowSetup" as const,
+      attrs: { setupId, foreshadowId: "fs-1", baseVersion: 1 },
+    });
+
+    // 「adopted」は行だけにあり、「鍵を」を指す。
+    applySceneSidecars(
+      editor,
+      "scene-1",
+      {
+        spans: [],
+        foreshadowMarks: [mark("key", 4, 7), mark("adopted", 6, 8)],
+        annotations: null,
+        errors: [],
+      },
+      () => false,
+    );
+
+    const marked: string[] = [];
+    editor.state.doc.descendants((node) => {
+      for (const { attrs } of node.marks)
+        marked.push(`${attrs.setupId}:${node.text}`);
+    });
+    expect(marked).toEqual(["key:銀の鍵", "adopted:を"]);
+  });
+
   it.each(["note", "scene"] as const)(
     "projects stored foreshadow positions onto a %s",
     async () => {
       const editor = new Editor({
         extensions: [StarterKit, ForeshadowSetupMark, ForeshadowPayoffMark],
         content:
-          '<p><span data-foreshadow-setup data-fs-setup-id="setup-1" data-fs-id="fs-1">旧位置</span>新位置<span data-foreshadow-payoff data-fp-id="fs-2">追加分</span></p>',
+          '<p><span data-foreshadow-setup data-fs-setup-id="orphaned" data-fs-id="fs-1">旧位置</span>新位置<span data-foreshadow-payoff data-fp-id="fs-2">追加分</span></p>',
       });
 
       try {

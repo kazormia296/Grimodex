@@ -806,6 +806,51 @@ describe("runAgentLoop — Hermes inbound contract", () => {
 
 // ── maxToolCalls / maxUserQuestions オーバーライド & stoppedReason ─────────────
 describe("runAgentLoop — configurable limits & stoppedReason", () => {
+  it.each([
+    ["end_turn", undefined],
+    ["stop_sequence", undefined],
+    ["max_tokens", true],
+    ["refusal", true],
+    ["pause_turn", true],
+    ["content_filter", true],
+    ["tool_use", true],
+  ])("最後の応答が %s なら endedEarly は %s", async (stopReason, expected) => {
+    const res = await runAgentLoop(
+      baseOptions({
+        sendToLLM: vi.fn(async () => ({
+          ...endResponse(),
+          stopReason: stopReason as AgentLLMResponse["stopReason"],
+        })),
+      }),
+    );
+    expect(res.endedEarly).toBe(expected);
+    expect(res.stoppedReason).toBe("completed");
+  });
+
+  it.each([
+    ["普通に答えた", false, undefined],
+    ["まだ道具を呼ぶ", true, true],
+  ])(
+    "上限の知らせの後に%s応答の endedEarly",
+    async (_, callsTool, expected) => {
+      let sends = 0;
+      const res = await runAgentLoop(
+        baseOptions({
+          maxToolCalls: 1,
+          sendToLLM: vi.fn(async () => {
+            sends += 1;
+            return sends === 1 || callsTool
+              ? toolUseResponse("search_codex", `tool-${sends}`)
+              : endResponse();
+          }),
+        }),
+      );
+      expect(sends).toBe(2);
+      expect(res.stoppedReason).toBe("limit_calls");
+      expect(res.endedEarly).toBe(expected);
+    },
+  );
+
   it("honors a custom maxToolCalls and reports limit_calls", async () => {
     const sendToLLM = vi
       .fn<AgentLoopOptions["sendToLLM"]>()

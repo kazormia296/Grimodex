@@ -21,6 +21,93 @@ pub(super) fn mark(conn: &Connection, project: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
+/// やり直しでは同じ履歴番号で新しい控えを作る。直近の削除より後の変更だけを見る。
+pub(crate) fn deletion_sequence(
+    conn: &Connection,
+    project: &str,
+    journal: &str,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT source_change_event_sequence FROM narrative_change_transactions
+          WHERE project_id=?1 AND undo_journal_id=?2 AND cause_kind IN ('forward','redo')
+            AND source_domain IN ('tree.node.delete','entry.delete')
+          ORDER BY source_change_event_sequence DESC LIMIT 1",
+        [project, journal],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// やり直した削除では、最初の履歴にある子のうち今回も親から外れたものに限る。
+pub(crate) fn detached_child(
+    conn: &Connection,
+    project: &str,
+    deletion: i64,
+    child: &str,
+) -> rusqlite::Result<bool> {
+    let detached: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_entries c JOIN narrative_change_events e
+             ON e.project_id=c.project_id AND e.canonical_sequence=?2
+            AND e.object_key_json->>'kind'='codex-entry' AND e.object_key_json->>'entryId'=c.id
+          WHERE c.project_id=?1 AND c.id=?3 AND c.parent_id IS NULL
+            AND EXISTS(SELECT 1 FROM json_each(e.changed_paths_json) WHERE value='/parentId'))",
+        params![project, deletion, child],
+        |r| r.get(0),
+    )?;
+    Ok(detached && !reassigned(conn, project, deletion, "codex_entry", child, "/parentId")?)
+}
+
+/// 付け替え先の削除でも欄は空になる。単独の出来事・項目の編集は変更の記録が `/` なので、
+/// その場合は履歴の前後で対象の欄だけを比較する。取り消した編集は数えないよう、元の編集ごとに
+/// まとめ、削除の時点と今とで効いているかどうかが変わったものだけを付け替えとする。
+pub(crate) fn reassigned(
+    conn: &Connection,
+    project: &str,
+    after: i64,
+    kind: &str,
+    target: &str,
+    path: &str,
+) -> rusqlite::Result<bool> {
+    let object = crate::narrative_extraction::change_feed::narrative_object_key(kind, target);
+    let field = path.trim_start_matches('/');
+    let pointer = if kind == "event" {
+        format!("$.eventData.{field}")
+    } else {
+        format!("$.{field}")
+    };
+    conn.query_row(
+        "WITH touched(root) AS (
+           SELECT DISTINCT CASE WHEN t.cause_kind='forward' THEN t.id
+                                WHEN o.cause_kind='forward' THEN o.id
+                                ELSE o.original_transaction_id END
+             FROM narrative_change_events e
+           JOIN narrative_change_transactions t ON t.project_id=e.project_id AND t.id=e.transaction_id
+           LEFT JOIN narrative_change_transactions o
+             ON o.project_id=t.project_id AND o.id=t.original_transaction_id
+           LEFT JOIN undo_journal j ON j.project_id=e.project_id AND j.id=t.undo_journal_id
+          WHERE e.project_id=?1 AND e.canonical_sequence>?2 AND e.mutation_kind='update'
+            AND e.object_key_json=?3
+            AND (EXISTS(SELECT 1 FROM json_each(e.changed_paths_json) WHERE value=?4)
+              OR (j.op_kind='update' AND json_valid(j.before_json) AND json_valid(j.after_json)
+                  AND json_extract(j.before_json,?5) IS NOT json_extract(j.after_json,?5)))),
+         states(root,sequence,applied) AS (
+           SELECT r.id, x.source_change_event_sequence, x.cause_kind<>'undo'
+             FROM touched JOIN narrative_change_transactions r ON r.project_id=?1 AND r.id=touched.root
+             JOIN narrative_change_transactions x ON x.project_id=?1
+              AND x.source_change_event_sequence>=r.source_change_event_sequence
+             LEFT JOIN narrative_change_transactions o
+               ON o.project_id=?1 AND o.id=x.original_transaction_id
+            WHERE r.id IN (x.id,x.original_transaction_id,o.original_transaction_id))
+         SELECT EXISTS(SELECT 1 FROM touched WHERE
+           COALESCE((SELECT applied FROM states WHERE root=touched.root
+                      ORDER BY sequence DESC LIMIT 1),0)
+           <> COALESCE((SELECT applied FROM states WHERE root=touched.root AND sequence<=?2
+                         ORDER BY sequence DESC LIMIT 1),0))",
+        params![project, after, object.to_string(), path, pointer],
+        |r| r.get(0),
+    )
+}
+
 /// 題だけの編集でも残った位置は消えるので、作者が回収先そのものを空にした履歴だけを見る。
 /// 付け替えは経路によって履歴が残らないので、`payoff_moved_away` で見る。
 pub(super) fn payoff_released(

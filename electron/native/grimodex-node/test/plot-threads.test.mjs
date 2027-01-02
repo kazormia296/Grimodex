@@ -212,7 +212,7 @@ test("plotThreadCreate → list → update roundtrip（生行 snake_case）", as
   assert.equal(noop.updated_at, cleared.updated_at);
 });
 
-test("作者の予定は位置を受け付けず、同じ版だけ更新・削除できる", async () => {
+test("作者の予定は位置の型を検査し、同じ版だけ更新・削除できる", async () => {
   const [thread] = await listThreads();
   const plan = {
     id: "plan",
@@ -225,14 +225,17 @@ test("作者の予定は位置を受け付けず、同じ版だけ更新・削�
   await assert.rejects(
     backend.plotThreadPlanCreate({
       ...create,
-      plan: { ...plan, afterNodeId: "s" },
+      plan: { ...plan, afterNodeId: 123 },
     }),
   );
   await assert.rejects(
     backend.plotThreadPlanCreate({ ...create, plan, caller: "mcp" }),
   );
   const row = JSON.parse(
-    await backend.plotThreadPlanCreate({ ...create, plan }),
+    await backend.plotThreadPlanCreate({
+      ...create,
+      plan: { ...plan, afterNodeId: "missing-scene" },
+    }),
   );
   assert.equal(row.after_node_id, null);
   assert.deepEqual(JSON.parse(await backend.plotThreadPlanList(PROJECT)), [

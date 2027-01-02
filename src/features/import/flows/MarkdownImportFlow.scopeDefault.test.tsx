@@ -9,6 +9,11 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
+  destination: {
+    projectId: "default-project",
+    language: "ja",
+    workspace: null,
+  },
   importChapters: vi.fn(),
   importTree: vi.fn(),
   applyAfterImport: vi.fn(),
@@ -30,7 +35,7 @@ vi.mock("../importTarget", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../importTarget")>();
   return {
     ...actual,
-    prepareImportTarget: vi.fn().mockResolvedValue(undefined),
+    prepareImportTarget: vi.fn().mockResolvedValue(h.destination),
   };
 });
 vi.mock("@/features/scene-scope-default/importApply", () => ({
@@ -98,7 +103,9 @@ async function runImport(
 describe("取り込みのチェック（SDEF/1 R14、A7、DR-SDEF-31）", () => {
   it("passes the OFF state with the imported Scenes after the import finished", async () => {
     await runImport(false);
-    expect(h.applyAfterImport).toHaveBeenCalledWith(false, ["scene-imported"]);
+    expect(h.applyAfterImport).toHaveBeenCalledWith(h.destination, false, [
+      "scene-imported",
+    ]);
     expect(h.importChapters.mock.invocationCallOrder[0]).toBeLessThan(
       h.applyAfterImport.mock.invocationCallOrder[0]!,
     );
@@ -106,8 +113,10 @@ describe("取り込みのチェック（SDEF/1 R14、A7、DR-SDEF-31）", () => 
 
   it("passes the ON state with the imported Scenes after the import finished", async () => {
     await runImport({ expectedVersion: 3 });
-    expect(h.applyAfterImport).toHaveBeenCalledWith({ expectedVersion: 3 }, [
-      "scene-imported",
-    ]);
+    expect(h.applyAfterImport).toHaveBeenCalledWith(
+      h.destination,
+      { expectedVersion: 3 },
+      ["scene-imported"],
+    );
   });
 });

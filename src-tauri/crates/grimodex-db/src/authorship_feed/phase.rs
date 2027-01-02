@@ -366,6 +366,18 @@ mod tests {
     }
 
     #[test]
+    fn inherited_content_stays_null_when_summary_changes() -> Result<()> {
+        let db = fixture(None, Some("s"))?;
+        apply(&db, None, SUMMARY_CHANGE, &["/summaryOverride"], 0)?;
+        assert_next_update(&db)?;
+
+        // 平文も変わる時は、概要の path だけの事象になる。
+        let db = fixture(None, Some("s"))?;
+        apply(&db, None, Some(("s", MARKED)), &["/summaryOverride"], 1)?;
+        assert_next_update(&db)
+    }
+
+    #[test]
     fn both_inherited_is_unchanged() -> Result<()> {
         let db = fixture(None, None)?;
         apply(&db, None, None, &[], 0)?;

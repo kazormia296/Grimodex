@@ -2,12 +2,20 @@ import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { create } from "zustand";
 import i18next from "@/lib/i18n";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
 import {
   gridBeatMutationTail,
   isGridBeatMutationRunning,
 } from "./gridBeatMutationQueue";
 import { toInlineBeats } from "./inlineBeatContent";
-import { type UnplacedBeat, useUnplacedBeatsStore } from "./unplacedBeatsStore";
+import {
+  followLoadedBeats,
+  isBeatDiscardAllowed,
+  revokeBeatDiscard,
+  type UnplacedBeat,
+  useUnplacedBeatsStore,
+} from "./unplacedBeatsStore";
 import {
   beatDocOf,
   beatDocOfList,
@@ -49,6 +57,8 @@ export function useBeginUnplacedBeatLoad() {
     let retrying = false;
     // 列を読み直している間は解かない（W10r-1）。
     let rereading = false;
+    // 列を読み直したか。読み直しの間に打った字を残していれば、未保存の印を付け直す。
+    let reread = false;
     let onUnsaved: (() => void) | undefined;
     // 読込みの本体が終わったか（finish の後）。読み直しが先に終わっても、本体が終わるまでは解かない。
     let loadDone = false;
@@ -65,12 +75,20 @@ export function useBeginUnplacedBeatLoad() {
     }
     hold(true);
     const release = () => {
-      if (!retrying && !rereading) hold(false);
+      if (retrying || rereading) return;
+      hold(false);
+      // 読込みが失敗した時も、「再読み込み」の許しを次の読込みへ持ち越さない。許しは場面で共有する
+      // ので、別の画面の読込みが続いている間は残す。
+      if (!isUnplacedBeatLoading(sceneId)) revokeBeatDiscard(sceneId);
     };
     // 本文の確定と列の読み直しのうち、後に終わった方で一度だけ判定する。
     const checkUnsaved = () => {
       if (cancelled || retrying || rereading || !onUnsaved) return;
-      if (hasUnsavedUnreadableBeats(sceneId)) onUnsaved();
+      if (
+        hasUnsavedUnreadableBeats(sceneId) ||
+        (reread && hasUnsavedBeatEdits(sceneId))
+      )
+        onUnsaved();
     };
     return {
       onUnsaved(callback: () => void) {
@@ -84,6 +102,7 @@ export function useBeginUnplacedBeatLoad() {
       // 列を読み直し始める。読み直しが済むまで、読込みの保留を解かない（W10r-1）。
       reread() {
         rereading = true;
+        reread = true;
         hold(true);
       },
       finish: () => {
@@ -124,13 +143,21 @@ export function setLoadedBeats(sceneId: string, beats: UnplacedBeat[]) {
   // 配列でない列は読込みを見送る（置き場も保存も触らない）。
   if (!Array.isArray(beats)) return;
   // beatDocOf・loadBeatOperationTarget と同じく、配列の行は残して Grid の書込み時に拒む。
-  const rows = beats.filter((beat) => beat != null && typeof beat === "object");
+  const rows = toInlineBeats(
+    beats.filter((beat) => beat != null && typeof beat === "object"),
+  );
   const store = useUnplacedBeatsStore.getState();
   const kept = store
     .getBeats(sceneId)
     .filter(
       (beat) => keptIds.has(beat.id) && !rows.some((b) => b.id === beat.id),
     );
+  // 基点が無い列は、欄の字が保存済みかを確かめられないので、未保存と同じに扱う。
+  followLoadedBeats(
+    sceneId,
+    rows,
+    !getUnplacedBeatBasis(sceneId) || hasUnsavedBeatEdits(sceneId),
+  );
   store.setBeats(sceneId, [...rows, ...kept], "load");
   return rows;
 }
@@ -142,6 +169,78 @@ export function hasUnsavedUnreadableBeats(sceneId: string): boolean {
     basis.shown !==
       JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId))
   );
+}
+
+/**
+ * 置き場に、読んだ列で置き換わる未保存の編集がある。基点（この窓が読んだ列、または書いて成功した列）と
+ * 比べる。読込みの後も残す追加分（keepBeatsThroughLoad）だけの違いは数えない。基点が無い場面は false。
+ */
+function hasUnsavedBeatEdits(sceneId: string): boolean {
+  const basis = getUnplacedBeatBasis(sceneId);
+  if (!basis) return false;
+  const rows = useUnplacedBeatsStore.getState().getBeats(sceneId);
+  return (
+    beatDocOfList(rows) !== basis.doc &&
+    beatDocOfList(rows.filter(({ id }) => !keptIds.has(id))) !== basis.doc
+  );
+}
+
+/**
+ * 「戻す」の選ぶ画面を出す時の列。読込みの間に打った行・外した行は、読んだ時の行で返す。戻す処理は、
+ * この列から変わった行を今の版のまま残す（mergeRestoredBeats）。
+ */
+export function beatsBeforeTyping(sceneId: string): UnplacedBeat[] {
+  const now = useUnplacedBeatsStore.getState().getBeats(sceneId);
+  const basis = getUnplacedBeatBasis(sceneId);
+  if (!basis) return now;
+  const read = JSON.parse(basis.doc) as UnplacedBeat[];
+  const readIds = new Set(read.map(({ id }) => id));
+  return [
+    ...read.map((row) => {
+      const current = now.find(({ id }) => id === row.id);
+      return current && beatDocOfList([current]) === JSON.stringify([row])
+        ? current
+        : row;
+    }),
+    ...now.filter(({ id }) => !readIds.has(id)),
+  ];
+}
+
+// 欄が変換中の場面と、変換の終わりを待つ読み直し。
+const composing = new Map<string, Set<() => void>>();
+
+/** 欄の変換の始まりと、確定した字を置き場へ入れた後に呼ぶ。 */
+export function setBeatComposing(sceneId: string, active: boolean): void {
+  const waiting = composing.get(sceneId);
+  if (active) {
+    if (!waiting) composing.set(sceneId, new Set());
+    return;
+  }
+  composing.delete(sceneId);
+  waiting?.forEach((resume) => resume());
+}
+
+function waitForBeatComposition(
+  sceneId: string,
+  signal: AbortSignal,
+): Promise<void> | null {
+  const waiting = composing.get(sceneId);
+  if (!waiting || signal.aborted) return null;
+  return new Promise((resolve) => {
+    waiting.add(resolve);
+    signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
+/** 場面の本文と同じ帯（1 本）で、外の変更と未保存の字のどちらを使うかを選ばせる。 */
+function raiseSceneConflict(sceneId: string): void {
+  useExternalWriteStore.getState().pushConflict({
+    documentKey: treeDocumentKey(sceneId),
+    sceneId,
+    domain: "tree",
+    opType: "node.update",
+    entityId: sceneId,
+  });
 }
 
 /** 本文とは別に列を読む。配列内の壊れた行だけなら、残りの行は従来どおり使える。 */
@@ -265,6 +364,7 @@ export async function waitUntilGridBeatSettled(
  * 読んだ後にまた変わっていなければ、その列と基点を採る。本文と版は読込みのものをそのまま使うので触らない。
  * 読み直すまでの読込みの保留は、呼び出し側の読込みの token が持つ。
  * 読んだ後に作業場が入れ替わった（isLoadStale）なら、読んだ列も基点も採らない。
+ * 今の DB の列を基点にできた時だけ true（帯を出した時、中断した時、読めない列の時は false）。
  */
 export async function rereadUnplacedBeatList(
   sceneId: string,
@@ -275,18 +375,48 @@ export async function rereadUnplacedBeatList(
   }>,
   // 読込みの本体と同じ条件（作業場の入替え・離脱）で、読んだ列を採らないための判定。
   isLoadStale?: () => boolean,
-): Promise<void> {
+): Promise<boolean> {
   for (;;) {
     await waitUntilGridBeatSettled(sceneId, signal);
-    if (signal.aborted) return;
+    if (signal.aborted) return false;
     const start = startUnplacedBeatRead(sceneId);
-    const doc = await readDoc();
-    if (signal.aborted || isLoadStale?.()) return;
+    const doc = await readDoc().catch((error: unknown) => {
+      // 今の DB の列を確かめられない。未保存の編集があれば、書く前に帯で選ばせる。
+      if (!signal.aborted && !isLoadStale?.() && hasUnsavedBeatEdits(sceneId)) {
+        raiseSceneConflict(sceneId);
+      }
+      throw error;
+    });
+    if (signal.aborted || isLoadStale?.()) return false;
     // 読んでいる間にまた変わったら、書込みが終わるまで待ってから読み直す。
     if (isUnplacedBeatReadStale(sceneId, start, doc.unplacedBeatsDoc)) {
       continue;
     }
-    loadUnplacedBeatDoc(sceneId, doc.version, doc.unplacedBeatsDoc ?? "[]");
-    return;
+    // 読んでいる間に打った字は、読んだ列で置き換えない。外の変更が無ければ（読んだ列が基点と同じ）、
+    // 字をそのまま残す。外の変更があれば、変換が終わってから帯で選ばせる。
+    const read = readBeatDoc(doc.unplacedBeatsDoc);
+    if (
+      read != null &&
+      hasUnsavedBeatEdits(sceneId) &&
+      !isBeatDiscardAllowed(sceneId) &&
+      read !== beatDocOfList(useUnplacedBeatsStore.getState().getBeats(sceneId))
+    ) {
+      if (read === getUnplacedBeatBasis(sceneId)?.doc) {
+        recordUnplacedBeatBasis(sceneId, doc.version, read);
+        return true;
+      }
+      const composed = waitForBeatComposition(sceneId, signal);
+      if (composed) {
+        await composed;
+        continue;
+      }
+      raiseSceneConflict(sceneId);
+      return false;
+    }
+    return loadUnplacedBeatDoc(
+      sceneId,
+      doc.version,
+      doc.unplacedBeatsDoc ?? "[]",
+    );
   }
 }

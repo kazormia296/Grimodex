@@ -5,7 +5,7 @@
 //! trusted live references. Only an exact normalized plan is accepted, then
 //! wipe, insert, audit, and Change Feed append commit in one transaction.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
@@ -3500,6 +3500,22 @@ fn assign_tree_orders(inserts: &[SnapshotInsertPlan]) -> anyhow::Result<BTreeMap
     crate::domain_writes::adjusted_tree_orders(&targets, |_| Ok(HashSet::new()))
 }
 
+fn bodies_with_foreshadow_marks(
+    conn: &Connection,
+    project_id: &str,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut statement = conn.prepare(
+        "SELECT id, content FROM tree_nodes
+          WHERE project_id = ?1 AND instr(content, 'foreshadow') > 0",
+    )?;
+    let bodies = statement
+        .query_map(params![project_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(bodies)
+}
+
 pub fn apply_project_snapshot_restore(
     db: &Database,
     payload: ApplyProjectSnapshotRestorePayload,
@@ -3702,6 +3718,15 @@ pub fn apply_project_snapshot_restore(
             anyhow::ensure!(updated == 1, "restore reference target changed");
         }
 
+        // Foreshadows outside the selected scopes keep their rows. They follow
+        // their marks into the restored bodies.
+        let follow_marks =
+            scopes.contains(&RestoreScope::Body) && !scopes.contains(&RestoreScope::Foreshadow);
+        let marked_before = if follow_marks {
+            bodies_with_foreshadow_marks(&transaction, &payload.project_id)?
+        } else {
+            BTreeMap::new()
+        };
         let mut event_ids_before = None;
         if scopes.contains(&RestoreScope::Body) {
             delete_for_project(
@@ -3959,6 +3984,32 @@ pub fn apply_project_snapshot_restore(
         }
         let link_dropped = restore_links::restore(&transaction, &link_shape, &parked_links)?;
         restore_links::ensure_nothing_left_parked(&transaction, &link_shape, &parked_links)?;
+        if follow_marks {
+            let marked_after = bodies_with_foreshadow_marks(&transaction, &payload.project_id)?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut realign = crate::scene_body::ForeshadowRealign::default();
+            let scene_ids: BTreeSet<_> = marked_before.keys().chain(marked_after.keys()).collect();
+            for scene_id in scene_ids {
+                let body = |bodies: &BTreeMap<String, String>| {
+                    bodies.get(scene_id).cloned().unwrap_or_default()
+                };
+                let (before, after) = (body(&marked_before), body(&marked_after));
+                // An unchanged body adds nothing to the restore marker, so its
+                // rows must not move without being announced.
+                if before != after {
+                    realign.scene(
+                        &transaction,
+                        &payload.project_id,
+                        scene_id,
+                        &before,
+                        &after,
+                        now_ms,
+                    )?;
+                }
+            }
+            // The restore marker starts a new epoch for every object.
+            realign.finish(&transaction, &payload.project_id, now_ms)?;
+        }
         let mut dropped = restore_links::merge_dropped(link_dropped.clone(), &plan_dropped);
         dropped.extend(native_notices);
 

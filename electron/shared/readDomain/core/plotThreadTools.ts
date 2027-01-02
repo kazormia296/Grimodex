@@ -13,9 +13,11 @@ import { cmpKeys } from "../features/tree/fractionalIndex.js";
 import {
   prosemirrorToSceneText,
   prosemirrorToText,
+  prosemirrorToThreadNoteText,
 } from "../lib/prosemirror.js";
 import { isNoteHiddenFromAi } from "../features/codex/context/codexVisibilityPolicy.js";
 import { requireCoreProjectId } from "./readContext.js";
+import { readDocMentionNames } from "./searchHelpers.js";
 import type { CoreToolResult } from "./toolResult.js";
 
 /**
@@ -234,13 +236,20 @@ export async function getThreadScenes(
   const contentMap = await ctx.body.readSceneBodies(
     capped.map((l) => l.nodeId),
   );
+  const names = await readDocMentionNames(
+    ctx,
+    projectId,
+    capped.map(({ nodeId }) => contentMap.get(nodeId) ?? ""),
+  );
   for (const l of capped) {
     const node = nodeById.get(l.nodeId);
     const raw = contentMap.get(l.nodeId) ?? "";
     const text =
       node?.nodeType === "scene"
-        ? prosemirrorToSceneText(raw)
-        : prosemirrorToText(raw);
+        ? prosemirrorToSceneText(raw, names)
+        : node?.nodeType === "note"
+          ? prosemirrorToThreadNoteText(raw, names)
+          : prosemirrorToText(raw);
     scenes.push({
       id: l.nodeId,
       title: node?.title ?? "",

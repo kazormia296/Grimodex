@@ -478,6 +478,7 @@ describe("D4 の Codex 選別", () => {
       details.map((d) => ({
         id: d.definitionId,
         name: d.label,
+        fieldType: d.fieldType,
         includeInContext: Number(d.includeInContext),
         version: 0,
       })),

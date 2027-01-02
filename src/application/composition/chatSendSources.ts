@@ -1,3 +1,14 @@
+import { NOTE_CONTENT_MAX_CHARS } from "@/features/chat/contextBuilder";
+import {
+  bodyIds,
+  bodyWithout,
+  trimmedBody,
+} from "@/features/chat/context/chatBodySources";
+import {
+  renderedSceneBodies,
+  renderedThreads,
+  rebuiltSceneBodies,
+} from "@/features/chat/context/sceneContent";
 import type {
   BuildSystemPromptInput,
   CodexContext,
@@ -95,14 +106,39 @@ export function chatSendSources(
       if (marker.nodeId && savedTitles.has(marker.nodeId))
         noteIds.add(marker.nodeId);
   }
-  if (!codexIds.size && !noteIds.size) return;
+  const bodies = renderedSceneBodies.get(input.scene);
+  const selectedNotes = input.noteEntries
+    ?.filter(({ id }) => selectedNote(id))
+    .map((note) => ({ note, body: trimmedBody(note, NOTE_CONTENT_MAX_CHARS) }));
+  const thread =
+    focus?.kind === "thread" ? renderedThreads.get(focus) : undefined;
+  const names = new Set([
+    ...(bodies
+      ? [...bodyIds(bodies.current), ...bodyIds(bodies.mentioned)]
+      : []),
+    ...(selectedNotes?.flatMap(({ body }) => bodyIds(body)) ?? []),
+    ...(thread ? bodyIds(thread) : []),
+  ]);
+  const allIds = new Set([...codexIds, ...names]);
+  if (!allIds.size && !noteIds.size) return;
   const codexCheck = chatCodexChecks.get(request);
-  if (codexIds.size && !codexCheck) throw new CodexContextReadError();
+  if (allIds.size && !codexCheck) throw new CodexContextReadError();
+  // 本文にしか出ていない名前は、明示した項目と同様、手動のみへの変更で止めない。
+  const explicitCodexIds = new Set(codexCheck?.explicitCodexIds);
+  for (const id of names) if (!codexIds.has(id)) explicitCodexIds.add(id);
   return {
     projectId,
-    ...codexCheck,
+    explicitCodexIds,
+    checkChatCodex:
+      codexCheck &&
+      ((snapshot, manualOnly) => {
+        const result = codexCheck.checkChatCodex(snapshot);
+        for (const id of result.manualOnly)
+          if (codexIds.has(id)) manualOnly.add(id);
+        return result.excluded;
+      }),
     current,
-    codexIds: [...codexIds],
+    codexIds: [...allIds],
     notes: {
       ids: [...noteIds],
       effectiveSceneId: sceneId,
@@ -115,7 +151,8 @@ export function chatSendSources(
         omitted,
         focus?.kind === "codex" ? focus.entry.id : undefined,
       ),
-    without({ codex, notes }) {
+    without({ codex: hidden, manualOnly, notes }) {
+      const codex = new Set([...hidden, ...manualOnly]);
       const keep = ({ id }: CodexContext) =>
         selectedCodex(id) && !codex.has(id);
       const filterEntry = (entry: Entry) => {
@@ -137,17 +174,27 @@ export function chatSendSources(
       const hiddenTitles = new Set([...notes].map((id) => savedTitles.get(id)));
       const hideScene = sceneId !== null && notes.has(sceneId);
       const foreshadow = input.sceneForeshadow;
+      const scene = hideScene
+        ? { id: "", title: "", content: "" }
+        : {
+            ...input.scene,
+            content: bodies ? "" : input.scene.content,
+            semanticLinks: input.scene.semanticLinks?.filter(
+              ({ entryId }) => !codex.has(entryId),
+            ),
+            povName: pov && codex.has(pov) ? undefined : input.scene.povName,
+          };
+      if (bodies) {
+        const current = hideScene ? "" : bodyWithout(bodies.current, hidden);
+        rebuiltSceneBodies.set(
+          scene,
+          current + bodyWithout(bodies.mentioned, hidden),
+        );
+      }
       return render({
         ...input,
-        scene: hideScene
-          ? { id: "", title: "", content: "" }
-          : {
-              ...input.scene,
-              semanticLinks: input.scene.semanticLinks?.filter(
-                ({ entryId }) => !codex.has(entryId),
-              ),
-              povName: pov && codex.has(pov) ? undefined : input.scene.povName,
-            },
+        scene,
+        mentionedScenes: bodies ? undefined : input.mentionedScenes,
         sceneLabels: hideScene ? undefined : input.sceneLabels,
         pendingBeatsSection: hideScene
           ? undefined
@@ -155,11 +202,13 @@ export function chatSendSources(
         activeTabContent:
           tabId && codex.has(tabId) ? undefined : input.activeTabContent,
         focusSubject:
-          focus?.kind !== "codex"
-            ? focus
-            : codex.has(focus.entry.id)
-              ? undefined
-              : { ...focus, entry: filterEntry(focus.entry) },
+          focus?.kind === "thread" && thread
+            ? { ...focus, body: bodyWithout(thread, hidden) }
+            : focus?.kind !== "codex"
+              ? focus
+              : codex.has(focus.entry.id)
+                ? undefined
+                : { ...focus, entry: filterEntry(focus.entry) },
         codexEntries: input.codexEntries?.filter(keep).map(filterEntry),
         relationCodexEntries: input.relationCodexEntries
           ?.filter((entry: Entry) => {
@@ -179,9 +228,12 @@ export function chatSendSources(
         intraContextRelations: input.intraContextRelations?.filter(
           ({ fromId, toId }) => !codex.has(fromId) && !codex.has(toId),
         ),
-        noteEntries: input.noteEntries?.filter(
-          ({ id }) => selectedNote(id) && !notes.has(id),
-        ),
+        noteEntries: selectedNotes
+          ?.filter(({ note }) => !notes.has(note.id))
+          .map(({ note, body }) => ({
+            ...note,
+            content: bodyWithout(body, hidden),
+          })),
         plotThreadScenes: hideScene
           ? undefined
           : input.plotThreadScenes?.map((thread) => ({

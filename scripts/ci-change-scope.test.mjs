@@ -943,7 +943,7 @@ test("every path the frontend jobs read from the docs set keeps the frontend lan
       }
     }
   }
-  for (const expected of ["docs/lp/lp-variant-h.jsx", "docs/lp/assets", "docs/lp/assets/lp-app.js", "docs/screenshots/generated", "public/TERMS_x.md"]) {
+  for (const expected of ["docs/lp/index.html", "docs/lp/assets", "docs/lp/assets/lp.js", "docs/screenshots/generated", "public/TERMS_x.md"]) {
     assert.ok(found.has(expected), `the scan must find ${expected}`);
   }
   for (const [concrete, file] of found) {

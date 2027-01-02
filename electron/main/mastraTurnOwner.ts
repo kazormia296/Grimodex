@@ -56,7 +56,12 @@ import {
   parseMastraAgentTurnLoopResult,
   parseMastraAgentTurnStartResult,
   parseMastraAgentTurnQuestionPayload,
+  RESERVE_REPLY_ROW,
 } from "../shared/mastraAgentTurnWire.js";
+import {
+  isSourceChatMessageTool,
+  type SourceChatMessageToolName,
+} from "../shared/sourceChatMessageTools.js";
 import {
   createMastraWriteToolDefinitions,
   MASTRA_AGENT_WRITE_TOOL_NAMES,
@@ -132,6 +137,16 @@ import {
   createAgentWriteCounter,
   type AgentWriteCounter,
 } from "./agentWriteTicket.js";
+import { createAgentToolLoop } from "../shared/agentEventReads.js";
+import {
+  assertEventDetailRead,
+  eventIdOf,
+  eventWriteFailure,
+  eventWriteVersion,
+  linkedCodexIds,
+  noteEventWrite,
+  writesReadEvent,
+} from "./mastraEventWriteReads.js";
 import { runMastraWriteForAgent } from "./mastraWriteRefusal.js";
 import {
   resolveStaleApprovalLinks,
@@ -602,6 +617,8 @@ interface Turn {
     executionId: string;
     response: AgentAuditCompletion["response"];
   } | null;
+  /** 出典に使う返答の行の用意。回の中で共有し、失敗した時だけやり直す。 */
+  replyRow?: Promise<void>;
   /** The owner's caller is done (returned or rejected). */
   finished: boolean;
   slotReleased: boolean;
@@ -2021,6 +2038,40 @@ export function createMastraTurnOwner(
       );
   }
 
+  /**
+   * 出典に使う返答の行を、画面に用意させる。窓の質問の順番には入れない（作者の返事を待たせない）。
+   * 作品の書込みの列に入る前に呼ぶ。用意できなければ投げ、書込みを始めない。
+   * 待つ間に止まった回は、書込みの直前の確認が断る。
+   */
+  async function reserveReplyRow(
+    turn: Turn,
+    toolCallId: string,
+    tool: SourceChatMessageToolName,
+  ): Promise<void> {
+    assertInteractionCurrent(turn);
+    const reservation = (turn.replyRow ??= (async () => {
+      const { error } = await prepareQuestion(
+        turn,
+        toolCallId,
+        RESERVE_REPLY_ROW,
+        { tool },
+      )();
+      if (error) throw new Error(error);
+    })());
+    try {
+      await reservation;
+    } catch (error) {
+      if (turn.replyRow === reservation) turn.replyRow = undefined;
+      // 期限切れの文は「やり直さない」と伝える。行の用意はやり直せるので、別の文にする。
+      if (error instanceof AgentToolGuidanceError)
+        throw new Error(
+          "assistant message row could not be reserved: the app did not respond in time",
+          { cause: error },
+        );
+      throw error;
+    }
+  }
+
   function trackDelegatedWrite({
     turn: { sender, win },
     requestId,
@@ -2800,6 +2851,8 @@ export function createMastraTurnOwner(
         currentSceneId: turn.currentSceneId,
         tokenizer,
       };
+      // 回の始めは空。再開した回も、読み直すまで前の読みを書き込みの根拠にしない。
+      const eventReads = createAgentToolLoop();
       const turnReadBindings =
         readToolNames.length === 0
           ? null
@@ -2813,6 +2866,7 @@ export function createMastraTurnOwner(
                   request.loop.tokenBudget * TOOL_RESULT_TOKEN_CAP_RATIO,
                 ),
               ),
+              eventReads,
             });
       let uiOperationAttempts = 0;
       const writeCapabilities = new Map<string, AgentWireCapabilityGrant>();
@@ -2921,6 +2975,7 @@ export function createMastraTurnOwner(
         const needsApproval = MASTRA_APPROVAL_TOOLS.has(name);
         if (turn.missingExposure || (turn.recordingRefused && !needsApproval))
           throw new Error(MASTRA_WRITE_REFUSED);
+        assertEventDetailRead(name, args, eventReads);
         const approval = turn.approval;
         const begin =
           needsApproval && !turn.recordingRefused && approval
@@ -2951,6 +3006,10 @@ export function createMastraTurnOwner(
           turn.deferredWriteGrants.delete(key);
           activate();
         }
+
+        // 許可の無い呼び出しでは用意しない。断りは dispatchWrite が返す。
+        if (grant && isSourceChatMessageTool(name))
+          await reserveReplyRow(turn, toolCallId, name);
 
         const dispatchWrite = async (hold?: HoldWrite) => {
           if (needsApproval) {
@@ -3150,6 +3209,12 @@ export function createMastraTurnOwner(
             };
           }
           const ticket = turn.writes.open();
+          const canResolve = async (ids: readonly string[]) =>
+            (await loadReadBindings()).canResolveCodexEntries(
+              readContext,
+              ids,
+              turnReadBindings?.codexEntry,
+            );
           if (name === "update_foreshadow") {
             const id =
               typeof normalized.foreshadowId === "string"
@@ -3193,12 +3258,7 @@ export function createMastraTurnOwner(
                 : undefined;
               if (typeof version === "number") {
                 normalized.baseVersion = version;
-                const reads = await loadReadBindings();
-                resolved = await reads.canResolveCodexEntry(
-                  readContext,
-                  entryId,
-                  turnReadBindings?.codexEntry,
-                );
+                resolved = await canResolve([entryId]);
               }
             } catch {
               assertActionLive(turn);
@@ -3207,23 +3267,34 @@ export function createMastraTurnOwner(
             assertActionLive(turn);
             if (!resolved) throw new Error("Entry not found");
           }
-          if (
-            name === "update_event" ||
-            name === "delete_event" ||
-            name === "set_event_participants"
-          ) {
+          const linkedIds = linkedCodexIds(name, normalized);
+          if (linkedIds.length > 0) {
+            const resolved = await canResolve(linkedIds).catch(() => null);
+            assertActionLive(turn);
+            if (resolved === null)
+              throw new Error("MASTRA_AGENT_ENTRY_CHECK_UNAVAILABLE");
+            if (!resolved) throw new Error("Entry not found");
+          }
+          if (writesReadEvent(name)) {
+            const eventId = eventIdOf(normalized);
+            normalized.eventId = eventId;
             if (typeof backend.eventGetVersion !== "function") {
               throw new Error("MASTRA_AGENT_EVENT_VERSION_UNAVAILABLE");
             }
             const rawVersion = await backend.eventGetVersion(
               turn.projectId,
-              String(normalized.eventId ?? ""),
+              eventId,
             );
             const version: unknown = JSON.parse(rawVersion);
             if (typeof version !== "number" || !Number.isSafeInteger(version)) {
               throw new Error("Event not found");
             }
-            normalized.baseVersion = version;
+            normalized.baseVersion = eventWriteVersion(
+              name,
+              normalized,
+              eventReads,
+              version,
+            );
           }
           const payload: CommandArgs = {
             ...normalized,
@@ -3264,7 +3335,9 @@ export function createMastraTurnOwner(
               request.loop.language,
               () =>
                 spec.run(backend, { payload: bound }, { backend, shell: {} }),
-            );
+            ).catch((error: unknown) => {
+              throw eventWriteFailure(name, normalized, error, eventReads);
+            });
             if (
               !content ||
               typeof content !== "object" ||
@@ -3279,6 +3352,7 @@ export function createMastraTurnOwner(
               entityId: string;
               undoJournalId: string;
             };
+            noteEventWrite(name, normalized, result, eventReads);
             writeToolResults.set(key, {
               content,
               undoId: result.undoJournalId,
@@ -3296,7 +3370,14 @@ export function createMastraTurnOwner(
           }
         };
         // 承認待ちや拒否の処理では作品の書込みを止めない。
-        return grant ? runProjectWrite(turn, dispatchWrite) : dispatchWrite();
+        try {
+          return await (grant
+            ? runProjectWrite(turn, dispatchWrite)
+            : dispatchWrite());
+        } finally {
+          // 成否によらず、この後の読みは今の保存値から作る。
+          turnReadBindings?.clear();
+        }
       };
       const writeToolBindings = writeToolNames.map((name) => {
         const definition = writeTools?.get(name);
@@ -3621,7 +3702,12 @@ export function createMastraTurnOwner(
         observeResponse: (response) => {
           refusedApprovalArgs.clear();
           if (loopState.limitMessageInserted) limitReplyReceived = true;
-          if (response.stopReason === "tool_use") turnReadBindings?.clear();
+          if (response.stopReason === "tool_use") {
+            turnReadBindings?.clear();
+            // 前の応答で渡した読みを、この応答の書き込みから根拠にする。
+            eventReads.commit();
+            eventReads.beginBatch();
+          }
           const responseText = response.blocks
             .filter((block) => block.type === "text")
             .map((block) => block.content)

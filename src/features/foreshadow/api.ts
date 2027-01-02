@@ -968,8 +968,19 @@ interface OrphanResolveReceipt {
   foreshadow: unknown | null;
 }
 
-export async function deleteSetup(
+/** 採用の取り消し用。本文に印がある設置も消す。 */
+export function deleteSetup(id: string, baseVersion: number) {
+  return resolveSetupRemoval(id, "delete", baseVersion);
+}
+
+/** 一覧の「破棄」。保存済みの行が孤立でなければ、native が断る。 */
+export function discardOrphanSetup(id: string, baseVersion: number) {
+  return resolveSetupRemoval(id, "discard", baseVersion);
+}
+
+async function resolveSetupRemoval(
   id: string,
+  action: "delete" | "discard",
   baseVersion: number,
 ): Promise<ForeshadowRow | null> {
   const receipt = await invoke<OrphanResolveReceipt>(
@@ -978,7 +989,7 @@ export async function deleteSetup(
       payload: {
         ...foreshadowMutationIdentity(getCurrentProjectId()),
         setupId: id,
-        action: "delete",
+        action,
         baseVersion,
       },
     },
@@ -1444,8 +1455,15 @@ export function isNewForeshadowExtractionPipelinePreferred(): boolean {
   return import.meta.env.VITE_GRIMODEX_FORESHADOW_EXTRACTION_PIPELINE === "new";
 }
 
+export async function readAiVisibleForeshadowIds(projectId: string) {
+  const tools =
+    await import("@/../electron/shared/readDomain/core/foreshadowTools");
+  return tools.readAiVisibleForeshadowIds(db, projectId);
+}
+
 export async function auditChapter(
   req: ChapterAuditRequest,
+  canSend?: () => boolean,
 ): Promise<AuditCandidate[]> {
   if (isNewForeshadowExtractionPipelinePreferred()) {
     // New pipeline owns chapter-level discovery; legacy audit returns empty.
@@ -1470,11 +1488,15 @@ export async function auditChapter(
   ).foreshadow.buildAuditChapterPrompt(await auditInput(req, nonEmptyScenes));
 
   const ovAudit = resolveRoleSendOverride("foreshadow_audit_chapter");
+  if (canSend && !canSend()) throw new Error("send-authority-lost");
   const response = await sendChatMessageWithThinking(
     [{ role: "user", content: prompt }],
     {
       projectId: requireAuditProjectId(useTreeStore.getState().projectId),
       pathId: "foreshadow_audit_chapter",
+      ipcDispatchGuard: canSend
+        ? { allow: canSend, cancellationReason: "send-authority-lost" }
+        : undefined,
     },
     undefined, // thinkingParams
     undefined, // systemCacheSegments

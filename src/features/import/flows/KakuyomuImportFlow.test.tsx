@@ -10,7 +10,11 @@ vi.mock("../importApi", () => ({
   importTree: vi.fn(),
   importProjectMetadata: vi.fn(),
 }));
-vi.mock("../importTarget", () => ({ prepareImportTarget: vi.fn() }));
+vi.mock("../importTarget", () => ({
+  prepareImportTarget: vi
+    .fn()
+    .mockResolvedValue({ projectId: "p", language: "ja", workspace: null }),
+}));
 vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectId: () => "p",
 }));

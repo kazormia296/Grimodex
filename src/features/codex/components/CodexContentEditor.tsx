@@ -1,10 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
-import { getSchema, type JSONContent } from "@tiptap/core";
-import type { Schema } from "@tiptap/pm/model";
-import StarterKit from "@tiptap/starter-kit";
-import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
-import { AuthorshipCodeBlock } from "@/features/attribution/AuthorshipCodeBlock";
+import type { JSONContent } from "@tiptap/core";
 import { useAttribution } from "@/features/attribution/useAttribution";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import {
@@ -32,6 +28,10 @@ import {
   readDetailContent,
   type DetailContent,
 } from "@/features/editor/detailEditorExtensions";
+import {
+  detailTextExtensions,
+  getDetailTextSchema,
+} from "@/features/codex/detailTextSchema";
 import { readStoredBody } from "@/features/editor/document/readStoredBody";
 import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
@@ -90,8 +90,6 @@ interface CodexContentEditorProps {
   basic?: boolean;
 }
 
-let basicSchema: Schema | null = null;
-
 /**
  * 素の欄の読み方。本文の doc の JSON はこれまでどおり。ほかは中央と同じ読み方にし、
  * 素の欄で持てない記法がある時は読めない扱いにする（落として保存しない）。
@@ -109,19 +107,12 @@ function readBasicContent(raw: string): DetailContent {
   }
   const content = readStoredBody(raw) as JSONContent;
   try {
-    basicSchema ??= getSchema(basicExtensions());
-    basicSchema.nodeFromJSON(content).check();
+    getDetailTextSchema().nodeFromJSON(content).check();
     return { readable: true, content };
   } catch {
     return { readable: false };
   }
 }
-
-const basicExtensions = () => [
-  StarterKit.configure({ codeBlock: false }),
-  AuthorshipCodeBlock,
-  AuthorshipMark,
-];
 
 export function CodexContentEditor({
   content,
@@ -223,7 +214,7 @@ export function CodexContentEditor({
             ),
           ]
         : basic
-          ? basicExtensions()
+          ? detailTextExtensions()
           : getDetailEditorExtensions(),
       content: initialContent,
       onCreate: () => {

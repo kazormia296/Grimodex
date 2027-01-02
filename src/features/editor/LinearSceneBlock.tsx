@@ -76,7 +76,11 @@ import {
 } from "@/features/concurrency/externalWriteStore";
 import { holdConflict } from "@/features/concurrency/keepConflictHold";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import {
+  allowBeatDiscard,
+  revokeBeatDiscard,
+  useUnplacedBeatsStore,
+} from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import {
   isUnplacedBeatReadStale,
@@ -642,6 +646,7 @@ function MountedSceneBlock({
 
   const handleKeepExternalEdit = useCallback(async () => {
     const token = mountTokenRef.current;
+    revokeBeatDiscard(sceneId);
     const held = holdConflict(documentKey);
     const version = await getSceneVersion(sceneId);
     await held.confirmRead();
@@ -654,8 +659,9 @@ function MountedSceneBlock({
   }, [documentKey, schedule, sceneId]);
 
   const handleReloadExternalEdit = useCallback(() => {
+    allowBeatDiscard(sceneId);
     cancel();
-  }, [cancel]);
+  }, [cancel, sceneId]);
 
   /** 保存の予約と未保存の印。本文の編集と未配置ビートの変更が同じものを立てる。 */
   const markUnsaved = useCallback(
@@ -982,9 +988,11 @@ function MountedSceneBlock({
       if (!isDirtyRef.current || !currentEditor || currentEditor.isDestroyed) {
         return null;
       }
+      const unplacedBeats = useUnplacedBeatsStore.getState().getBeats(sceneId);
       return {
         plainText: currentEditor.getText(),
         prosemirror: currentEditor.getJSON(),
+        ...(unplacedBeats.length > 0 && { unplacedBeats }),
       };
     };
     registerSaveHandler(documentKey, instanceId, handler);
@@ -1313,6 +1321,7 @@ function MountedSceneBlock({
       // external reload; only the shared hook may re-enable after success.
       editor.setEditable(false, false);
       let finishExternalUpdate = () => {};
+      let heldBeforeRead: ReturnType<typeof holdConflict> | undefined;
       try {
         // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
         const previous = isFileBacked
@@ -1330,6 +1339,8 @@ function MountedSceneBlock({
         finishExternalUpdate = beginApplyingExternalUpdate();
         // 読む前の置き場の印。読んでいる間に置き場が変わったら、読んだ列と基点は採らない（W10r-1）。
         const beatReadStart = startUnplacedBeatRead(sceneId);
+        // 読む前からある帯。読込みの終わりに外すのはこれだけで、列の読み直しが出した帯は残す。
+        heldBeforeRead = holdConflict(documentKey);
         const full = await loadSceneFull(sceneId);
         if (cancelled) return;
         sceneVersionRef.current = full.version ?? 0;
@@ -1451,7 +1462,7 @@ function MountedSceneBlock({
             isDirtyRef.current,
             editorInstanceIdRef.current,
           );
-        useExternalWriteStore.getState().shiftConflict(documentKey);
+        heldBeforeRead?.release();
         // Re-enable input only after authorship application and history/dirty
         // reset. Earlier publication creates a window where user edits are
         // later cleared as if they belonged to document hydration.
@@ -1567,6 +1578,7 @@ function MountedSceneBlock({
         nodeId={sceneId}
         documentKey={documentKey}
         editorInstanceId={editorInstanceIdRef.current}
+        isScene={treeNodeType === "scene"}
         onKeepMine={handleKeepExternalEdit}
         onReload={handleReloadExternalEdit}
       />

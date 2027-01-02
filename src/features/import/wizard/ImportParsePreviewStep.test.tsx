@@ -66,7 +66,7 @@ describe("ImportParsePreviewStep の Markdown 前書き", () => {
     expect(screen.getByText("序文 二行目")).toBeInTheDocument();
     expect(screen.queryByText(/三行目|非表示/)).toBeNull();
     await confirmImport();
-    expect(vi.mocked(importChapters).mock.calls[0]?.[0]).toEqual([
+    expect(vi.mocked(importChapters).mock.calls[0]?.[1]).toEqual([
       {
         id: expect.any(String),
         title: "章",
@@ -88,7 +88,7 @@ describe("ImportParsePreviewStep の Markdown 前書き", () => {
   it("長い行と記号を含む前書きも、取り込む本文では一文字も変えない", async () => {
     await preview("single", `${decorated}\n# 章\n本文`);
     await confirmImport();
-    expect(vi.mocked(importChapters).mock.calls[0]?.[0]).toMatchObject([
+    expect(vi.mocked(importChapters).mock.calls[0]?.[1]).toMatchObject([
       {
         title: "章",
         scenes: [{ title: "章", bodyMarkdown: `${decorated}\n本文` }],
@@ -158,7 +158,7 @@ describe("ImportParsePreviewStep の Markdown 前書き", () => {
     await preview("single", `# 作品\n\u200b\n${chapter}`);
     expect(screen.queryByRole("note")).toBeNull();
     await confirmImport();
-    expect(vi.mocked(importChapters).mock.calls[0]?.[0]).toEqual([
+    expect(vi.mocked(importChapters).mock.calls[0]?.[1]).toEqual([
       {
         id: expect.any(String),
         title: "章",
@@ -205,7 +205,7 @@ describe("ImportParsePreviewStep の Markdown 前書き", () => {
       expect(screen.queryByText(notice)).toBeNull();
       await confirmImport();
       const scene = { kind: "scene", title: "題", bodyMarkdown: "序文\n本文" };
-      expect(vi.mocked(importTree).mock.calls[0]?.[0]).toMatchObject([
+      expect(vi.mocked(importTree).mock.calls[0]?.[1]).toMatchObject([
         scene,
         scene,
       ]);

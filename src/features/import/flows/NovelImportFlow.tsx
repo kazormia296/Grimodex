@@ -36,7 +36,14 @@ import {
   useImportBusyChange,
   useImportFailureReset,
 } from "../importShared";
+import {
+  importPrepareFailedMessage,
+  importStoppedMessage,
+  rethrowIfDestinationChanged,
+  type ImportDestination,
+} from "../importDestination";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
+import { ProjectCreateDeclinedError } from "@/features/project/projectCreateConfirm";
 import {
   hasAllowedImportExtension,
   importFileLimitViolation,
@@ -143,10 +150,15 @@ export function NovelImportFlow({
     setErrors([]);
     const allErrors: string[] = [];
 
+    let destination: ImportDestination;
     try {
-      await prepareImportTarget(importTarget, { title: plan.projectTitle });
-    } catch {
-      toast.error(t("project.create.failed"));
+      destination = await prepareImportTarget(importTarget, {
+        title: plan.projectTitle,
+      });
+    } catch (error) {
+      if (!(error instanceof ProjectCreateDeclinedError)) {
+        toast.error(importPrepareFailedMessage(t, error));
+      }
       setPhase("preview");
       return;
     }
@@ -155,7 +167,7 @@ export function NovelImportFlow({
       if (plan.memory || plan.footnote) {
         try {
           if (importTarget === "newProject") {
-            await importProjectMetadata({
+            await importProjectMetadata(destination, {
               outline: plan.memory || undefined,
               aiInstructions: plan.footnote || undefined,
             });
@@ -164,11 +176,13 @@ export function NovelImportFlow({
               .filter(Boolean)
               .join("\n\n");
             await importMemoNote(
+              destination,
               t("import.novel.memoNoteTitle", { title: plan.projectTitle }),
               memoBody,
             );
           }
         } catch (err) {
+          rethrowIfDestinationChanged(destination, err);
           allErrors.push(String(err));
         }
       }
@@ -180,6 +194,7 @@ export function NovelImportFlow({
           entryTypes,
         );
         const { imported, errors: codexErrors } = await importCodexEntries(
+          destination,
           entries,
           setProgress,
         );
@@ -193,10 +208,14 @@ export function NovelImportFlow({
           imported,
           errors: treeErrors,
           sceneIds,
-        } = await importTree([plan.scene], setProgress);
+        } = await importTree(destination, [plan.scene], setProgress);
         sceneCount = imported;
         allErrors.push(...treeErrors);
-        await applyScopeDefaultAfterImport(applyScopeDefault, sceneIds);
+        await applyScopeDefaultAfterImport(
+          destination,
+          applyScopeDefault,
+          sceneIds,
+        );
       }
 
       setErrors(allErrors);
@@ -207,9 +226,10 @@ export function NovelImportFlow({
         t("import.novel.success", { scenes: sceneCount, entries: entryCount }),
       );
     } catch (error) {
-      setErrors([...allErrors, String(error)]);
+      const stopped = importStoppedMessage(t, error, destination);
+      setErrors([...allErrors, stopped ?? String(error)]);
       setProgress(null);
-      toast.error(t("import.failed"));
+      toast.error(stopped ?? t("import.failed"));
       onFailedChange?.(true);
       setPhase("failed");
     }

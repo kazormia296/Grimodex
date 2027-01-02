@@ -7,13 +7,14 @@ import {
   screen,
   fireEvent,
 } from "@testing-library/react";
-import "@/lib/i18n";
+import i18n from "@/lib/i18n";
 import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import {
   canProceedAfterChatStop,
   confirmStopActiveTurn,
   useChatStopConfirmStore,
 } from "@/application/lifecycle/chatStopConfirm";
+import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import { ChatStopConfirmHost } from "./ChatStopConfirmHost";
 
 describe("終了や切替の前の、生成中の応答の確認", () => {
@@ -28,9 +29,10 @@ describe("終了や切替の前の、生成中の応答の確認", () => {
     registerActiveTurnStopper({ isActive: () => active, stop });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     useChatStopConfirmStore.getState().request?.answer(false);
     cleanup();
+    await i18n.changeLanguage("ja");
   });
 
   it("生成中でなければ、確認を出さずに同期で通す", () => {
@@ -109,5 +111,56 @@ describe("終了や切替の前の、生成中の応答の確認", () => {
     });
     expect(canProceedAfterChatStop(await first)).toBe(true);
     expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [
+      "ja",
+      "中断して復元しますか？復元後の作品には、この応答は残りません。",
+      "中断して復元",
+    ],
+    [
+      "en",
+      "Stop it and restore? This response will not be in the restored project.",
+      "Stop and restore",
+    ],
+  ])("復元の確認は、応答が残らないことを伝える: %s", async (lng, text, ok) => {
+    await i18n.changeLanguage(lng);
+    render(<ChatStopConfirmHost />);
+    let decision!: ReturnType<typeof confirmStopActiveTurn>;
+    act(() => {
+      decision = confirmStopActiveTurn("restore", "workspace_switch");
+    });
+    expect(
+      await screen.findByText(text, {}, { timeout: 5_000 }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: ok }));
+    expect(canProceedAfterChatStop(await decision)).toBe(true);
+    expect(stop).toHaveBeenCalledExactlyOnceWith("workspace_switch");
+  });
+
+  it("Escape は確認だけを閉じ、下の窓へ届かない", async () => {
+    const closeBelow = vi.fn();
+    render(
+      <>
+        <AnimatedOverlay open onClose={closeBelow}>
+          <button type="button">下の窓</button>
+        </AnimatedOverlay>
+        <ChatStopConfirmHost />
+      </>,
+    );
+    let decision!: ReturnType<typeof confirmStopActiveTurn>;
+    act(() => {
+      decision = confirmStopActiveTurn("switch");
+    });
+    const dialog = await screen.findByTestId(
+      "chat-stop-confirm",
+      {},
+      { timeout: 5_000 },
+    );
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await expect(Promise.resolve(decision)).resolves.toBe(false);
+    expect(closeBelow).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
   });
 });

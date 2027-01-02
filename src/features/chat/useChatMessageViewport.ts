@@ -140,6 +140,16 @@ export function useChatMessageViewport({
       stickToBottomRef.current = false;
     lastScrollTopRef.current = element.scrollTop;
   }, [isViewportActive]);
+  // 要約で畳んでいた行が一覧に出た時は、上に行が増えるので末尾へ合わせる。
+  const summarizedIdsRef = useRef<ReadonlySet<string>>(new Set());
+  useLayoutEffect(() => {
+    const previous = summarizedIdsRef.current;
+    summarizedIdsRef.current = new Set(
+      messages.filter((row) => row.isSummarized).map(({ id }) => id),
+    );
+    if (visibleMessages.some(({ id }) => previous.has(id)))
+      stickToBottomRef.current = true;
+  }, [messages, visibleMessages]);
   const totalSize = virtualizer.getTotalSize();
   useEffect(() => {
     if (!isViewportActive) return;

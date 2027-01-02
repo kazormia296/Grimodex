@@ -16,6 +16,7 @@ describe("confirmStopActiveTurn", () => {
     ["close", "window_close"],
     ["switch", "project_switch"],
     ["switch", "workspace_switch"],
+    ["restore", "workspace_switch"],
   ] as const)("passes the accepted %s cause %s", async (kind, cause) => {
     const stop = vi.fn();
     registerActiveTurnStopper({ isActive: () => true, stop });
@@ -28,7 +29,7 @@ describe("confirmStopActiveTurn", () => {
     expect(stop).toHaveBeenCalledExactlyOnceWith(cause);
   });
 
-  it.each(["close", "switch"] as const)(
+  it.each(["close", "switch", "restore"] as const)(
     "%s は裏の回も確認し、停止要求が届かなければ進まない",
     async (kind) => {
       const stopAll = vi.fn();
