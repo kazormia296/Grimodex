@@ -188,6 +188,43 @@ describe("SceneNode synopsis persistence", () => {
     ]);
   });
 
+  describe("閉じた欄で保存できなかったあらすじがある時", () => {
+    const edit = async () => {
+      fireEvent.doubleClick(await screen.findByText("Original synopsis"));
+      return screen.findByPlaceholderText("このシーンで何が起きる？");
+    };
+    beforeEach(async () => {
+      const view = renderScene(vi.fn().mockRejectedValue(new Error("disk")));
+      fireEvent.change(await edit(), { target: { value: "Unsaved synopsis" } });
+      view.unmount();
+      await expect(flushPendingSynopsisSaves()).rejects.toThrow("disk");
+    });
+
+    it("次に開いた欄に見せ、何もせずに閉じれば書かずに持つ", async () => {
+      const save = vi.fn().mockResolvedValue(undefined);
+      const view = renderScene(save);
+      expect(await edit()).toHaveValue("Unsaved synopsis");
+      view.unmount();
+      expect(save).not.toHaveBeenCalled();
+      expect(hasPendingSynopsisSaveForNode("scene-1")).toBe(true);
+    });
+
+    it.each(["打つ", "入って出る"])(
+      "見せた欄で%sと保存し、持たない",
+      async (how) => {
+        const save = vi.fn().mockResolvedValue(undefined);
+        renderScene(save);
+        const field = await edit();
+        const value = how === "打つ" ? "Next synopsis" : "Unsaved synopsis";
+        if (how === "打つ") fireEvent.change(field, { target: { value } });
+        await act(async () => fireEvent.blur(field));
+        expect(save.mock.calls).toEqual([[value]]);
+        expect(hasPendingSynopsisSaveForNode("scene-1")).toBe(false);
+        await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+      },
+    );
+  });
+
   it("does not persist a cancelled synopsis draft", async () => {
     const onSynopsisChange = vi.fn().mockResolvedValue(undefined);
     const view = renderScene(onSynopsisChange);

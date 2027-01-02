@@ -20,6 +20,7 @@ import {
 } from "@/lib/quiescenceProviders";
 import {
   _resetPendingSynopsisSavesForTests,
+  flushPendingSynopsisSaves,
   flushPendingSynopsisSavesForNode,
   hasPendingSynopsisSaveForNode,
   hasUnsavedOpenSynopsisForNode,
@@ -398,6 +399,78 @@ describe("InlineSynopsisEditor — alwaysEditing mode", () => {
           ["s1", "One typed"],
           ["s2", "Two more"],
         ]);
+      });
+    },
+  );
+
+  describe.each(["あらすじ", "狙い"])(
+    "閉じた欄で保存できなかった%sがある時",
+    (kind) => {
+      const save = vi.fn();
+      const kept = () => collectQuiescenceProviderRecovery();
+      const flush = () => act(() => flushPendingSynopsisSaves());
+      const open = (synopsis: string, alwaysEditing = true) =>
+        render(
+          <InlineSynopsisEditor
+            nodeId="s1"
+            synopsis={synopsis}
+            alwaysEditing={alwaysEditing}
+            onSave={kind === "狙い" ? (...args) => save(...args) : undefined}
+          />,
+        );
+      const field = () => screen.getByRole("textbox");
+      beforeEach(async () => {
+        save.mockReset().mockRejectedValue(new Error("disk"));
+        updateSynopsis.mockImplementation((_id, ...args) => save(...args));
+        const view = open("Original");
+        fireEvent.change(field(), { target: { value: "Typed" } });
+        view.unmount();
+        await act(async () => {
+          await expect(flushPendingSynopsisSaves()).rejects.toThrow("disk");
+        });
+        save.mockReset().mockResolvedValue(undefined);
+      });
+
+      it("次に開いた欄に見せ、何もせずに閉じれば書かずに持つ", async () => {
+        const view = open("Original");
+        expect(field()).toHaveValue("Typed");
+        view.unmount();
+        await act(async () => {});
+        expect(save).not.toHaveBeenCalled();
+        expect(kept()).toHaveLength(1);
+      });
+
+      it.each(["Typed more", "", "Original"])(
+        "見せた欄を %j に打ち替えて保存すれば、持たない",
+        async (value) => {
+          open("Original");
+          fireEvent.change(field(), { target: { value } });
+          await flush();
+          expect(save.mock.calls).toEqual([[value]]);
+          expect(kept()).toEqual([]);
+        },
+      );
+
+      it.each([true, false])(
+        "見せた欄に入って出れば保存する（いつも開いている欄 %s）",
+        async (alwaysEditing) => {
+          open("Original", alwaysEditing);
+          if (!alwaysEditing) fireEvent.click(screen.getByText("Original"));
+          expect(field()).toHaveValue("Typed");
+          await act(async () => fireEvent.blur(field()));
+          expect(save.mock.calls).toEqual([["Typed"]]);
+          expect(kept()).toEqual([]);
+        },
+      );
+
+      it("項目がほかで変わっていれば、今の値を見せ、書かずに持つ", async () => {
+        save.mockRejectedValue(new Error("version conflict"));
+        open("Changed");
+        expect(field()).toHaveValue("Changed");
+        await act(async () => fireEvent.blur(field()));
+        expect(field()).toHaveValue("Changed");
+        expect(save.mock.calls).toEqual([["Typed", { expected: "Original" }]]);
+        expect(kept()).toHaveLength(1);
       });
     },
   );

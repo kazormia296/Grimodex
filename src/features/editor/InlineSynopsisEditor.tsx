@@ -12,9 +12,11 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import {
   cancelPendingSynopsisSave,
   flushPendingSynopsisSave,
-  INTENT_SAVE_KEY,
+  flushSynopsisOnClose,
   schedulePendingSynopsisSave,
+  synopsisSaveKey,
   type SaveSynopsis,
+  unsavedSynopsisOf,
 } from "./pendingSynopsisSaves";
 
 export interface InlineSynopsisEditorHandle {
@@ -40,7 +42,7 @@ interface InlineSynopsisEditorProps {
 }
 
 function saveKeyOf({ nodeId, onSave }: InlineSynopsisEditorProps): string {
-  return [onSave ? INTENT_SAVE_KEY : "tree-synopsis", nodeId].join("\u0000");
+  return synopsisSaveKey(nodeId, onSave ? "intent" : "synopsis");
 }
 
 /** 場面が替わると欄を作り直す。前の場面の入力や編集の途中を、次の場面に持ち越さない。 */
@@ -75,6 +77,7 @@ const SynopsisField = forwardRef<
   const saveOwnerRef = useRef(Symbol(`inline-synopsis:${nodeId}`));
   const latestScheduledValueRef = useRef<string | null>(null);
   const hasQueuedSaveRef = useRef(false);
+  const shownUnsavedRef = useRef<string | undefined>(undefined);
   const persist = useCallback(
     async (...args: Parameters<SaveSynopsis>) => {
       const [text] = args;
@@ -82,6 +85,7 @@ const SynopsisField = forwardRef<
         ? onSave(...args)
         : updateSynopsis(nodeId, ...args));
       if (saved === false) throw new Error("There is no row to save");
+      shownUnsavedRef.current = undefined;
       if (latestScheduledValueRef.current === text) {
         latestScheduledValueRef.current = null;
         hasQueuedSaveRef.current = false;
@@ -92,6 +96,11 @@ const SynopsisField = forwardRef<
   const saveKey = saveKeyOf({ nodeId, onSave, synopsis });
 
   const [isEditing, setIsEditing] = useState(alwaysEditing);
+  /** 欄に見せる文。閉じた欄でまだ書けていない入力があれば、それを見せる。 */
+  const textToShow = useCallback(() => {
+    shownUnsavedRef.current = unsavedSynopsisOf(saveKey, synopsis);
+    return shownUnsavedRef.current ?? synopsis ?? "";
+  }, [saveKey, synopsis]);
   const [editText, setEditText] = useState(synopsis ?? "");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
@@ -107,9 +116,9 @@ const SynopsisField = forwardRef<
       cancelPendingSynopsisSave(saveKey, saveOwnerRef.current);
       latestScheduledValueRef.current = null;
       hasQueuedSaveRef.current = false;
-      setEditText(synopsis ?? "");
+      setEditText(textToShow());
     }
-  }, [synopsis, isEditing, alwaysEditing, saveKey]);
+  }, [textToShow, isEditing, alwaysEditing, saveKey]);
 
   // Notify host of editing state changes
   useEffect(() => {
@@ -134,23 +143,54 @@ const SynopsisField = forwardRef<
   // React cleanup cannot await, but the registry starts the write
   // synchronously and exposes it to strict lifecycle quiescence.
   useEffect(() => {
+    const owner = saveOwnerRef.current;
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      void flushPendingSynopsisSave(saveKey).catch(() => {});
+      void flushSynopsisOnClose(saveKey, owner).catch(() => {});
     };
   }, [saveKey]);
 
+  const schedule = useCallback(
+    (text: string) => {
+      latestScheduledValueRef.current = text;
+      hasQueuedSaveRef.current = true;
+      schedulePendingSynopsisSave({
+        key: saveKey,
+        owner: saveOwnerRef.current,
+        value: text,
+        persist,
+        onError: reportSaveFailure,
+        isOpen: () => mountedRef.current,
+        base: synopsisRef.current,
+        shown: shownUnsavedRef.current,
+      });
+    },
+    [persist, reportSaveFailure, saveKey],
+  );
+
+  /** 欄を出る時の保存。見せている書けていない入力は、この欄で打った分として書く。 */
+  const saveOnLeave = useCallback(async () => {
+    const shown = shownUnsavedRef.current;
+    if (
+      shown !== undefined &&
+      !hasQueuedSaveRef.current &&
+      shown === unsavedSynopsisOf(saveKey, synopsisRef.current)
+    )
+      schedule(shown);
+    await flushPendingSynopsisSave(saveKey);
+  }, [saveKey, schedule]);
+
   const saveAndExit = useCallback(async () => {
     try {
-      await flushPendingSynopsisSave(saveKey);
+      await saveOnLeave();
     } catch {
       return; // stay in editing mode
     }
     latestScheduledValueRef.current = null;
     hasQueuedSaveRef.current = false;
     setIsEditing(false);
-  }, [saveKey]);
+  }, [saveOnLeave]);
 
   const cancelEdit = useCallback(() => {
     cancelPendingSynopsisSave(saveKey, saveOwnerRef.current);
@@ -161,7 +201,7 @@ const SynopsisField = forwardRef<
   }, [synopsis, saveKey]);
 
   const startEditing = useCallback(() => {
-    setEditText(synopsis ?? "");
+    setEditText(textToShow());
     setIsEditing(true);
     setTimeout(() => {
       const ta = textareaRef.current;
@@ -170,7 +210,7 @@ const SynopsisField = forwardRef<
         ta.select();
       }
     }, 0);
-  }, [synopsis]);
+  }, [textToShow]);
 
   useImperativeHandle(ref, () => ({ startEditing }), [startEditing]);
 
@@ -180,23 +220,17 @@ const SynopsisField = forwardRef<
       setEditText(value);
       const trimmed = value.trim();
       const original = (synopsisRef.current ?? "").trim();
-      if (trimmed === original && !hasQueuedSaveRef.current) {
+      if (
+        trimmed === original &&
+        !hasQueuedSaveRef.current &&
+        shownUnsavedRef.current === undefined
+      ) {
         cancelPendingSynopsisSave(saveKey, saveOwnerRef.current);
         return;
       }
-      latestScheduledValueRef.current = trimmed;
-      hasQueuedSaveRef.current = true;
-      schedulePendingSynopsisSave({
-        key: saveKey,
-        owner: saveOwnerRef.current,
-        value: trimmed,
-        persist,
-        onError: reportSaveFailure,
-        isOpen: () => mountedRef.current,
-        base: synopsisRef.current,
-      });
+      schedule(trimmed);
     },
-    [persist, reportSaveFailure, saveKey],
+    [saveKey, schedule],
   );
 
   const handleKeyDown = useCallback(
@@ -218,11 +252,11 @@ const SynopsisField = forwardRef<
   const handleBlur = useCallback(() => {
     if (alwaysEditing) {
       // Flush pending debounce immediately on blur (no exit)
-      void flushPendingSynopsisSave(saveKey).catch(() => {});
+      void saveOnLeave().catch(() => {});
       return;
     }
     void saveAndExit();
-  }, [alwaysEditing, saveAndExit, saveKey]);
+  }, [alwaysEditing, saveAndExit, saveOnLeave]);
 
   const handleTriggerEvent = useCallback(
     (e: React.MouseEvent) => {

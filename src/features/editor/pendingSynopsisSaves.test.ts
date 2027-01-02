@@ -14,6 +14,7 @@ import {
   holdClosedSynopsisFailures,
   schedulePendingSynopsisSave,
   settleAndHoldClosedSynopses,
+  unsavedSynopsisOf,
   INTENT_SAVE_KEY,
   subscribePendingSynopsisSaves,
 } from "./pendingSynopsisSaves";
@@ -357,7 +358,7 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
       const persist = vi.fn((..._args: unknown[]) => Promise.resolve());
       const onError = vi.fn();
       let open = true;
-      const type = (value: string) =>
+      const type = (value: string, shown?: string) =>
         schedulePendingSynopsisSave({
           key: KEY,
           owner,
@@ -366,6 +367,7 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
           onError,
           isOpen: () => open,
           base,
+          shown,
         });
       return { type, persist, onError, close: () => void (open = false) };
     };
@@ -395,6 +397,33 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
         expect(kept()).toEqual([entry(KEY, "前の入力")]);
         expect(first.onError).toHaveBeenCalledOnce();
         expect(next.onError).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["終わる", "失敗する"])(
+      "閉じた欄の保存の途中に、その入力を見せた欄で打つと、保存が%s時も持たずに替える",
+      async (how) => {
+        const first = openField();
+        const next = openField();
+        let finish!: () => void;
+        first.persist.mockReturnValueOnce(
+          new Promise<void>((resolve, reject) => {
+            finish =
+              how === "終わる" ? resolve : () => reject(new Error("disk"));
+          }),
+        );
+        first.type("前の入力");
+        await settle();
+        expect(unsavedSynopsisOf(KEY, "元の値")).toBeUndefined();
+        first.close();
+        expect(unsavedSynopsisOf(KEY, "元の値")).toBe("前の入力");
+        expect(unsavedSynopsisOf(KEY, "ほかの値")).toBeUndefined();
+        next.type("前の入力の続き", "前の入力");
+        finish();
+        await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+        expect(next.persist.mock.calls).toEqual([["前の入力の続き"]]);
+        expect(kept()).toEqual([]);
+        expect(first.onError).not.toHaveBeenCalled();
       },
     );
 

@@ -8,8 +8,11 @@ import { NodeBranchToolbar } from "./NodeBranchToolbar";
 import {
   cancelPendingSynopsisSave,
   flushPendingSynopsisSave,
+  flushSynopsisOnClose,
   schedulePendingSynopsisSave,
+  synopsisSaveKey,
   type SaveSynopsis,
+  unsavedSynopsisOf,
 } from "@/features/editor/pendingSynopsisSaves";
 import { toast } from "sonner";
 import { useQuiescentDraftParticipant } from "@/application/lifecycle/useQuiescentDraftParticipant";
@@ -536,50 +539,38 @@ function SynopsisEditor({
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
-  const [value, setValue] = useState(d.synopsis ?? "");
+  const saveKey = synopsisSaveKey(nodeId);
+  const saved = d.synopsis ?? null;
+  const [unsaved] = useState(() => unsavedSynopsisOf(saveKey, saved));
+  const [value, setValue] = useState(unsaved ?? saved ?? "");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const cancelledRef = useRef(false);
   const dirtyRef = useRef(false);
   const saveOwnerRef = useRef(Symbol(`map-scene-synopsis:${nodeId}`));
-  const saveKey = `map-scene-synopsis\u0000${nodeId}`;
   const openSaveKeyRef = useRef<string | null>(null);
   const statusColor =
     STATUS_COLORS[d.status ?? "outline"] ?? STATUS_COLORS.outline;
   const statusCode = STATUS_CODES[d.status ?? "outline"] ?? "OU";
 
   useEffect(() => {
+    const owner = saveOwnerRef.current;
     textareaRef.current?.focus();
     openSaveKeyRef.current = saveKey;
     return () => {
       openSaveKeyRef.current = null;
       // React cleanup cannot await. The shared synopsis registry starts the
       // pending write immediately and exposes it to strict quiescence.
-      void flushPendingSynopsisSave(saveKey).catch(() => {});
+      void flushSynopsisOnClose(saveKey, owner).catch(() => {});
     };
   }, [saveKey]);
 
-  const commit = useCallback(async () => {
-    if (cancelledRef.current) return;
-    if (!dirtyRef.current) {
-      onCancel();
-      return;
-    }
-    try {
-      await flushPendingSynopsisSave(saveKey);
-    } catch {
-      textareaRef.current?.focus();
-    }
-  }, [onCancel, saveKey]);
-
-  const handleChange = useCallback(
-    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-      const v = e.target.value;
-      setValue(v);
+  const schedule = useCallback(
+    (text: string) => {
       dirtyRef.current = true;
       schedulePendingSynopsisSave({
         key: saveKey,
         owner: saveOwnerRef.current,
-        value: v,
+        value: text,
         delayMs: 2000,
         persist: async (...args) => {
           if ((await onCommit(...args)) === false)
@@ -592,10 +583,38 @@ function SynopsisEditor({
           );
         },
         isOpen: () => openSaveKeyRef.current === saveKey,
-        base: d.synopsis,
+        base: saved,
+        shown: unsaved,
       });
     },
-    [d.synopsis, onCommit, saveKey, t],
+    [onCommit, saved, saveKey, t, unsaved],
+  );
+
+  const commit = useCallback(async () => {
+    if (cancelledRef.current) return;
+    if (!dirtyRef.current) {
+      if (
+        unsaved === undefined ||
+        unsaved !== unsavedSynopsisOf(saveKey, saved)
+      ) {
+        onCancel();
+        return;
+      }
+      schedule(unsaved);
+    }
+    try {
+      await flushPendingSynopsisSave(saveKey);
+    } catch {
+      textareaRef.current?.focus();
+    }
+  }, [onCancel, saved, saveKey, schedule, unsaved]);
+
+  const handleChange = useCallback(
+    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+      setValue(e.target.value);
+      schedule(e.target.value);
+    },
+    [schedule],
   );
 
   return (

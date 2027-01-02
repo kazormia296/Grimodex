@@ -247,6 +247,13 @@ interface RendererModules {
   "@/application/project/currentProjectAuthority": {
     publishCurrentProjectId: typeof publishCurrentProjectId;
   };
+  "@/features/project/projectStore": {
+    useProjectStore: {
+      getState(): {
+        createNewProject(input: { title: string }): Promise<unknown>;
+      };
+    };
+  };
   "@/features/tree/api": TreeApiShape;
   "@/features/settings/api": {
     setProjectSetting(
@@ -322,7 +329,9 @@ interface RendererModules {
       ) => Promise<void>;
       isOpen?: () => boolean;
       base?: string | null;
+      shown?: string;
     }): void;
+    unsavedSynopsisOf(key: string, current: string | null): string | undefined;
     flushPendingSynopsisSavesForNode(nodeId: string): Promise<void>;
     hasPendingSynopsisSaveForNode(nodeId: string): boolean;
     flushPendingSynopsisSaves(): Promise<void>;
@@ -1069,6 +1078,48 @@ describe("tree text history against the current Native row", () => {
       }
     },
   );
+
+  it("閉じた欄で保存できなかったあらすじを、次に開いた欄で打ち直して保存すれば、作品を新しく作れる", async () => {
+    const { id, tree, read } = await setup();
+    const { projectId } = await workspace();
+    const saves = await renderer("@/features/editor/pendingSynopsisSaves");
+    const { useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const create = () =>
+      useProjectStore.getState().createNewProject({ title: "二つ目" });
+    const key = `tree-synopsis\u0000${id}`;
+    const type = (value: string, open: boolean, shown?: string) =>
+      saves.schedulePendingSynopsisSave({
+        key,
+        owner: Symbol("欄"),
+        value,
+        persist: async (...args) => {
+          if (!open) throw new Error("offline");
+          await tree.updateSynopsis(id, ...args);
+        },
+        isOpen: () => open,
+        base: "A",
+        shown,
+      });
+    try {
+      type("B", false);
+      await expect(create()).rejects.toThrow("offline");
+      expect(await read()).toMatchObject({ synopsis: "A" });
+
+      const shown = saves.unsavedSynopsisOf(key, "A");
+      expect(shown).toBe("B");
+      type("B の続き", true, shown);
+      await create();
+      expect(await read()).toMatchObject({ synopsis: "B の続き" });
+    } finally {
+      saves._resetPendingSynopsisSavesForTests();
+      publishCurrentProjectId(projectId);
+    }
+  });
 
   it.each([
     ["synopsis", "新しい値を書く前", "updateSynopsis", "tree-synopsis"],
