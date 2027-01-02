@@ -94,6 +94,29 @@ describe("送る要約に入っていない返答の記録", () => {
     ).toEqual([]);
   });
 
+  it("原文と重なる要約があっても、ほかの要約に入っていない返答を数える", async () => {
+    const rows = summaries(["cut", "cut", "cut", "complete"], 2);
+    const messages = [{ id: "a2-1" }, { id: "a2-2" }];
+    const { text, decisions } = await collect(rows, messages);
+    expect(text).toBe(rows[3]!.summary);
+    // 4 つ目が引き継ぐのは 2 つ目と 3 つ目だけなので、1 つ目の 2 件が抜ける。
+    expect(decisions).toMatchObject([{ count: 2 }]);
+  });
+
+  it("もともと抜けている返答があっても、原文と重なる要約は外す", async () => {
+    const rows = summaries(["cut", "cut", "cut", "cut"], 2);
+    const messages = [{ id: "a4-1" }, { id: "a4-2" }];
+    const { text, decisions } = await collect(rows, messages);
+    expect(text).toBe(`${rows[1]!.summary}\n\n${rows[2]!.summary}`);
+    expect(decisions).toMatchObject([{ count: 2 }]);
+  });
+
+  it("元の返答が分からない要約は、原文と重なると見なさずに送る", async () => {
+    const rows = summaries(["complete"]);
+    Object.assign(rows[0]!, { sourceMessageIds: [], sourceMsgCount: 0 });
+    expect((await collect(rows, [{ id: "a1-1" }])).text).toBe(rows[0]!.summary);
+  });
+
   it("元の返答を削除して使わなくなった要約の分は数えない", async () => {
     const rows = summaries(["cut", "cut", "cut", "cut"], 2);
     // 4 つ目の要約の元の返答を 1 つ削除した。残る 3 つのうち、1 つ目だけを送らない。
@@ -122,6 +145,49 @@ describe("送る要約に入っていない返答の記録", () => {
     expect(decisions).toMatchObject([{ count: 1 }]);
     expect((await collect(rows)).decisions).toMatchObject([{ count: 2 }]);
   });
+
+  it.each<[string, Kind[], string[], number[]]>([
+    ["前の世代がある", ["complete", "complete"], ["a2-1", "a2-2"], [1]],
+    ["前の世代が無い", ["complete"], ["a1-1", "a1-2"], []],
+    [
+      "2 つの世代とも原文で並ぶ",
+      ["complete", "complete", "complete"],
+      ["a2-1", "a2-2", "a3-1", "a3-2"],
+      [1],
+    ],
+    ["途中で切れた要約の", ["cut", "cut"], ["a2-1", "a2-2"], [1]],
+    ["一部だけが原文で並ぶ", ["complete", "complete"], ["a2-1"], [2]],
+    [
+      "一部だけが原文で並ぶ要約の次に、全部が原文で並ぶ要約がある",
+      ["complete", "complete", "complete"],
+      ["a2-1", "a3-1", "a3-2"],
+      [2],
+    ],
+    [
+      "外すと、引き継いだ返答の内容が抜ける",
+      ["cut", "cut", "complete", "cut"],
+      ["a3-1", "a3-2"],
+      [3, 4],
+    ],
+  ])(
+    "元の返答が原文で並ぶ要約は、内容が抜けない時だけ外す：%s時",
+    async (_, kinds, unfolded, sent) => {
+      const rows = summaries(kinds, 2);
+      const messages = unfolded.map((id) => ({ id, isSummarized: 0 }));
+      const { text, decisions } = await collect(rows, messages);
+      expect(text).toBe(
+        sent.length
+          ? sent.map((generation) => rows[generation - 1]!.summary).join("\n\n")
+          : undefined,
+      );
+      expect(decisions).toEqual([]);
+      // 畳んだ返答だけの一覧では、今までどおり送る。
+      const folded = messages.map((row) => ({ ...row, isSummarized: 1 }));
+      expect((await collect(rows, folded)).text).toBe(
+        (await collect(rows)).text,
+      );
+    },
+  );
 
   it("本文の無い要約が何度も挟まっても、すぐに数え終わる", async () => {
     const kinds = Array.from(
