@@ -2397,6 +2397,7 @@ test("the vitest files that read docs/ are all accounted for", async () => {
     "electron/main/stateFileReach.integration.test.ts",
     "src/lib/importFile.electron.test.ts",
     "src/screenshot-scenes/captureManifest.test.ts",
+    "src/screenshot-scenes/lpFonts.test.ts",
     "src/screenshot-scenes/lpPublicLinks.test.ts",
     "src/screenshot-scenes/lpScreenshotContract.test.ts",
   ];
