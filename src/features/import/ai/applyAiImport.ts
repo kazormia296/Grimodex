@@ -130,11 +130,12 @@ async function writeCandidates(
     if (!file) throw new Error(`Unknown import file ${key}`);
     return file;
   };
-  const contentOf = ({
-    range,
-  }: Pick<AiImportTextCandidate, "range">): string => {
+  const contentOf = (
+    { range }: Pick<AiImportTextCandidate, "range">,
+    editor: "scene" | "detail",
+  ): string => {
     const file = fileOf(range.fileKey);
-    return originalContent(rangeLines(file, range), file.format);
+    return originalContent(rangeLines(file, range), file.format, editor);
   };
   const countNodes = (items: readonly AiImportTreeItem[]): number =>
     items.reduce(
@@ -225,7 +226,7 @@ async function writeCandidates(
         nodeType: "note",
         title: note.title,
         sortOrder: noteKeys[index]!,
-        content: contentOf(note),
+        content: contentOf(note, "scene"),
         // Imported notes reach the AI only when the author turns them on.
         contextMode: "suppress",
       },
@@ -247,7 +248,7 @@ async function writeCandidates(
           ? aiSummaryDoc(entry.description, input.model)
           : null,
         content: joinContents(
-          entry.sources.map((range) => contentOf({ range })),
+          entry.sources.map((range) => contentOf({ range }, "detail")),
         ),
       },
       {
@@ -265,7 +266,7 @@ async function writeCandidates(
         id: crypto.randomUUID(),
         projectId,
         title: snippet.title,
-        content: contentOf(snippet),
+        content: contentOf(snippet, "detail"),
       },
       options(),
     );

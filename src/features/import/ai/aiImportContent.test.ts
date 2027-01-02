@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
 import { validateAgentProseMirrorJson } from "@/features/agent-writes/richTextInput";
+import { readCheckedStoredBody } from "@/features/editor/document/readStoredBody";
 import { aiSummaryDoc, originalContent } from "./aiImportContent";
 
 interface Node {
@@ -74,6 +75,21 @@ describe("originalContent", () => {
     const lines = ["1. プロローグ", "3. 決戦"];
     expect(texts(originalContent(lines, "markdown"))).toEqual(lines);
   });
+
+  it.each([
+    ["画像", "![顔](a.png)"],
+    ["未完了のタスク", "- [ ] 名前を決める"],
+  ])(
+    "Codex と断片の編集欄が開けない要素（%s）は、書いたまま残す",
+    (_, line) => {
+      const lines = ["# 零", "", line];
+      const detail = originalContent(lines, "markdown", "detail");
+      expect(texts(detail)).toEqual(lines);
+      expect(readCheckedStoredBody(detail).readable).toBe(true);
+      // The scene editor has both, so a scene keeps the formatting.
+      expect(originalContent(lines, "markdown")).toContain('"heading"');
+    },
+  );
 
   it("隠れる文字がない Markdown は書式を保つ", () => {
     const lines = [

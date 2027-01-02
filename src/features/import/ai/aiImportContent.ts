@@ -1,6 +1,7 @@
 import { markdownToPmJson } from "@/features/external-mount/markdownBridge";
 import { aiAuthorshipAttrs } from "@/features/attribution/aiAuthorship";
 import type { AuthorshipAttributes } from "@/features/attribution/AuthorshipMark";
+import { readCheckedStoredBody } from "@/features/editor/document/readStoredBody";
 import type { AiImportFormat } from "./aiImportTypes";
 
 interface PmNode {
@@ -117,16 +118,27 @@ function markdownDoc(rows: readonly string[]): PmNode | null {
 /**
  * The author's characters as an editor document. Only blank lines at the two
  * edges are dropped. Markdown keeps its formatting through the same bridge as
- * the Markdown import.
+ * the Markdown import. The `detail` editors (Codex, snippets) have no images or
+ * open task boxes, and cannot open a body with one: there the text stays as
+ * written.
  */
 export function originalContent(
   lines: readonly string[],
   format: AiImportFormat,
+  editor: "scene" | "detail" = "scene",
 ): string {
   const rows = trimBlankEdges(lines);
   if (rows.length === 0) return "{}";
-  const doc = (format === "markdown" && markdownDoc(rows)) || plainDoc(rows);
-  return JSON.stringify(markText(doc, unknownAttrs()));
+  const stored = (doc: PmNode): string =>
+    JSON.stringify(markText(doc, unknownAttrs()));
+  const formatted = format === "markdown" && markdownDoc(rows);
+  if (formatted) {
+    const content = stored(formatted);
+    if (editor === "scene" || readCheckedStoredBody(content).readable) {
+      return content;
+    }
+  }
+  return stored(plainDoc(rows));
 }
 
 /** A Codex summary in its stored form, marked as written by the AI. */
