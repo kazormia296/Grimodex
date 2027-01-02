@@ -447,6 +447,7 @@ export async function resumeAgentRun(
       sessionId: chatSessionId,
     };
     let savedPartialReply = partial;
+    let savedOrigin: ChatMessage | undefined;
     const agentRun = partial
       ? {
           ...runHooks,
@@ -543,7 +544,7 @@ export async function resumeAgentRun(
     restoreRows = () => {
       putRows(
         [
-          batchResume ? storedUser : liveOrigin,
+          savedOrigin ?? (batchResume ? storedUser : liveOrigin),
           savedPartialReply ?? (batchResume ? storedAssistant : liveReply),
         ].filter((row) => row !== undefined),
       );
@@ -580,6 +581,8 @@ export async function resumeAgentRun(
     let prepared: Awaited<ReturnType<typeof prepareChatContext>> | undefined;
     let result: AgentLoopResult | undefined;
     let observedText = assistantMessage.content;
+    // 再開の ACK とは別に、今回の親の送信を受け付けたかを記録する。
+    let sent = false;
     let promptSnapshot = "";
     let totalTokens: number | null = null;
     let parentAuditExecutionId: string | null = null;
@@ -889,7 +892,7 @@ export async function resumeAgentRun(
             transitionToAgentRunning: () =>
               coordinator.transition(control, "agent-running"),
             markTransportStarted: () => {
-              control.transportStarted = true;
+              sent = true;
             },
             canScheduleQuiescenceMutation,
             shouldAbortTurn,
@@ -1012,16 +1015,40 @@ export async function resumeAgentRun(
         if (
           !visibilityStop &&
           !shouldAbortTurn() &&
-          (observedText || resumedToolCalls?.length) &&
-          (!batchResume || failureWord(error) !== "abandoned")
+          failureWord(error) !== "abandoned" &&
+          !(error instanceof ChatTurnPersistenceError)
         ) {
           batcher.flush();
-          savedPartialReply =
-            (await assistantRow.finalizeAfterFailure(
+          const { fixed, msg } = chatFailure(error);
+          if (sent) {
+            const result = await createRecovery().preserveFailedTurn(
               error,
-              chatFailure(error).msg,
-              route.model,
-            )) ?? savedPartialReply;
+              fixed ?? msg,
+              {
+                assistantRow,
+                model: route.model,
+                resume: {
+                  hasToolCalls: Boolean(resumedToolCalls?.length),
+                  onSaved: (reply) => {
+                    savedPartialReply = reply;
+                  },
+                },
+              },
+            );
+            if (result !== "skipped") {
+              savedOrigin = storedUser ?? userMessage;
+              if (result === "pending" && held.rows.assistant.content)
+                savedPartialReply = held.rows.assistant;
+              return;
+            }
+          } else if (observedText || resumedToolCalls?.length) {
+            savedPartialReply =
+              (await assistantRow.finalizeAfterFailure(
+                error,
+                msg,
+                route.model,
+              )) ?? savedPartialReply;
+          }
         }
         throw error;
       }
@@ -1031,8 +1058,8 @@ export async function resumeAgentRun(
       turnRuntime.clearPendingDeltaFlusherIf(batcher.flush, control);
     }
 
-    const createRecovery = () =>
-      createTurnRecovery({
+    function createRecovery() {
+      return createTurnRecovery({
         authorStop,
         runtime: turnRuntime,
         turnId: operationId,
@@ -1049,6 +1076,7 @@ export async function resumeAgentRun(
         isCurrentTurn: () => coordinator.isCurrent(control),
         isAborted: () => control.aborted,
         transportStarted: () => control.transportStarted,
+        control,
         isAgentPath: true,
         transport: "http",
         getSessionId: () => chatSessionId,
@@ -1074,6 +1102,7 @@ export async function resumeAgentRun(
         errorDetail,
         agentRun,
       });
+    }
 
     if (approvalTimedOut() && coordinator.isCurrent(control) && canContinue()) {
       const recovery = createRecovery();
