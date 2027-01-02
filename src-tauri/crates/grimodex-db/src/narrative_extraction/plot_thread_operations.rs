@@ -96,6 +96,43 @@ pub(super) fn preflight_plot_aggregate(
         .and_then(|r| r["created"].as_array())
         .filter(|groups| !groups.is_empty())
         .ok_or_else(|| anyhow!(REPLAY_CONFLICT))?;
+    // 場面を消した時に表から消えた印や分岐も、復元の控えが残っていれば作者の変更。
+    let threads: std::collections::HashSet<_> = groups
+        .iter()
+        .filter_map(|group| group["entityId"].as_str())
+        .collect();
+    let mut snapshots = conn
+        .prepare_cached("SELECT rows_json FROM trash_link_snapshots WHERE project_id = ?1")
+        .context(REPLAY_CONFLICT)?;
+    let records = snapshots
+        .query_map([project_id], |row| row.get::<_, String>(0))
+        .context(REPLAY_CONFLICT)?;
+    for record in records {
+        let raw = record.context(REPLAY_CONFLICT)?;
+        let snapshot: Value = serde_json::from_str(&raw).context(REPLAY_CONFLICT)?;
+        let rows = snapshot["rows"].as_object().context(REPLAY_CONFLICT)?;
+        let unreadable = snapshot.get("unreadable");
+        ensure!(unreadable.is_none_or(Value::is_object), REPLAY_CONFLICT);
+        for key in ["plot", "plotBranch", "plotStart", "plotEnd", "planPosition"] {
+            if let Some(count) = unreadable.and_then(|counts| counts.get(key)) {
+                ensure!(count == 0, REPLAY_CONFLICT);
+            }
+            let Some(group) = rows.get(key) else { continue };
+            for row in group.as_array().context(REPLAY_CONFLICT)? {
+                for field in ["thread_id", "from_thread_id", "to_thread_id"] {
+                    let required = if key == "plotBranch" {
+                        field != "thread_id"
+                    } else {
+                        field == "thread_id"
+                    };
+                    if required || row.get(field).is_some() {
+                        let id = row[field].as_str().context(REPLAY_CONFLICT)?;
+                        ensure!(!id.is_empty() && !threads.contains(id), REPLAY_CONFLICT);
+                    }
+                }
+            }
+        }
+    }
     let mut journal = entities.iter_mut();
     let mut occupied = Vec::new();
     let mut tail = None;
@@ -852,4 +889,77 @@ pub(crate) fn apply_plot_branch_create_in_tx(
         before_snapshot: None,
         op_kind: "create",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn 筋の印を後から足した場面がゴミ箱にあれば取り消しを拒む() -> anyhow::Result<()> {
+        let db = crate::test_support::current_schema_memory()?;
+        let mut entities = db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects(id) VALUES ('p');
+                 INSERT INTO narrative_semantic_epochs(id,project_id,epoch_number,reason,created_at)
+                 VALUES ('epoch','p',0,'initial',datetime('now'));
+                 INSERT INTO tree_nodes(id,project_id,node_type,sort_order) VALUES
+                    ('a','p','scene','a0'),('b','p','scene','a1');
+                 INSERT INTO plot_threads(id,project_id,name) VALUES ('t','p','旅');
+                 INSERT INTO plot_thread_scene_links(id,thread_id,node_id,phase_type,semantic_key)
+                 VALUES ('m','t','a','introduce','first');",
+            )?;
+            Ok(vec![
+                json!({"entityKind":"plot_thread","entityId":"t","opKind":"create","version":0,
+                    "snapshot":collect_plot_thread_snapshot(conn,"t")?}),
+                json!({"entityKind":"plot_thread_marker","entityId":"m","opKind":"create","version":0,
+                    "snapshot":collect_plot_marker_snapshot(conn,"m")?}),
+            ])
+        })?;
+        let receipt = json!({"created":[{"entityId":"t","entities":entities}]});
+        db.with_conn(|conn| {
+            preflight_plot_aggregate(conn, "p", Some(&receipt), &mut entities, false)?;
+            conn.execute(
+                "INSERT INTO plot_thread_scene_links(id,thread_id,node_id,phase_type,semantic_key)
+                          VALUES ('added','t','b','develop','added')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let request = json!({
+            "projectId":"p","requestId":"delete","sessionId":"author","eventUid":"delete",
+            "origin":"human","nodeId":"b","collectLinks":true,
+            "authorityRoute":"human-direct","caller":"human-ui",
+            "controls":["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
+        });
+        crate::domain_writes::tree_node_delete_wire_with_authority(
+            &db,
+            serde_json::from_value(request.clone())?,
+            Some(serde_json::from_value(request)?),
+        )?;
+        db.with_conn(|conn| {
+            let saved: String = conn.query_row(
+                "SELECT json_extract(rows_json,'$.rows.plot[0].id') FROM trash_link_snapshots",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(saved, "added");
+            assert!(!conn
+                .prepare("SELECT 1 FROM plot_thread_scene_links WHERE id='added'")?
+                .exists([])?);
+            let error = preflight_plot_aggregate(conn, "p", Some(&receipt), &mut entities, false)
+                .expect_err("後から足した印を保持する");
+            assert_eq!(error.to_string(), REPLAY_CONFLICT);
+            assert_eq!(
+                collect_plot_thread_snapshot(conn, "t")?,
+                entities[0]["snapshot"]
+            );
+            assert_eq!(
+                collect_plot_marker_snapshot(conn, "m")?,
+                entities[1]["snapshot"]
+            );
+            Ok(())
+        })
+    }
 }
