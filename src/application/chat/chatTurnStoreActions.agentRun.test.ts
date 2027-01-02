@@ -957,7 +957,7 @@ describe("AgentRun の開始から保存まで", () => {
 
   it.each([
     ["完了", ["finalizing", "finalized"], ["user", "assistant"]],
-    ["例外", ["closed"], []],
+    ["例外", ["closed"], ["user"]],
     ["手動停止の保存成功", ["finalizing", "finalized"], ["user"]],
     ["手動停止の保存失敗", ["finalizing"], ["user", "user"]],
     ["プロジェクト切替", ["closed"], ["user"]],

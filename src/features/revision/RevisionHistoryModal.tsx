@@ -461,10 +461,14 @@ export function RevisionHistoryModal() {
       let fileWritten = true;
       if (fileUri) {
         try {
+          // 復元は、破棄した設置の印を外して書く。file も DB に入った本文から書く。
+          const restored = await getNode(entityId);
+          if (typeof restored?.content !== "string")
+            throw new Error("The restored body could not be read");
           await writeRestoredSceneFile(
             entityId,
             fileUri,
-            selectedContent,
+            restored.content,
             checkedFile!,
           );
         } catch (writeError) {

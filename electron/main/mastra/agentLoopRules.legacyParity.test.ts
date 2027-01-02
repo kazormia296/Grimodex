@@ -18,10 +18,15 @@ vi.mock("../../../src/features/chat/contextBuilder", () => ({
   ensureTokenizer: async () => undefined,
   countTokens: (text: string) => text.length,
 }));
-vi.mock("../../../src/features/chat/agent/toolTurnCache.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../src/features/chat/agent/toolTurnCache.js")>()),
-  beginAgentToolTurn: () => undefined,
-}));
+vi.mock(
+  "../../../src/features/chat/agent/toolTurnCache.js",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("../../../src/features/chat/agent/toolTurnCache.js")
+    >()),
+    beginAgentToolTurn: () => undefined,
+  }),
+);
 
 const controlMessages = {
   uiLanguage: "ja",
@@ -357,6 +362,51 @@ describe("agentLoopRules legacy parity", () => {
     expect(legacyResult?.isError).toBe(rulesResult.isError);
     expect(rulesResult.content).toBe('"a...[truncated: 元 10 tokens]');
   });
+
+  it.each([
+    ["切らない結果", 1_600, 400, 400],
+    ["切った結果", 400, 400, null],
+    ["切った文より小さい数", 400, 5, 5],
+    ["切った印の分だけ元の文より長い結果", 1_596, 400, 400],
+  ])(
+    "予算に入れる数は、画面の loop と Main で同じにする：%s",
+    async (_, tokenBudget, tokensUsed, expected) => {
+      const content = "a".repeat(398);
+      const legacy = await runLegacy({
+        toolName: "read_scene",
+        tokenBudget,
+        tokensUsed,
+        resultContent: content,
+      });
+      const counted: number[] = [];
+      const tool = createMastraAgentTools({
+        names: ["read_scene"],
+        bindings: [
+          {
+            name: "read_scene",
+            description: "",
+            execute: async () => ({
+              text: JSON.stringify(content),
+              summary: "summary",
+              tokensUsed,
+            }),
+          },
+        ],
+        tokenBudget,
+        countTokens: (text) => text.length,
+        signal: new AbortController().signal,
+        onToolResult: ({ tokens }) => void counted.push(tokens),
+      }).read_scene!;
+      const delivered = await tool.execute!({}, {
+        agent: { toolCallId: "call-1" },
+      } as never);
+      expect(findToolResult(legacy.sentMessages[1]!)?.content).toBe(delivered);
+      expect(counted).toEqual([expected ?? String(delivered).length]);
+      expect(legacy.result.toolCallRecords).toMatchObject([
+        { tokensUsed: counted[0] },
+      ]);
+    },
+  );
 
   it("keeps the DR-MP4-13 tiny-budget error-prefix divergence from legacy", async () => {
     const legacy = await runLegacy({

@@ -325,8 +325,9 @@ export async function runAgentLoop(
     beginAgentToolTurn();
     toolLoop.beginBatch();
     const toolResults: AgentMessagePayload[] = [];
-    const addToolResult = (result: ToolResult) => {
-      const cut = formatAgentLoopToolResult(result, tokenBudget, countTokens);
+    const formatResult = (result: ToolResult) =>
+      formatAgentLoopToolResult(result, tokenBudget, countTokens);
+    const addToolResult = (cut: ReturnType<typeof formatResult>) => {
       toolLoop.deliver(cut.content);
       toolResults.push(agentLoopToolResultMessage(cut.toolUseId, cut));
       checkpoint(cut);
@@ -370,7 +371,7 @@ export async function runAgentLoop(
         };
         toolCallRecords.push(record);
         onToolComplete(record, false);
-        addToolResult(rejected);
+        addToolResult(formatResult(rejected));
         continue;
       }
 
@@ -402,8 +403,8 @@ export async function runAgentLoop(
         unbind();
       }
 
-      const recordTool = () => {
-        totalTokens += toolRes.tokensUsed;
+      const recordTool = ({ tokensUsed }: Pick<ToolResult, "tokensUsed">) => {
+        totalTokens += tokensUsed;
         const record: ToolCallRecord = {
           name: toolRes.name,
           params: chatToolRecordParams(tu.name, tu.input),
@@ -414,7 +415,7 @@ export async function runAgentLoop(
             ? { figure: toolRes.figure }
             : {}),
           resultSummary: toolRes.summary,
-          tokensUsed: toolRes.tokensUsed,
+          tokensUsed,
           ...(toolRes.undoId ? { undoId: toolRes.undoId } : {}),
           ...(toolRes.settingProposal && !toolRes.error
             ? { settingProposal: toolRes.settingProposal }
@@ -431,17 +432,18 @@ export async function runAgentLoop(
           toolRes.error === undefined &&
           options.keepsAfterStop?.(tu.name) === true
         ) {
-          const record = recordTool();
+          const record = recordTool(toolRes);
           onToolComplete(record, true, true);
         }
         aborted = true;
         return result(textContent, currentThinkingBlocks);
       }
 
-      const record = recordTool();
+      const cut = formatResult(toolRes);
+      const record = recordTool(cut);
       onToolComplete(record, toolRes.error === undefined);
 
-      addToolResult(toolRes);
+      addToolResult(cut);
     }
 
     // Append tool results to conversation

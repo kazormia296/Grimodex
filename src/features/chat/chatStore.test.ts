@@ -11312,7 +11312,64 @@ describe("useChatStore", () => {
         );
       });
 
-      it("keeps the reserved row with the partial content when the turn fails after the tool", async () => {
+      it("作り直しの途中の返答は元の返答と次の発言の間に残し、元の対だけを履歴に入れる", async () => {
+        setupAgentTurn();
+        const next = makeMessage("user", "次の発言");
+        const stored = [msg1, msg2, next];
+        useChatStore.setState({ agentMode: false, messages: stored });
+        mockListMessages.mockResolvedValue(stored);
+        mockSendChatMessageStream.mockImplementationOnce(
+          async (_, _thinking, stream) => {
+            stream.onTextDelta("途中");
+            stream.onError("切断");
+            return () => {};
+          },
+        );
+        await useChatStore.getState().regenerate(msg2.id);
+        expect(mockAddMessage).toHaveBeenCalledOnce();
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        expect(chatApi.saveMessagePrompt).not.toHaveBeenCalled();
+        const reloaded = reloadedMessages(stored);
+        expect(reloaded.map((row) => row.content)).toEqual([
+          msg1.content,
+          msg2.content,
+          "途中",
+          next.content,
+        ]);
+        expect(useChatStore.getState().messages).toMatchObject(reloaded);
+        const { sendableHistory } =
+          await import("@/application/chat/chatAssistantRowReservation");
+        expect(sendableHistory(reloaded)).toEqual(stored);
+      });
+
+      it("道具の後、静止の間に失敗した回は出典の行だけを確定する", async () => {
+        const { events } = setupAgentTurn();
+        mockAgentCreateSnippet.mockResolvedValue({ id: "s", title: "t" });
+        const sent: { id?: string } = {};
+        let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
+        onTestFinished(() => lease?.release());
+        mockSendAgentMessage
+          .mockImplementationOnce(toolUseResponse("create_snippet", sent))
+          .mockImplementationOnce(async () => {
+            lease = acquireQuiescenceLease("project-load");
+            throw new Error("provider down");
+          });
+
+        await useChatStore.getState().sendMessage("スニペットを作って");
+
+        expect(events).toEqual(["add:assistant", "replace:assistant"]);
+        expect(chatApi.addMessage).toHaveBeenLastCalledWith(
+          session1.id,
+          "assistant",
+          expect.any(String),
+          expect.objectContaining({
+            id: sent.id,
+            metadata: expect.stringContaining("provider down"),
+          }),
+        );
+      });
+
+      it("道具の後で失敗した回は作者の文を保存して出典の行を確定する", async () => {
         const { rows, events } = setupAgentTurn();
         mockAgentCreateSnippet.mockResolvedValue({ id: "s", title: "t" });
         const sent: { id?: string } = {};
@@ -11323,9 +11380,18 @@ describe("useChatStore", () => {
         await useChatStore.getState().sendMessage("スニペットを作って");
 
         expect(mockAgentCreateSnippet).toHaveBeenCalledOnce();
-        // user の行は作られず、出典の assistant 行だけが残る。
-        expect(events).toEqual(["add:assistant", "replace:assistant"]);
+        expect(events).toEqual([
+          "add:assistant",
+          "add:user",
+          "replace:assistant",
+        ]);
         expect(rows.get(sent.id ?? "")?.role).toBe("assistant");
+        // 本文の無い返答は、発言として記録しない。
+        expect(
+          vi
+            .mocked(reserveChatMessageAdds)
+            .mock.lastCall![0].map(({ role }) => role),
+        ).toEqual(["user"]);
         expect(chatApi.addMessage).toHaveBeenLastCalledWith(
           session1.id,
           "assistant",
@@ -11887,7 +11953,11 @@ describe("useChatStore", () => {
         rejectSecondCall(new Error("transport closed"));
         await sendPromise;
 
-        expect(events).toEqual(["add:assistant", "replace:assistant"]);
+        expect(events).toEqual([
+          "add:assistant",
+          "add:user",
+          "replace:assistant",
+        ]);
         expect(chatApi.addMessage).toHaveBeenLastCalledWith(
           session1.id,
           "assistant",

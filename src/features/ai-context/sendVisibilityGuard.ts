@@ -27,7 +27,7 @@ function stableJson(value: unknown): string {
  * 作品の見せ方の控え（1 回目の送信の時点）。項目ごとの値と、場面の読む順。
  * 場面の読む順は、並べ直しで番号が動いても、控えた場面どうしの前後が変わらなければ同じ。
  */
-export interface AiVisibilitySnapshot {
+interface AiVisibilitySnapshot {
   values: Map<string, string>;
   /** 控えた時点の場面の id を読む順に並べたもの。 */
   scenes: string[];
@@ -39,7 +39,7 @@ export interface AiVisibilitySnapshot {
  * 時間順（前後関係）・保留などを見る。項目ごとの値のほか、版・Phase の指定・自動の時間軸は作品全体の値。
  * 送信の途中で新しく作られた項目・場面は、控えには入らないので、比べない。
  */
-export function aiVisibilitySnapshot(): AiVisibilitySnapshot {
+function aiVisibilitySnapshot(): AiVisibilitySnapshot {
   // 絞り込み・検索の一覧（entries）と、作品全体の行（completionTargets）は、別々に控える。
   // どちらかが変われば止まる（古い方の値で隠れないように）。全体の行は読み込みの途中でも残る。
   const codexState = useCodexStore.getState();
@@ -69,15 +69,18 @@ export function aiVisibilitySnapshot(): AiVisibilitySnapshot {
     );
   }
   values.set("active", stableJson(tree.activeSceneId));
-  values.set(
-    "phase",
-    stableJson([
-      phase.phasesByEntry,
-      phase.detailOverrides,
-      phase.resolutionMode,
-      phase.projectEpoch,
-    ]),
-  );
+  values.set("phase", stableJson([phase.resolutionMode, phase.projectEpoch]));
+  // Phase の除外の指定（contextModeOverride）を持つものだけを項目ごとに控える。
+  // 指定の無い Phase は控えに入れず、読み込みで増えただけでは止めない（無いものとして比べる）。
+  for (const [entryId, phases] of Object.entries(phase.phasesByEntry)) {
+    const overridden = phases
+      .filter((row) => row.contextModeOverride != null)
+      .map((row) => [row.id, row.contextModeOverride, row.anchorNodeId ?? null])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    if (overridden.length > 0) {
+      values.set(`phase:${entryId}`, stableJson(overridden));
+    }
+  }
   const { readingOrder, explicitStoryOrder, inheritedStoryOrder } =
     phase.sceneTimeIndex;
   for (const id of readingOrder.keys()) {
@@ -127,16 +130,18 @@ export function createSendVisibilityGuard(): SendVisibilityGuard {
       if (first === undefined) return false;
       try {
         const now = aiVisibilitySnapshot();
-        for (const [key, value] of first.values) {
+        const keys = new Set(first.values.keys());
+        for (const key of now.values.keys()) {
+          if (key.startsWith("phase:")) keys.add(key);
+        }
+        for (const key of keys) {
+          const value = first.values.get(key);
           const current = now.values.get(key);
           if (current === value) continue;
-          // 一覧（検索・絞り込み）から外れただけの項目は、作品全体の行で比べる。
-          if (
-            key.startsWith("codex:") &&
-            current === undefined &&
-            now.values.has(`codexAll:${key.slice("codex:".length)}`)
-          ) {
-            continue;
+          // 一覧（検索・絞り込み）から外れただけの項目は、作品全体の行で比べる（控えた値と同じ時だけ）。
+          if (key.startsWith("codex:") && current === undefined) {
+            const id = key.slice("codex:".length);
+            if (now.values.get(`codexAll:${id}`) === value) continue;
           }
           return false;
         }

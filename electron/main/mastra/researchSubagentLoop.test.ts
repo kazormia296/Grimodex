@@ -376,13 +376,13 @@ it("親ではなく調べ役の予算で道具の結果を切る", async () => {
   f.send
     .mockResolvedValueOnce(response("", "search_events"))
     .mockResolvedValueOnce(response(" "));
+  const cut = `${"a".repeat(500)}...[truncated: 元 800 tokens]`;
   expect(await f.run()).toMatchObject({
     status: "completed",
     findings: "(no findings)",
+    usage: { totalTokens: cut.length },
   });
-  expect(f.send.mock.calls[1][0].messages.at(-1)?.content).toBe(
-    `${"a".repeat(500)}...[truncated: 元 800 tokens]`,
-  );
+  expect(f.send.mock.calls[1][0].messages.at(-1)?.content).toBe(cut);
 });
 
 it("窓を超える時は道具を外し、それでも超える時は結果を短くしてまとめさせる", async () => {

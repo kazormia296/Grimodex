@@ -80,10 +80,13 @@ export function StorySoFarCoverage() {
 
     let done = 0;
     let failed = 0;
+    let stopped = false;
     const contents = await loadStorySoFarContents(
       missing.map((scene) => scene.id),
     );
     for (const scene of missing) {
+      stopped = blockIfPolicyOff("bodyWrite");
+      if (stopped) break;
       try {
         if (!contents) throw new Error("scene batch load failed");
         const rawContent = contents.get(scene.id) ?? "";
@@ -94,9 +97,13 @@ export function StorySoFarCoverage() {
             content,
             scene.owner,
           );
+          stopped = blockIfPolicyOff("bodyWrite");
+          if (stopped) break;
           await updateSynopsis(scene.id, synopsis.trim());
         }
       } catch {
+        stopped = blockIfPolicyOff("bodyWrite");
+        if (stopped) break;
         failed++;
         setFailedCount(failed);
       }
@@ -106,6 +113,7 @@ export function StorySoFarCoverage() {
 
     setIsGenerating(false);
     setOpen(false);
+    if (stopped) return;
     const succeeded = done - failed;
     if (failed > 0) {
       toast.warning(

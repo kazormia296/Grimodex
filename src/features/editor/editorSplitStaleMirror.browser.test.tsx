@@ -246,8 +246,10 @@ async function openSplit(startText = "start") {
   );
   const editorIn = (group: number) => {
     const pane = view.getByTestId(`pane-${group}`);
+    // 本文の editor だけを見る。未配置ビートの欄にも editor があるため、pane の中の最初の editor では取り違える。
+    const body = pane.querySelector("[data-editor-pane-body]");
     const editor = (h.editors as TiptapEditor[]).find(
-      (e) => !e.isDestroyed && pane.contains(e.view.dom),
+      (e) => !e.isDestroyed && !!body && body.contains(e.view.dom),
     );
     if (!editor?.isEditable || editor.state.doc.textContent !== startText) {
       throw new Error(`pane ${group} is not loaded`);

@@ -102,10 +102,11 @@ export const useSynopsisSuggestionStore = create<SynopsisSuggestionState>(
             return !hidden;
           },
         );
+        if (blockIfPolicyOff("bodyWrite")) return;
         await updateTreeSynopsis(id, generated.trim());
         toast.success(i18next.t("editor.status.synopsisGenerated"));
       } catch {
-        if (!hidden)
+        if (!hidden && !blockIfPolicyOff("bodyWrite"))
           toast.error(i18next.t("editor.status.synopsisGenerateFailed"));
       }
     },

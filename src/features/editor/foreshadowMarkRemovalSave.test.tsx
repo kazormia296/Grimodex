@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useForeshadowStore } from "@/features/foreshadow/foreshadowStore";
@@ -25,6 +25,13 @@ import { makeNodeData } from "@/test-utils/nodeFixture";
 import { EditorPane } from "./EditorPane";
 import { LinearSceneBlock } from "./LinearSceneBlock";
 import { useEditorStore } from "./editorStore";
+import {
+  clearRetainedEditorRecoveryDraftsForScopeChange,
+  collectEditorRecoveryDrafts,
+  draftScope,
+  retainedDraftFor,
+  saveScene,
+} from "./editorSaveRegistry";
 import { treeDocumentKey } from "./document/treeDocumentStorage";
 import { addShownForeshadowSetup } from "./document/shownForeshadowMarks";
 import { proseRevertWatch } from "./inlineAi/proseRevertWatch";
@@ -624,6 +631,153 @@ it("linear は行から印を付けないので、消した印は無いと伝え
   await flush();
   expect(sent()).toEqual([NONE]);
 });
+
+const removedSetup = { setupIds: ["row-setup"], foreshadowIds: [] };
+
+async function closeWithDraft(view: "中央" | "linear" | "印なしの linear") {
+  anchors = [setupRow, { ...setupB, from: 5, to: 9 }];
+  const first = render(view === "中央" ? pane() : linear);
+  const editor = await ready(first.container);
+  if (view === "linear")
+    handOff(
+      body(line(marked("old", setupRow), plain(" "), marked("body", setupB))),
+    );
+  expect(marksIn(editor)).toEqual(
+    view === "印なしの linear" ? [] : ["row-setup", "b"],
+  );
+  remove(editor, 1, 4);
+  db.beforeBodySave.mockReturnValueOnce("save failed");
+  first.unmount();
+  await waitFor(() => expect(hasRetiringSave(treeDocumentKey(ID))).toBe(false));
+  expect(sent()).toEqual([view === "印なしの linear" ? NONE : removedSetup]);
+}
+
+async function reopenDraft(text = " body") {
+  const { container } = render(pane());
+  fireEvent.click(await screen.findByText(i18next.t("sceneLoad.restoreDraft")));
+  return ready(container, text);
+}
+
+it.each(["中央", "linear", "印なしの linear"] as const)(
+  "%s で閉じた下書きを中央で戻すと、消した設置だけを一度伝える",
+  async (view) => {
+    await closeWithDraft(view);
+    const editor = await reopenDraft();
+    await flush();
+    append(editor, "!");
+    await flush();
+    expect(sent().slice(1)).toEqual([
+      view === "印なしの linear" ? NONE : removedSetup,
+      NONE,
+    ]);
+  },
+);
+
+it("下書きで消した回収も、戻した後に一度だけ伝える", async () => {
+  const first = render(pane());
+  remove(await ready(first.container), 5, 9);
+  db.beforeBodySave.mockReturnValueOnce("save failed");
+  first.unmount();
+  await waitFor(() => expect(hasRetiringSave(treeDocumentKey(ID))).toBe(false));
+  const editor = await reopenDraft("old ");
+  await flush();
+  append(editor, "!");
+  await flush();
+  const removed = { setupIds: [], foreshadowIds: ["f2"] };
+  expect(sent()).toEqual([removed, removed, NONE]);
+});
+
+it("下書きを戻した後に削除を取り消して印が戻ると伝えない", async () => {
+  await closeWithDraft("中央");
+  const editor = await reopenDraft();
+  // 開き直すと履歴は空になるので、削除の逆操作で印ごと戻す。
+  act(() => {
+    editor.commands.insertContentAt(1, marked("old", setupRow));
+  });
+  expect(marksIn(editor)).toEqual(["row-setup", "b"]);
+  await flush();
+  expect(sent().slice(1)).toEqual([NONE]);
+});
+
+it("保存済みの本文を開くと、下書きで消した印を引き継がない", async () => {
+  await closeWithDraft("中央");
+  anchors = [];
+  const { container } = render(pane());
+  fireEvent.click(
+    await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
+  );
+  append(await ready(container), "!");
+  await act(() => saveScene(ID));
+  expect(sent().slice(1)).toEqual([NONE]);
+});
+
+it("別の場面を開いてから下書きに戻っても、消した設置を伝える", async () => {
+  await closeWithDraft("中央");
+  const other = makeNodeData({ id: "another", projectId, status: "draft" });
+  useTreeStore.setState({ nodes: [scene, other] });
+  installSceneStorage(other, "[]");
+  const second = render(
+    <EditorPane
+      nodeId={other.id}
+      groupIndex={0}
+      contentType="scene"
+      onFocus={noop}
+    />,
+  );
+  expect(marksIn(await ready(second.container))).toEqual([]);
+  second.unmount();
+  vi.stubGlobal("grimodex", db.bridge);
+  await reopenDraft();
+  await flush();
+  expect(sent().slice(1)).toEqual([removedSetup]);
+});
+
+it("消した印は下書きの書き出しに含めず、作品の切替で下書きと一緒に捨てる", async () => {
+  await closeWithDraft("中央");
+  const scope = draftScope(projectId);
+  const retained = () => retainedDraftFor(treeDocumentKey(ID), scope);
+  expect(retained()?.base).toMatchObject({
+    removedForeshadowMarks: removedSetup,
+  });
+  const exported = collectEditorRecoveryDrafts();
+  expect(exported).toHaveLength(1);
+  expect(exported[0]).not.toHaveProperty("base");
+  expect(JSON.stringify(exported)).not.toContain("row-setup");
+  clearRetainedEditorRecoveryDraftsForScopeChange();
+  expect(retained()).toBeUndefined();
+  expect(collectEditorRecoveryDrafts()).toEqual([]);
+});
+
+it.each([true, false])(
+  "未通知のまま保存した後に本文が届くと、戻らなかった印だけを一度伝える（印の復帰：%s）",
+  async (returned) => {
+    const { invoke } = db.bridge;
+    db.bridge.invoke = async (command, args) =>
+      command === "agent_revert_prose_stage"
+        ? { ok: false, error: "staging entry is not in accepted status" }
+        : invoke(command, args);
+    const editor = await openPane();
+    remove(editor, 1, 4);
+    proseRevertWatch.arm({
+      sceneId: ID,
+      stagingId: "stage",
+      preContentJson: JSON.stringify(editor.state.doc.toJSON()),
+    });
+    await flush();
+    // 届いた本文で外れた回収は、作者が消した印ではない。
+    handOff(
+      body(
+        line(returned ? marked("new", setupRow) : plain("new"), plain(" body")),
+      ),
+    );
+    expect(editor.state.doc.textContent).toBe("new body");
+    append(editor, "!");
+    await flush();
+    append(editor, "!");
+    await flush();
+    expect(sent()).toEqual([undefined, returned ? NONE : removedSetup, NONE]);
+  },
+);
 
 it("印の無い linear の下書きを中央で戻しても、作者が消したとは伝えない", async () => {
   const first = render(linear);

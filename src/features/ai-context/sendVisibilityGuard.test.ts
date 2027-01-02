@@ -21,6 +21,8 @@ beforeEach(() => {
   } as never);
   useTreeStore.setState({ nodes: [], activeSceneId: "s1" } as never);
   usePhaseStore.setState({
+    phasesByEntry: {},
+    detailOverrides: {},
     sceneTimeIndex: {
       readingOrder: new Map(),
       explicitStoryOrder: new Map(),
@@ -52,13 +54,64 @@ describe("createSendVisibilityGuard（実際の store を読む）", () => {
     expect(guard.unchanged()).toBe(false);
   });
 
-  it("Phase による項目の指定が変わったら止める（見え方の同じ入力）", () => {
+  it("Phase の除外の指定が付いたら止める", () => {
     const guard = createSendVisibilityGuard();
     guard.begin();
     usePhaseStore.setState({
-      detailOverrides: { p1: [{ id: "d1" }] },
+      phasesByEntry: {
+        e1: [{ id: "p1", contextModeOverride: "hidden", anchorNodeId: null }],
+      },
     } as never);
     expect(guard.unchanged()).toBe(false);
+  });
+
+  it("Phase を読み込んだだけ（除外の指定が無い）では、止めない", () => {
+    const guard = createSendVisibilityGuard();
+    guard.begin();
+    usePhaseStore.setState({
+      phasesByEntry: {
+        e1: [],
+        e2: [
+          {
+            id: "p2",
+            label: "ラベル",
+            contextModeOverride: null,
+            anchorNodeId: null,
+          },
+        ],
+      },
+    } as never);
+    expect(guard.unchanged()).toBe(true);
+  });
+
+  it("除外の指定のある Phase の名前だけが変わっても、止めない", () => {
+    usePhaseStore.setState({
+      phasesByEntry: {
+        e1: [
+          {
+            id: "p1",
+            label: "古い",
+            contextModeOverride: "hidden",
+            anchorNodeId: null,
+          },
+        ],
+      },
+    } as never);
+    const guard = createSendVisibilityGuard();
+    guard.begin();
+    usePhaseStore.setState({
+      phasesByEntry: {
+        e1: [
+          {
+            id: "p1",
+            label: "新しい",
+            contextModeOverride: "hidden",
+            anchorNodeId: null,
+          },
+        ],
+      },
+    } as never);
+    expect(guard.unchanged()).toBe(true);
   });
 
   it("現在の場面が変わったら止める", () => {
@@ -208,6 +261,56 @@ describe("createSendVisibilityGuard（実際の store を読む）", () => {
       completionTargets: [{ id: "e1", contextMode: "hidden" }],
     } as never);
     expect(guard.unchanged()).toBe(false);
+  });
+  it("絞り込みの一覧から外れた項目が、作品全体の行で別の値になったら止める", () => {
+    useCodexStore.setState({
+      entries: [entry("e1", "mentioned")],
+      completionTargets: [],
+      completionTargetsProjectId: "project",
+    } as never);
+    const guard = createSendVisibilityGuard();
+    guard.begin();
+    useCodexStore.setState({
+      entries: [],
+      completionTargets: [{ id: "e1", contextMode: "hidden" }],
+    } as never);
+    expect(guard.unchanged()).toBe(false);
+  });
+  it("Phase の作品の世代・解決の方法・指定の起点が変わったら止める", () => {
+    const withAnchor = (anchorNodeId: string) =>
+      usePhaseStore.setState({
+        phasesByEntry: {
+          e1: [
+            {
+              id: "p1",
+              label: "名",
+              contextModeOverride: "hidden",
+              anchorNodeId,
+            },
+          ],
+        },
+      } as never);
+    withAnchor("a1");
+    const epochGuard = createSendVisibilityGuard();
+    epochGuard.begin();
+    usePhaseStore.setState({
+      projectEpoch: usePhaseStore.getState().projectEpoch + 1,
+    } as never);
+    expect(epochGuard.unchanged()).toBe(false);
+
+    const modeGuard = createSendVisibilityGuard();
+    modeGuard.begin();
+    usePhaseStore.setState({
+      resolutionMode:
+        usePhaseStore.getState().resolutionMode === "auto" ? "reading" : "auto",
+    } as never);
+    expect(modeGuard.unchanged()).toBe(false);
+
+    withAnchor("a1");
+    const anchorGuard = createSendVisibilityGuard();
+    anchorGuard.begin();
+    withAnchor("a2");
+    expect(anchorGuard.unchanged()).toBe(false);
   });
   it("ノートや場面の種類・除外が変わったら止める", () => {
     useTreeStore.setState({

@@ -51,6 +51,20 @@ vi.mock("../../../src/features/ai-context/sendExclusion", () => ({
 vi.mock("@/features/ai-context/checkedSend", () =>
   vi.importActual("../../../src/features/ai-context/checkedSend"),
 );
+// 見せ方の確かめは、この試験の対象ではない。送信の経路と許可だけを通す（電子の試験は @/ を解けない）。
+vi.mock("@/features/ai-context/sendVisibilityGuard", () => ({
+  createSendVisibilityGuard: () => ({
+    begin: () => undefined,
+    freeze: () => undefined,
+    unchanged: () => true,
+  }),
+  beginVisibilityGate: (_guard: unknown, allowDispatch?: () => boolean) => ({
+    allow: () => allowDispatch?.() ?? true,
+    mapError: (error: unknown): never => {
+      throw error;
+    },
+  }),
+}));
 vi.mock("@/features/ai-audit/api", () => auditApi);
 vi.mock("@/features/ai-audit/transportContext", () =>
   vi.importActual("../../../src/features/ai-audit/transportContext"),
