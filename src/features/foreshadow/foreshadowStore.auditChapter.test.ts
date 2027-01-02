@@ -4,6 +4,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { useCodexStore } from "@/features/codex/codexStore";
 import { beginNoteExclusion } from "@/features/tree/noteAiVisibility";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
 import { publishTreeNodeMutation } from "@/lib/treeNodeMutationRegistry";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useForeshadowStore } from "./foreshadowStore";
@@ -65,6 +66,7 @@ function prompt(): string {
 beforeEach(() => {
   vi.clearAllMocks();
   publishCurrentProjectId("p");
+  useWorkspaceStore.setState({ activeWorkspacePath: "workspace" });
   setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 1 });
   useTreeStore.setState({
     projectId: "p",
@@ -280,6 +282,47 @@ describe("本文中のビート", () => {
         expect(text.includes("intent=意図@言及の現名")).toBe(shown);
         expect(text.includes("- 言及の現名: 項目の概要")).toBe(shown);
         expect(text.includes("言及の現名")).toBe(shown);
+      },
+    );
+
+    it.each(["切替なし", "作品の変更", "作業場の開き直し"])(
+      "監査の応答待ち中の%s：候補と読み取れない場面は開始時の範囲にだけ反映する",
+      async (change) => {
+        h.bodies.mockResolvedValue(
+          new Map([
+            ["scene", "読める本文"],
+            ["broken", broken],
+          ]),
+        );
+        const candidates = [
+          {
+            suggestedTitle: "候補",
+            suggestedIntent: "意図",
+            evidenceSceneId: "scene",
+            evidenceExcerpt: "読める本文",
+            rationale: "理由",
+            confidence: "high",
+          },
+        ];
+        h.send.mockImplementationOnce(async () => {
+          if (change === "作品の変更") publishCurrentProjectId("other");
+          if (change === "作業場の開き直し")
+            setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 2 });
+          return { text: JSON.stringify({ candidates }) };
+        });
+        await audit();
+        expect(h.send).toHaveBeenCalledOnce();
+        const context = h.send.mock.calls[0][1];
+        expect(context.metadata.operationScopeId).toBe(context.pathId);
+        const state = useForeshadowStore.getState();
+        const current = change === "切替なし";
+        expect
+          .soft(state.auditResults.chapter)
+          .toEqual(current ? candidates : undefined);
+        expect
+          .soft(unreadable())
+          .toEqual(current ? ["壊れた場面名"] : undefined);
+        expect(state.auditingChapterIds.size).toBe(0);
       },
     );
 
