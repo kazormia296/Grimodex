@@ -845,6 +845,7 @@ export async function updateForeshadow(
 
 export interface ForeshadowDeleteReceipt {
   entityId: string;
+  linkCount?: number;
   projectId: string;
   version: number;
   changeEventUid: string;

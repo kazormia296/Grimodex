@@ -424,6 +424,36 @@ describe("captureSnippetDeletion: 本文の読み手が未登録", () => {
 });
 
 describe("captureForeshadowDeletion", () => {
+  it.each([1, 0, undefined])(
+    "題だけの伏線は削除時の結びがある場合だけ記録する（件数 %s）",
+    (linkCount) => {
+      const input = {
+        projectId: "p",
+        tempId: "tmp",
+        linkCount,
+        foreshadow: {
+          id: "f",
+          projectId: "p",
+          title: "伏線",
+          intent: null,
+          notes: null,
+          payoffSceneId: null,
+          payoffFromPos: null,
+          payoffToPos: null,
+          payoffConfirmed: false,
+          abandoned: false,
+          secret: false,
+          loadBearing: null,
+          version: 0,
+          createdAt: new Date(0),
+          updatedAt: new Date(0),
+        },
+      };
+      captureForeshadowDeletion(input);
+      expect(enqueueSpy).toHaveBeenCalledTimes(linkCount ?? 0);
+    },
+  );
+
   it("restorable state axes and dirty timestamp are kept in the durable snapshot", () => {
     const foreshadow: ForeshadowRow = {
       id: "f1",

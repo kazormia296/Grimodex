@@ -14,6 +14,7 @@ import { debugLog } from "@/lib/debugLog";
 import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 // ── Fixtures ────────────────────────────────────────────────────────
@@ -724,6 +725,26 @@ describe("foreshadowStore", () => {
   // ── remove ────────────────────────────────────────────────────────
 
   describe("remove", () => {
+    it("一覧の仕込みがゼロでも削除応答に結びがあればゴミ箱に入れる", async () => {
+      const enqueue = vi
+        .spyOn(useTrashBinStore.getState(), "enqueuePending")
+        .mockReturnValue(true);
+      try {
+        const receipt = { ...makeDeleteReceipt(), linkCount: 1 };
+        mockDeleteForeshadow.mockResolvedValue(receipt);
+        useForeshadowStore.setState({
+          items: [{ ...makeRow(), label: "planned", setupCount: 0 }],
+        });
+        await useForeshadowStore.getState().remove("f-1");
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(enqueue.mock.calls[0][0].payload).not.toHaveProperty(
+          "linkCount",
+        );
+      } finally {
+        enqueue.mockRestore();
+      }
+    });
+
     it("removes item from list on success", async () => {
       mockDeleteForeshadow.mockResolvedValue(makeDeleteReceipt());
       useForeshadowStore.setState({

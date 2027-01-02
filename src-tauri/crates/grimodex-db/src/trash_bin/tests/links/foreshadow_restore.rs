@@ -477,3 +477,24 @@ fn 元の伏線が生きていれば項目の復元を待たない() -> anyhow::
         .any(|link| link.kind == "codexLink" && link.reason == "occupied" && link.count == 1));
     Ok(())
 }
+
+#[test]
+fn 削除応答は孤立を含む仕込みと回収と項目だけを数える() -> anyhow::Result<()> {
+    for (sql, expected) in [
+        ("INSERT INTO foreshadow_setups(id,foreshadow_id,scene_id,from_pos,to_pos,kind,is_orphan,semantic_key,created_at,updated_at)
+            VALUES('a','f','s',1,2,'designated_existing',1,'f|s|1|2',1,2)", 1),
+        ("INSERT INTO foreshadow_payoffs(id,foreshadow_id,scene_id,is_orphan,semantic_key,created_at,updated_at)
+            VALUES('p','f','s',1,'f|s||',1,2)", 1),
+        ("INSERT INTO foreshadow_codex_links VALUES('f','x')", 1),
+        ("", 0),
+    ] {
+        let db = test_db();
+        scene_sql(&db, "INSERT INTO tree_nodes(id,project_id,node_type) VALUES('s','default-project','scene');
+            INSERT INTO codex_entries(id,project_id,type) VALUES('x','default-project','lore');
+            INSERT INTO foreshadows(id,project_id,title,created_at,updated_at) VALUES('f','default-project','題',0,0);")?;
+        scene_sql(&db, sql)?;
+        assert_eq!(discard(&db, "f", "item")?["linkCount"], expected, "{sql}");
+    }
+    assert_eq!(discard(&fixture()?, "f", "item")?["linkCount"], 4);
+    Ok(())
+}

@@ -637,12 +637,12 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
     if (useGlobalHistoryStore.getState().isReplaying) return;
 
-    // Trash 連携: foreshadow の削除をゴミ箱にキャプチャ。
-    // setup 行は CASCADE で消えるが復元時には再生できないため payload には含めない。
+    // 結びは削除履歴から戻す。ゴミ箱に入れる判定には孤立も含む削除時の件数を使う。
     const trashTempId = `trash-foreshadow-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${before.id}`;
     captureForeshadowDeletion({
       projectId: before.projectId,
       foreshadow: before,
+      linkCount: deleteReceipt.linkCount,
       tempId: trashTempId,
     });
 

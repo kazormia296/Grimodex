@@ -1674,9 +1674,14 @@ pub fn delete_with_renderer_authority(
                 chrono::Utc::now().timestamp_millis(),
             )?;
 
+            let link_count: usize = ["setups", "payoffs", "codexEntryIds"]
+                .iter()
+                .map(|field| before[*field].as_array().map_or(0, Vec::len))
+                .sum();
             Ok(serde_json::json!({
                 "entityId": id,
                 "projectId": project_id,
+                "linkCount": link_count,
                 "version": current_version,
                 "changeEventUid": event_uid,
                 "undoJournalId": undo_id,
