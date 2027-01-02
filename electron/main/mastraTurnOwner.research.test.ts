@@ -662,6 +662,61 @@ it("調べ役の送信が失敗した回は、同じ回の書込みを断り、�
   ).not.toContain("provider-private");
 });
 
+it.each([
+  {
+    case: "引数が不正",
+    tools: [research(), writes[0]!],
+    replies: [calls(research("bad", "")), calls(writes[0]!), response("done")],
+  },
+  {
+    case: "宣言していない道具",
+    tools: [writes[0]!],
+    replies: [
+      calls(research("undeclared")),
+      calls(writes[0]!),
+      response("done"),
+    ],
+  },
+  {
+    case: "同じ返答の五回目",
+    tools: [research(), writes[0]!],
+    replies: [
+      calls(
+        ...["a", "b", "c", "d", "e"].map((task, i) =>
+          research(`task-${i}`, task),
+        ),
+      ),
+      response("a"),
+      response("b"),
+      response("c"),
+      response("d"),
+      calls(writes[0]!),
+      response("done"),
+    ],
+  },
+])(
+  "調べ役が子の始まる前に失敗した回（$case）は、同じ回の書込みを断る",
+  async ({ tools, replies }) => {
+    const { memoryOwner } = memory();
+    const h = harness(replies, tools, {
+      memoryOwner,
+      memoryRunRecorder: { resolveMastraMemoryRun: () => "trusted" },
+    });
+    expect((await h.run()).finalText).toBe("done");
+    expect(h.writer).not.toHaveBeenCalled();
+    const lastResults = h.sent
+      .at(-1)!
+      .messages.filter(({ role }) => role === "tool_result");
+    expect(lastResults).toContainEqual(
+      expect.objectContaining({
+        toolUseId: "write-1",
+        content: "Error: Tool not available this turn: create_foreshadow",
+        isError: true,
+      }),
+    );
+  },
+);
+
 it("版が分からない読みの後も二回目の調べ役は使え、書込みは 0 回のまま。子の道具は読みだけ", async () => {
   const { memoryOwner, fill } = memory();
   const h = harness(
