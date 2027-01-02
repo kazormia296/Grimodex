@@ -1782,7 +1782,37 @@ pub async fn test_connection_with_observer(
     api_variant: Option<&str>,
     observer: Option<&dyn HttpRetryObserver>,
 ) -> anyhow::Result<String> {
+    send_connection_probe(
+        provider,
+        model,
+        api_key,
+        endpoints,
+        api_variant,
+        "Reply with exactly: Connection OK",
+        observer,
+    )
+    .await
+}
+
+fn connection_token_limit(provider: &AiProvider) -> u32 {
+    // OpenAI 直叩き / Sakana は 32 だと hidden reasoning だけで枯れる。
+    match provider {
+        AiProvider::OpenAI | AiProvider::Sakana => 1024,
+        _ => 32,
+    }
+}
+
+async fn send_connection_probe(
+    provider: &AiProvider,
+    model: &str,
+    api_key: &str,
+    endpoints: ProviderEndpoints<'_>,
+    api_variant: Option<&str>,
+    prompt: &str,
+    observer: Option<&dyn HttpRetryObserver>,
+) -> anyhow::Result<String> {
     let client = ai_http_client()?;
+    let limit = connection_token_limit(provider);
 
     // AI のべりすと legacy: 独自エンドポイント (POST <base>) + text / length フィールド
     if matches!(provider, AiProvider::AiNovelist) && !ai_novelist::is_v1_variant(api_variant, model)
@@ -1794,13 +1824,12 @@ pub async fn test_connection_with_observer(
             ));
         }
         let body = serde_json::json!({
-            "text": "Reply with exactly: Connection OK",
+            "text": prompt,
             "model": model,
-            // 接続確認用なので最小値で十分（length 必須）
-            "length": 32,
+            "length": limit,
         });
         let request = client.post(&url);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "local-memory-measurement"))]
         let request = ainoverist_test_request(request)?;
         let request = request
             .header("content-type", "application/json")
@@ -1829,12 +1858,12 @@ pub async fn test_connection_with_observer(
     match provider {
         AiProvider::Anthropic => {
             // Anthropic uses a different API format
-            let url = format!("{}/messages", provider.base_url(endpoints));
+            let url = provider.anthropic_messages_url(endpoints);
             let body = serde_json::json!({
                 "model": model,
-                "max_tokens": 32,
+                "max_tokens": limit,
                 "messages": [
-                    { "role": "user", "content": "Reply with exactly: Connection OK" }
+                    { "role": "user", "content": prompt }
                 ]
             });
 
@@ -1855,15 +1884,12 @@ pub async fn test_connection_with_observer(
             Ok(text.to_string())
         }
         AiProvider::Ollama => {
-            let url = format!(
-                "{}/chat/completions",
-                provider.openai_compat_base_url(endpoints, api_variant)
-            );
+            let url = provider.chat_completions_url(endpoints, api_variant);
             let body = serde_json::json!({
                 "model": model,
-                "max_tokens": 32,
+                "max_tokens": limit,
                 "messages": [
-                    { "role": "user", "content": "Reply with exactly: Connection OK" }
+                    { "role": "user", "content": prompt }
                 ]
             });
 
@@ -1883,24 +1909,14 @@ pub async fn test_connection_with_observer(
         }
         _ => {
             // OpenAI-compatible format (OpenRouter, OpenAI, OpenaiCompatible, AiNovelist v1)
-            let url = format!(
-                "{}/chat/completions",
-                provider.openai_compat_base_url(endpoints, api_variant)
-            );
+            let url = provider.chat_completions_url(endpoints, api_variant);
             let mut body = serde_json::json!({
                 "model": model,
                 "messages": [
-                    { "role": "user", "content": "Reply with exactly: Connection OK" }
+                    { "role": "user", "content": prompt }
                 ]
             });
-            // OpenAI 直叩き / Sakana(fugu) は reasoning モデルだと 32 トークンでは hidden
-            // reasoning だけで枯れる + `max_tokens` を 400 拒否するため、key/予算を分岐する。
-            let probe_limit = if matches!(provider, AiProvider::OpenAI | AiProvider::Sakana) {
-                1024
-            } else {
-                32
-            };
-            insert_chat_completion_token_limit(&mut body, provider, probe_limit);
+            insert_chat_completion_token_limit(&mut body, provider, limit);
 
             let mut req = client.post(&url).header("content-type", "application/json");
 
@@ -2428,7 +2444,6 @@ async fn send_chat_ainoverist(
     client: &reqwest::Client,
     params: &ChatParams<'_>,
     messages: &[(&str, &str)],
-    connection_test: bool,
 ) -> anyhow::Result<ChatResponse> {
     let url = params.provider.base_url(params.endpoints);
     if url.is_empty() {
@@ -2440,18 +2455,7 @@ async fn send_chat_ainoverist(
     #[cfg(any(test, feature = "local-memory-measurement"))]
     let request = ainoverist_test_request(request)?;
     let result = post_ainoverist_chat(request, params, messages).await?;
-    let response = parse_ainoverist_response(&result)?;
-    if connection_test {
-        let text = response.blocks.into_iter().find_map(|block| match block {
-            ResponseBlock::Text { content } => Some(content),
-            _ => None,
-        });
-        return Ok(connection_reply(
-            text.as_deref()
-                .unwrap_or("Connection successful (empty response)"),
-        ));
-    }
-    Ok(response)
+    parse_ainoverist_response(&result)
 }
 
 async fn post_ainoverist_chat(
@@ -3068,7 +3072,7 @@ pub async fn send_chat(
     messages: &[(&str, &str)],
 ) -> anyhow::Result<ChatResponse> {
     let client = ai_http_client()?;
-    send_chat_using(&client, params, messages, false).await
+    send_chat_using(&client, params, messages).await
 }
 
 /// 接続テストでは通常の会話用の設定を送らない。監査の取り付け前に適用する。
@@ -3085,18 +3089,28 @@ pub async fn send_connection_chat(
     messages: &[(&str, &str)],
 ) -> anyhow::Result<ChatResponse> {
     anyhow::ensure!(
-        !params.retry_429 && matches!(messages, [("user", _)]),
+        !params.retry_429
+            && matches!(messages, [("user", _)])
+            && params.request_max_output_tokens == Some(connection_token_limit(params.provider)),
         "invalid connection test"
     );
-    send_chat_using(&ai_http_client()?, params, messages, true).await
+    send_connection_probe(
+        params.provider,
+        params.model,
+        params.api_key,
+        params.endpoints,
+        params.api_variant.as_deref(),
+        messages[0].1,
+        params.http_retry_observer.as_deref(),
+    )
+    .await
+    .map(connection_reply)
 }
 
 // 接続確認は提供元ごとの応答判定を通れば、本文がなくても成功。
-fn connection_reply(text: &str) -> ChatResponse {
+fn connection_reply(text: String) -> ChatResponse {
     ChatResponse {
-        blocks: vec![ResponseBlock::Text {
-            content: text.to_owned(),
-        }],
+        blocks: vec![ResponseBlock::Text { content: text }],
         stop_reason: "end_turn".into(),
         input_tokens: None,
         output_tokens: None,
@@ -3119,20 +3133,19 @@ pub async fn send_background_memory_chat(
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()?;
-    send_chat_using(&client, params, messages, false).await
+    send_chat_using(&client, params, messages).await
 }
 
 async fn send_chat_using(
     client: &reqwest::Client,
     params: &ChatParams<'_>,
     messages: &[(&str, &str)],
-    connection_test: bool,
 ) -> anyhow::Result<ChatResponse> {
     log_ai_route("send_chat", params, 0);
 
     // AI のべりすと legacy は独自フォーマット。v1 は OpenAI 互換分岐へ合流。
     if matches!(params.provider, AiProvider::AiNovelist) && !is_ainoverist_v1(params) {
-        return send_chat_ainoverist(client, params, messages, connection_test).await;
+        return send_chat_ainoverist(client, params, messages).await;
     }
 
     // OpenAI Responses API (/v1/responses) 経路。OpenAI 直 / 互換 gateway で
@@ -3155,13 +3168,6 @@ async fn send_chat_using(
             )
             .await?;
             let result: serde_json::Value = resp.json().await?;
-            if connection_test {
-                return Ok(connection_reply(
-                    result["content"][0]["text"]
-                        .as_str()
-                        .unwrap_or("Connection successful"),
-                ));
-            }
             parse_anthropic_response(&result)
         }
         _ => {
@@ -3214,13 +3220,6 @@ async fn send_chat_using(
             .await?
             .error_for_status()?;
             let result: serde_json::Value = resp.json().await?;
-            if connection_test {
-                return Ok(connection_reply(
-                    result["choices"][0]["message"]["content"]
-                        .as_str()
-                        .unwrap_or("Connection successful"),
-                ));
-            }
             // 非 tools chat: ToolUse は生成しない (allowed 空)。Hermes 時のみ本文タグを strip。
             parse_openai_response(
                 &result,
@@ -5230,7 +5229,7 @@ pub async fn send_chat_stream(
         }
         let response = tokio::select! {
             biased;
-            response = send_chat_ainoverist(&client, params, messages, false) => response?,
+            response = send_chat_ainoverist(&client, params, messages) => response?,
             _ = wait_for_stream_abort(abort_flag.as_ref()) => {
                 emit_stopped();
                 return Ok(());
@@ -9765,7 +9764,7 @@ mod tests {
     // Ollama model metadata
     // -----------------------------------------------------------------------
 
-    async fn read_test_http_request(stream: &mut TcpStream) -> anyhow::Result<(String, String)> {
+    async fn read_test_http_wire(stream: &mut TcpStream) -> anyhow::Result<(String, String)> {
         let mut request = Vec::new();
         let mut body_start = None;
         let mut content_length = 0usize;
@@ -9805,13 +9804,18 @@ mod tests {
 
         let start = body_start.ok_or_else(|| anyhow::anyhow!("missing HTTP header terminator"))?;
         let headers = std::str::from_utf8(&request[..start - 4])?;
+        let body = String::from_utf8(request[start..].to_vec())?;
+        Ok((headers.to_string(), body))
+    }
+
+    async fn read_test_http_request(stream: &mut TcpStream) -> anyhow::Result<(String, String)> {
+        let (headers, body) = read_test_http_wire(stream).await?;
         let path = headers
             .lines()
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .ok_or_else(|| anyhow::anyhow!("missing HTTP request path"))?
             .to_string();
-        let body = String::from_utf8(request[start..].to_vec())?;
         Ok((path, body))
     }
 
@@ -10079,19 +10083,19 @@ mod tests {
         Ok(())
     }
 
-    async fn legacy_connection_reply(body: &str) -> anyhow::Result<ChatResponse> {
-        let settings = AiSettings {
-            provider: AiProvider::AiNovelist,
-            model: "spiko".into(),
-            ..Default::default()
-        };
+    fn connection_params<'a>(
+        settings: &'a AiSettings,
+        key: &'a str,
+        variant: Option<&str>,
+        limit: u32,
+    ) -> ChatParams<'a> {
         let mut params = build_chat_params(
-            &settings,
-            "fixture",
+            settings,
+            key,
             None,
-            should_retry_429(&settings),
+            should_retry_429(settings),
             AiNovelistMode::Chat,
-            Some("legacy".into()),
+            variant.map(str::to_owned),
             None,
             None,
             None,
@@ -10101,6 +10105,190 @@ mod tests {
             None,
         );
         configure_connection_test(&mut params);
+        params.request_max_output_tokens = Some(limit);
+        params
+    }
+
+    #[tokio::test]
+    async fn connection_test_observer_parity_by_provider() -> anyhow::Result<()> {
+        // 公開 URL では origin/host の通知まで記録して、実送信の直前で止める。
+        #[derive(Default)]
+        struct Capture(RecordingHttpRetryObserver);
+        impl HttpRetryObserver for Capture {
+            fn request_prepared(&self, request: &HttpPreparedRequest) -> anyhow::Result<()> {
+                self.0.request_prepared(request)
+            }
+            fn attempt_started(&self, attempt: &HttpAttemptStarted) -> anyhow::Result<()> {
+                self.0.attempt_started(attempt)?;
+                anyhow::bail!("stop before send")
+            }
+            fn attempt_finished(&self, _: &HttpAttemptFinished) -> anyhow::Result<()> {
+                panic!("unexpected send")
+            }
+        }
+
+        let mut differences = Vec::new();
+        for (provider, variant, limit) in mastra_wire_parity_tests::connection_cases() {
+            let mut settings = AiSettings {
+                provider,
+                model: "probe".into(),
+                ..Default::default()
+            };
+            settings.openai_compatible.base_url = "http://127.0.0.1:1/v1".into();
+            let mut params = connection_params(&settings, "fixture", variant, limit);
+            let closed = Capture::default();
+            let open = Arc::new(Capture::default());
+            params.http_retry_observer = Some(open.clone());
+            let direct = test_connection_with_observer(
+                params.provider,
+                params.model,
+                params.api_key,
+                params.endpoints,
+                variant,
+                Some(&closed),
+            )
+            .await;
+            let messages = [("user", "Reply with exactly: Connection OK")];
+            let chat = send_connection_chat(&params, &messages).await;
+            assert!(direct.is_err() && chat.is_err());
+            let prepared = closed.0.prepared_snapshot()?;
+            let started = closed.0.started_snapshot()?;
+            assert_eq!(prepared.len(), 1);
+            assert!(prepared[0].body.is_some());
+            assert_eq!(started.len(), 1);
+            assert!(started[0].endpoint.is_some());
+            if prepared != open.0.prepared_snapshot()? || started != open.0.started_snapshot()? {
+                differences.push((settings.provider, variant));
+            }
+        }
+        assert!(differences.is_empty(), "{differences:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connection_test_rejects_missing_or_wrong_limit_before_audit() -> anyhow::Result<()> {
+        let settings = AiSettings::default();
+        let mut params = connection_params(&settings, "", None, 1);
+        let observer = Arc::new(RecordingHttpRetryObserver::failing_started(1));
+        params.http_retry_observer = Some(observer.clone());
+        for limit in [None, Some(1)] {
+            params.request_max_output_tokens = limit;
+            let error = send_connection_chat(&params, &[("user", "probe")])
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "invalid connection test");
+            assert!(observer.prepared_snapshot()?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connection_test_loopback_parity() -> anyhow::Result<()> {
+        use AiProvider::*;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = listener.local_addr()?;
+        let mut differences = Vec::new();
+        for (provider, variant, key) in [
+            (OpenaiCompatible, None, ""),
+            (OpenaiCompatible, Some("v1"), "fixture"),
+            (OpenaiCompatible, Some("responses"), ""),
+            (Ollama, None, "fixture"),
+            (Anthropic, None, "fixture"),
+            (AiNovelist, Some("legacy"), "fixture"),
+        ] {
+            let mut settings = AiSettings {
+                provider,
+                model: "probe".into(),
+                ollama_endpoint: format!("http://{address}"),
+                ..Default::default()
+            };
+            settings.openai_compatible.base_url = format!("http://{address}/v1");
+            let params = connection_params(&settings, key, variant, 32);
+            let valid = match settings.provider {
+                Anthropic => r#"{"content":[{"text":"OK"}]}"#,
+                AiNovelist => r#"{"data":["OK"]}"#,
+                _ => r#"{"choices":[{"message":{"content":"OK"}}]}"#,
+            };
+            for (status, body) in [
+                ("200 OK", valid),
+                ("200 OK", "{}"),
+                ("200 OK", "not-json"),
+                ("401 Unauthorized", r#"{"error":{"message":"denied"}}"#),
+                ("429 Too Many Requests", "{}"),
+                ("307 Temporary Redirect", "{}"),
+            ] {
+                let probe = async |open: bool| {
+                    let send = async {
+                        if open {
+                            let messages = [("user", "Reply with exactly: Connection OK")];
+                            let reply = send_connection_chat(&params, &messages).await?;
+                            let [ResponseBlock::Text { content }] = reply.blocks.as_slice() else {
+                                anyhow::bail!("expected one text block")
+                            };
+                            Ok(content.clone())
+                        } else {
+                            test_connection_with_observer(
+                                params.provider,
+                                params.model,
+                                key,
+                                params.endpoints,
+                                variant,
+                                None,
+                            )
+                            .await
+                        }
+                    };
+                    let send = AINOVERIST_MOCK_PORT.scope(
+                        address.port(),
+                        ANTHROPIC_STREAM_PORT.scope(address.port(), send),
+                    );
+                    let mut wire = None;
+                    let server = async {
+                        let (mut socket, _) = listener.accept().await?;
+                        wire = Some(read_test_http_wire(&mut socket).await?);
+                        let headers = [("Location", "/redirect"), ("Retry-After", "0")];
+                        write_test_http_response(&mut socket, status, &headers, body).await?;
+                        listener.accept().await?;
+                        anyhow::bail!("unexpected retry or redirect: {status}")
+                    };
+                    let result = tokio::select! {
+                        result = send => result,
+                        served = server => return served,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => anyhow::bail!("timeout: {status}"),
+                    };
+                    Ok::<_, anyhow::Error>((
+                        wire.expect("one request"),
+                        result.map_err(|e| e.to_string()),
+                    ))
+                };
+                let (direct, result) = probe(false).await?;
+                let (chat, reply) = probe(true).await?;
+                if key.is_empty() || settings.provider == Ollama {
+                    assert!(!direct.0.to_ascii_lowercase().contains("authorization:"));
+                }
+                if body == valid {
+                    assert_eq!(result.as_deref(), Ok("OK"));
+                } else if status != "200 OK" || body != "{}" || settings.provider == AiNovelist {
+                    assert!(result.is_err());
+                } else {
+                    assert_eq!(result.as_deref(), Ok("Connection successful"));
+                }
+                if direct != chat || result != reply {
+                    differences.push((settings.provider.clone(), variant, status, body));
+                }
+            }
+        }
+        assert!(differences.is_empty(), "{differences:?}");
+        Ok(())
+    }
+
+    async fn legacy_connection_reply(body: &str) -> anyhow::Result<ChatResponse> {
+        let settings = AiSettings {
+            provider: AiProvider::AiNovelist,
+            model: "spiko".into(),
+            ..Default::default()
+        };
+        let params = connection_params(&settings, "fixture", Some("legacy"), 32);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let server = async {
             let (mut socket, _) = listener.accept().await?;
@@ -10215,12 +10403,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_test_accepts_json_except_responses_error() -> anyhow::Result<()> {
+    async fn connection_test_compatible_accepts_json_even_with_responses() -> anyhow::Result<()> {
         for (variant, body, success) in [
             (None, "{}", true),
             (None, "not-json", false),
             (Some("responses"), "{}", true),
-            (Some("responses"), r#"{"error":{"message":"busy"}}"#, false),
+            (Some("responses"), r#"{"error":{"message":"busy"}}"#, true),
         ] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
             let mut settings = AiSettings {
@@ -10228,33 +10416,11 @@ mod tests {
                 ..Default::default()
             };
             settings.openai_compatible.base_url = format!("http://{}/v1", listener.local_addr()?);
-            let mut params = build_chat_params(
-                &settings,
-                "",
-                None,
-                false,
-                AiNovelistMode::Chat,
-                variant.map(str::to_owned),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
-            configure_connection_test(&mut params);
+            let params = connection_params(&settings, "", variant, 32);
             let server = async {
                 let (mut socket, _) = listener.accept().await?;
                 let (path, _) = read_test_http_request(&mut socket).await?;
-                assert_eq!(
-                    path,
-                    if variant.is_some() {
-                        "/v1/responses"
-                    } else {
-                        "/v1/chat/completions"
-                    }
-                );
+                assert_eq!(path, "/v1/chat/completions");
                 write_test_http_response(&mut socket, "200 OK", &[], body).await
             };
             let send = send_connection_chat(&params, &[("user", "probe")]);
@@ -10263,8 +10429,10 @@ mod tests {
                     .await?;
             served?;
             assert_eq!(result.is_ok(), success);
-            if !success && variant.is_some() {
-                assert_eq!(result.unwrap_err().to_string(), "Responses API error: busy");
+            if success {
+                assert!(
+                    matches!(result?.blocks.as_slice(), [ResponseBlock::Text { content }] if content == "Connection successful")
+                );
             }
         }
         Ok(())
