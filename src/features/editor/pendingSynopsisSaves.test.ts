@@ -369,7 +369,9 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
           base,
           shown,
         });
-      return { type, persist, onError, close: () => void (open = false) };
+      const cancel = () => cancelPendingSynopsisSave(KEY, owner);
+      const close = () => void (open = false);
+      return { type, cancel, persist, onError, close };
     };
     const kept = () => collectQuiescenceProviderRecovery();
 
@@ -442,6 +444,80 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
       first.type("一つめの欄の続き");
       await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
       expect(kept()).toEqual([]);
+    });
+
+    it.each(["前", "途中", "失敗した後"])(
+      "見せた入力の続きを、保存の%sに取り消すと、見せた入力をまた保存待ちにする",
+      async (when) => {
+        const first = openField();
+        const next = openField();
+        first.persist.mockRejectedValueOnce(new Error("disk"));
+        first.type("前の入力");
+        await settle();
+        first.close();
+        let reject!: (error: Error) => void;
+        next.persist.mockReturnValueOnce(
+          new Promise<void>((_resolve, onReject) => {
+            reject = onReject;
+          }),
+        );
+        next.type("前の入力の続き", "前の入力");
+        if (when !== "前") await vi.advanceTimersByTimeAsync(1000);
+        if (when === "途中") next.cancel();
+        reject?.(new Error("disk"));
+        await vi.advanceTimersByTimeAsync(0);
+        if (when !== "途中") next.cancel();
+        expect(unsavedSynopsisOf(KEY, "元の値")).toBe("前の入力");
+        expect(kept()).toEqual([entry(KEY, "前の入力")]);
+        await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+        expect(first.persist.mock.calls.at(-1)).toEqual([
+          "前の入力",
+          { expected: "元の値" },
+        ]);
+        expect(kept()).toEqual([]);
+      },
+    );
+
+    it("保存の途中の入力を見せた欄で続きを打ち、保存が失敗した後に取り消すと、その入力を持つ", async () => {
+      const first = openField();
+      const next = openField();
+      let reject!: (error: Error) => void;
+      first.persist.mockReturnValueOnce(
+        new Promise<void>((_resolve, onReject) => {
+          reject = onReject;
+        }),
+      );
+      first.type("前の入力");
+      await vi.advanceTimersByTimeAsync(1000);
+      first.close();
+      next.type("前の入力の続き", "前の入力");
+      reject(new Error("disk"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(first.onError).not.toHaveBeenCalled();
+      next.cancel();
+      expect(kept()).toEqual([entry(KEY, "前の入力")]);
+      expect(first.onError).toHaveBeenCalledOnce();
+    });
+
+    it("続きを 2 つの欄で打った時は、最初の途中の入力を持たない", async () => {
+      const first = openField();
+      const next = openField();
+      let reject!: (error: Error) => void;
+      first.persist.mockReturnValueOnce(
+        new Promise<void>((_resolve, onReject) => {
+          reject = onReject;
+        }),
+      );
+      first.type("一");
+      await vi.advanceTimersByTimeAsync(1000);
+      first.type("一二");
+      first.close();
+      next.type("一二三", "一二");
+      reject(new Error("disk"));
+      await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
+      expect(next.persist.mock.calls).toEqual([["一二三"]]);
+      expect(kept()).toEqual([]);
+      expect(first.onError).not.toHaveBeenCalled();
     });
 
     it("同じ欄の続きの入力は、失敗した前の入力を持たずに替える", async () => {

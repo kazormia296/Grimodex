@@ -541,7 +541,11 @@ function SynopsisEditor({
   const { t } = useTranslation();
   const saveKey = synopsisSaveKey(nodeId);
   const saved = d.synopsis ?? null;
-  const [unsaved] = useState(() => unsavedSynopsisOf(saveKey, saved));
+  /** 欄を開いた時の項目の値と、その時に見せた、まだ書けていない入力。 */
+  const [{ base, unsaved }] = useState(() => ({
+    base: saved,
+    unsaved: unsavedSynopsisOf(saveKey, saved),
+  }));
   const [value, setValue] = useState(unsaved ?? saved ?? "");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const cancelledRef = useRef(false);
@@ -565,7 +569,7 @@ function SynopsisEditor({
   }, [saveKey]);
 
   const schedule = useCallback(
-    (text: string) => {
+    (text: string, compare = false) => {
       dirtyRef.current = true;
       schedulePendingSynopsisSave({
         key: saveKey,
@@ -575,6 +579,8 @@ function SynopsisEditor({
         persist: async (...args) => {
           if ((await onCommit(...args)) === false)
             throw new Error("There is no row to save");
+        },
+        onSaved: () => {
           dirtyRef.current = false;
         },
         onError: () => {
@@ -583,11 +589,12 @@ function SynopsisEditor({
           );
         },
         isOpen: () => openSaveKeyRef.current === saveKey,
-        base: saved,
+        base,
         shown: unsaved,
+        compare,
       });
     },
-    [onCommit, saved, saveKey, t, unsaved],
+    [base, onCommit, saveKey, t, unsaved],
   );
 
   const commit = useCallback(async () => {
@@ -600,10 +607,11 @@ function SynopsisEditor({
         onCancel();
         return;
       }
-      schedule(unsaved);
+      schedule(unsaved, true);
     }
     try {
       await flushPendingSynopsisSave(saveKey);
+      onCancel();
     } catch {
       textareaRef.current?.focus();
     }

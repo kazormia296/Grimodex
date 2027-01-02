@@ -74,30 +74,36 @@ const SynopsisField = forwardRef<
 ) {
   const { t } = useTranslation();
   const updateSynopsis = useTreeStore((s) => s.updateSynopsis);
-  const saveOwnerRef = useRef(Symbol(`inline-synopsis:${nodeId}`));
+  /** 欄を開くたびに替える。取り消しは、今開いている間に打った分だけにする。 */
+  const saveOwnerRef = useRef(Symbol("inline-synopsis"));
   const latestScheduledValueRef = useRef<string | null>(null);
   const hasQueuedSaveRef = useRef(false);
   const shownUnsavedRef = useRef<string | undefined>(undefined);
+  /** 欄に文を見せた時か、この欄で書けた時に、項目にあった値。 */
+  const baseRef = useRef(synopsis);
   const persist = useCallback(
     async (...args: Parameters<SaveSynopsis>) => {
-      const [text] = args;
       const saved = await (onSave
         ? onSave(...args)
         : updateSynopsis(nodeId, ...args));
       if (saved === false) throw new Error("There is no row to save");
-      shownUnsavedRef.current = undefined;
-      if (latestScheduledValueRef.current === text) {
-        latestScheduledValueRef.current = null;
-        hasQueuedSaveRef.current = false;
-      }
     },
     [onSave, updateSynopsis, nodeId],
   );
+  const handleSaved = useCallback((text: string) => {
+    shownUnsavedRef.current = undefined;
+    baseRef.current = text;
+    if (latestScheduledValueRef.current === text) {
+      latestScheduledValueRef.current = null;
+      hasQueuedSaveRef.current = false;
+    }
+  }, []);
   const saveKey = saveKeyOf({ nodeId, onSave, synopsis });
 
   const [isEditing, setIsEditing] = useState(alwaysEditing);
   /** 欄に見せる文。閉じた欄でまだ書けていない入力があれば、それを見せる。 */
   const textToShow = useCallback(() => {
+    baseRef.current = synopsis;
     shownUnsavedRef.current = unsavedSynopsisOf(saveKey, synopsis);
     return shownUnsavedRef.current ?? synopsis ?? "";
   }, [saveKey, synopsis]);
@@ -113,12 +119,11 @@ const SynopsisField = forwardRef<
     const shouldSyncExternalValue =
       !isEditing || (alwaysEditing && !hasQueuedSaveRef.current);
     if (shouldSyncExternalValue) {
-      cancelPendingSynopsisSave(saveKey, saveOwnerRef.current);
       latestScheduledValueRef.current = null;
       hasQueuedSaveRef.current = false;
       setEditText(textToShow());
     }
-  }, [textToShow, isEditing, alwaysEditing, saveKey]);
+  }, [textToShow, isEditing, alwaysEditing]);
 
   // Notify host of editing state changes
   useEffect(() => {
@@ -143,30 +148,33 @@ const SynopsisField = forwardRef<
   // React cleanup cannot await, but the registry starts the write
   // synchronously and exposes it to strict lifecycle quiescence.
   useEffect(() => {
-    const owner = saveOwnerRef.current;
     mountedRef.current = true;
+    const close = () => flushSynopsisOnClose(saveKey, saveOwnerRef.current);
     return () => {
       mountedRef.current = false;
-      void flushSynopsisOnClose(saveKey, owner).catch(() => {});
+      void close().catch(() => {});
     };
   }, [saveKey]);
 
   const schedule = useCallback(
-    (text: string) => {
+    (text: string, compare = false) => {
       latestScheduledValueRef.current = text;
       hasQueuedSaveRef.current = true;
+      const owner = saveOwnerRef.current;
       schedulePendingSynopsisSave({
         key: saveKey,
-        owner: saveOwnerRef.current,
+        owner,
         value: text,
         persist,
         onError: reportSaveFailure,
-        isOpen: () => mountedRef.current,
-        base: synopsisRef.current,
+        isOpen: () => mountedRef.current && saveOwnerRef.current === owner,
+        base: baseRef.current,
         shown: shownUnsavedRef.current,
+        compare,
+        onSaved: handleSaved,
       });
     },
-    [persist, reportSaveFailure, saveKey],
+    [handleSaved, persist, reportSaveFailure, saveKey],
   );
 
   /** 欄を出る時の保存。見せている書けていない入力は、この欄で打った分として書く。 */
@@ -177,7 +185,7 @@ const SynopsisField = forwardRef<
       !hasQueuedSaveRef.current &&
       shown === unsavedSynopsisOf(saveKey, synopsisRef.current)
     )
-      schedule(shown);
+      schedule(shown, true);
     await flushPendingSynopsisSave(saveKey);
   }, [saveKey, schedule]);
 
@@ -185,7 +193,8 @@ const SynopsisField = forwardRef<
     try {
       await saveOnLeave();
     } catch {
-      return; // stay in editing mode
+      // この欄で打った分が残る時は、編集を続ける。閉じた欄の分なら欄を出る。
+      if (hasQueuedSaveRef.current) return;
     }
     latestScheduledValueRef.current = null;
     hasQueuedSaveRef.current = false;
@@ -201,6 +210,7 @@ const SynopsisField = forwardRef<
   }, [synopsis, saveKey]);
 
   const startEditing = useCallback(() => {
+    saveOwnerRef.current = Symbol("inline-synopsis");
     setEditText(textToShow());
     setIsEditing(true);
     setTimeout(() => {
@@ -318,7 +328,7 @@ const SynopsisField = forwardRef<
         onDoubleClick={handleTriggerEvent}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        {synopsis ? (
+        {synopsis?.trim() ? (
           <span>{synopsis}</span>
         ) : (
           <span className="italic opacity-40">{resolvedPlaceholder}</span>
@@ -335,7 +345,7 @@ const SynopsisField = forwardRef<
       onClick={handleTriggerEvent}
       onMouseDown={(e) => e.stopPropagation()}
     >
-      {synopsis ? (
+      {synopsis?.trim() ? (
         <span>{synopsis}</span>
       ) : (
         <span className="italic opacity-40">{resolvedPlaceholder}</span>

@@ -458,10 +458,38 @@ describe("InlineSynopsisEditor — alwaysEditing mode", () => {
           if (!alwaysEditing) fireEvent.click(screen.getByText("Original"));
           expect(field()).toHaveValue("Typed");
           await act(async () => fireEvent.blur(field()));
-          expect(save.mock.calls).toEqual([["Typed"]]);
+          expect(save.mock.calls).toEqual([
+            ["Typed", { expected: "Original" }],
+          ]);
           expect(kept()).toEqual([]);
         },
       );
+
+      it.each(["打ってすぐ", "保存に失敗した後"])(
+        "見せた文を変え、%sに Escape を押しても、次に開いた欄に見せる",
+        async (when) => {
+          open("Original", false);
+          fireEvent.click(screen.getByText("Original"));
+          fireEvent.change(field(), { target: { value: "Typed more" } });
+          if (when === "保存に失敗した後") {
+            save.mockRejectedValueOnce(new Error("disk"));
+            await act(async () => fireEvent.blur(field()));
+          }
+          fireEvent.keyDown(field(), { key: "Escape" });
+          expect(kept()).toMatchObject([{ value: "Typed" }]);
+          fireEvent.click(screen.getByText("Original"));
+          expect(field()).toHaveValue("Typed");
+        },
+      );
+
+      it("項目がほかで変わっていれば、開いて何もせずに出た欄を閉じる", async () => {
+        save.mockRejectedValue(new Error("version conflict"));
+        open("Changed", false);
+        fireEvent.click(screen.getByText("Changed"));
+        await act(async () => fireEvent.blur(field()));
+        expect(screen.queryByRole("textbox")).toBeNull();
+        expect(kept()).toMatchObject([{ value: "Typed" }]);
+      });
 
       it("項目がほかで変わっていれば、今の値を見せ、書かずに持つ", async () => {
         save.mockRejectedValue(new Error("version conflict"));
@@ -474,6 +502,94 @@ describe("InlineSynopsisEditor — alwaysEditing mode", () => {
       });
     },
   );
+
+  it.each(["途中", "失敗した後"])(
+    "保存の%sに別の欄で打つと、書けなかった入力を、元の欄を出た後も持つ",
+    async (when) => {
+      const write = deferred<void>();
+      const failing = write.promise.then(() => {
+        throw new Error("disk");
+      });
+      failing.catch(() => {});
+      updateSynopsis.mockReturnValueOnce(failing);
+      render(
+        <>
+          <InlineSynopsisEditor nodeId="s1" synopsis="Original" />
+          <InlineSynopsisEditor nodeId="s1" synopsis="Original" alwaysEditing />
+        </>,
+      );
+      fireEvent.click(screen.getByText("Original"));
+      const [first, second] = screen.getAllByRole("textbox");
+      fireEvent.change(first, { target: { value: "First" } });
+      await act(async () => fireEvent.blur(first));
+      if (when === "失敗した後") await act(async () => write.resolve());
+      fireEvent.change(second, { target: { value: "Second" } });
+      await act(async () => write.resolve());
+      await act(async () => {
+        await flushPendingSynopsisSavesForNode("s1");
+      });
+      if (when === "失敗した後")
+        await act(async () => fireEvent.keyDown(first, { key: "Enter" }));
+      expect(screen.getAllByRole("textbox")).toHaveLength(1);
+      expect(updateSynopsis.mock.calls).toEqual([
+        ["s1", "First"],
+        ["s1", "Second"],
+      ]);
+      expect(collectQuiescenceProviderRecovery()).toMatchObject([
+        { value: "First" },
+      ]);
+      // 開き直して、何も打たずに取り消しても持ち続ける。
+      fireEvent.click(screen.getByText("Original"));
+      fireEvent.keyDown(screen.getAllByRole("textbox")[0], { key: "Escape" });
+      expect(collectQuiescenceProviderRecovery()).toMatchObject([
+        { value: "First" },
+      ]);
+    },
+  );
+
+  it.each(["Original", ""])(
+    "閉じた後の再試行は、欄を開いた時の値 %j と比べる",
+    async (opened) => {
+      updateSynopsis.mockRejectedValueOnce(new Error("disk"));
+      const at = (synopsis: string) => (
+        <InlineSynopsisEditor nodeId="s1" synopsis={synopsis} />
+      );
+      const view = render(at(opened));
+      fireEvent.click(screen.getByText(opened || "No synopsis"));
+      view.rerender(at("Changed"));
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "Typed" },
+      });
+      await act(async () => fireEvent.blur(screen.getByRole("textbox")));
+      view.unmount();
+      await act(async () => {});
+      expect(updateSynopsis.mock.calls).toEqual([
+        ["s1", "Typed"],
+        ["s1", "Typed", { expected: opened }],
+      ]);
+    },
+  );
+
+  it("保存の途中の入力を見せた欄に入って出た後も、後から変わった値を見せる", async () => {
+    const write = deferred<void>();
+    updateSynopsis.mockReturnValueOnce(write.promise);
+    const at = (synopsis: string) => (
+      <InlineSynopsisEditor nodeId="s1" synopsis={synopsis} alwaysEditing />
+    );
+    const first = render(at("Original"));
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "Typed" },
+    });
+    first.unmount();
+    const next = render(at("Original"));
+    expect(screen.getByRole("textbox")).toHaveValue("Typed");
+    fireEvent.blur(screen.getByRole("textbox"));
+    await act(async () => write.resolve());
+    next.rerender(at("Typed"));
+    next.rerender(at("Changed"));
+    expect(screen.getByRole("textbox")).toHaveValue("Changed");
+    expect(updateSynopsis.mock.calls).toEqual([["s1", "Typed"]]);
+  });
 
   it("前の場面の保存の終わりは、替わった場面で打った入力を取り消さない", async () => {
     const write = deferred<void>();

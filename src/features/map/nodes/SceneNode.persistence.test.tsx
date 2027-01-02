@@ -193,11 +193,14 @@ describe("SceneNode synopsis persistence", () => {
       fireEvent.doubleClick(await screen.findByText("Original synopsis"));
       return screen.findByPlaceholderText("このシーンで何が起きる？");
     };
+    const failed = vi.fn();
     beforeEach(async () => {
-      const view = renderScene(vi.fn().mockRejectedValue(new Error("disk")));
+      failed.mockReset().mockRejectedValue(new Error("disk"));
+      const view = renderScene(failed);
       fireEvent.change(await edit(), { target: { value: "Unsaved synopsis" } });
       view.unmount();
       await expect(flushPendingSynopsisSaves()).rejects.toThrow("disk");
+      failed.mockClear();
     });
 
     it("次に開いた欄に見せ、何もせずに閉じれば書かずに持つ", async () => {
@@ -206,7 +209,16 @@ describe("SceneNode synopsis persistence", () => {
       expect(await edit()).toHaveValue("Unsaved synopsis");
       view.unmount();
       expect(save).not.toHaveBeenCalled();
+      expect(failed).not.toHaveBeenCalled();
       expect(hasPendingSynopsisSaveForNode("scene-1")).toBe(true);
+    });
+
+    it("見せた文を変えて Escape を押しても、次に開いた欄に見せる", async () => {
+      renderScene(vi.fn().mockResolvedValue(undefined));
+      const field = await edit();
+      fireEvent.change(field, { target: { value: "Next synopsis" } });
+      fireEvent.keyDown(field, { key: "Escape" });
+      expect(await edit()).toHaveValue("Unsaved synopsis");
     });
 
     it.each(["打つ", "入って出る"])(
@@ -218,7 +230,9 @@ describe("SceneNode synopsis persistence", () => {
         const value = how === "打つ" ? "Next synopsis" : "Unsaved synopsis";
         if (how === "打つ") fireEvent.change(field, { target: { value } });
         await act(async () => fireEvent.blur(field));
-        expect(save.mock.calls).toEqual([[value]]);
+        expect(save.mock.calls).toEqual([
+          how === "打つ" ? [value] : [value, { expected: "Original synopsis" }],
+        ]);
         expect(hasPendingSynopsisSaveForNode("scene-1")).toBe(false);
         await expect(flushPendingSynopsisSaves()).resolves.toBeUndefined();
       },
