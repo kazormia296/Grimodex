@@ -149,8 +149,8 @@ export function formatAgentLoopToolResult(
       Math.floor((content.length * tokenCap) / contentTokens),
     );
     content = `${content.slice(0, keepChars)}...[truncated: 元 ${contentTokens} tokens]`;
-    // 会話に積むのは切った文なので、予算にもその分だけを数える。
-    tokensUsed = Math.min(tokensUsed, countTokens(content));
+    // 会話に積むのは切った文なので、予算にもその分だけを数える。失敗した道具は数え方を変えない。
+    if (!error) tokensUsed = Math.min(tokensUsed, countTokens(content));
   }
   return {
     kind: "tool_result",

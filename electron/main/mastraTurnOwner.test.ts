@@ -13259,6 +13259,7 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
     port: SessionPlanProposalPort | undefined,
     observed: { error?: unknown },
     extra: Partial<Parameters<typeof harness>[0]> = {},
+    options: { reportFailureToOwner?: boolean } = {},
   ) {
     const name = "propose_scene_body";
     const args = { sceneId: "scene-1", text: "Proposal", mode: "append" };
@@ -13308,6 +13309,15 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
           });
         } catch (error) {
           observed.error = error;
+          // The adapter reports a failed tool to the owner with 0 tokens, then throws.
+          if (options.reportFailureToOwner) {
+            input.onToolResult?.({
+              toolCallId: tool.id,
+              toolName: name,
+              tokens: 0,
+              summary: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
         await sendPreparedRequest(input, auditRequestFor(input), 1);
       },
@@ -13621,6 +13631,39 @@ describe("the session-plan link of a proposal (D9a, D50, D51)", () => {
       "MASTRA_AGENT_WRITE_RESULT_INVALID",
     );
     expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("counts the renderer's result when the write then fails its checks, not zero (D47, budget)", async () => {
+    const link = vi.fn(async () => ({ taskId: "task-1" }));
+    const settle = vi.fn(async () => undefined);
+    const observed: { error?: unknown } = {};
+    const { h, context, started } = await startProposalTurn(
+      { stagingIdOf: agentAuthorityStagingIdFor, link, settle },
+      observed,
+      {},
+      { reportFailureToOwner: true },
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await h.owner.answer(
+      context,
+      resultFor(question, {
+        stagingId: "stage-other",
+        sceneId: "scene-1",
+        status: "proposed",
+      }),
+    );
+    const settled = await started;
+    expect((observed.error as Error).message).toBe(
+      "MASTRA_AGENT_WRITE_RESULT_INVALID",
+    );
+    expect(settled).toMatchObject({
+      status: "completed",
+      loopResult: {
+        toolCallRecords: [{ name: "propose_scene_body", tokensUsed: 1 }],
+      },
+    });
   });
 
   it("refuses before the question when the proposal has no main-issued staging id (D47)", async () => {

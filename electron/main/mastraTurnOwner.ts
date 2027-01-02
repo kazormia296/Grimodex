@@ -4306,7 +4306,11 @@ export function createMastraTurnOwner(
           const writeResult = writeToolResults.get(key);
           writeToolResults.delete(key);
           // adapter は、失敗した道具を 0 で、切った結果を切った後の数で知らせる。
-          const tokensUsed = uiResult?.error ? uiResult.tokensUsed : tokens;
+          // 画面の結果があって 0 で来た時（画面は成功し、後の検査で投げた書込み）は、画面の数を使う。
+          const tokensUsed =
+            uiResult && (uiResult.error || tokens === 0)
+              ? uiResult.tokensUsed
+              : tokens;
           loopState = recordToolResultTokens(loopState, tokensUsed);
           const recordIndex = toolCallRecordIndexes.get(key);
           if (recordIndex !== undefined) {
