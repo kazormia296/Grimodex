@@ -251,10 +251,15 @@ impl<H: DispatchHost> Entry<H> {
                     response,
                 } => {
                     let key = results::credential(api_key);
-                    let private = |s: &str| {
-                        run.contains_private(owner, s) || key.is_some_and(|k| s.contains(k))
-                    };
-                    if private(&raw_response) || any_string(&response, &private) {
+                    // owner・token・version は前と同じ範囲（生本文と応答の JSON 全体。object の key を含む）で見る。
+                    // 鍵は 16 文字以上の時だけ、生本文と応答の文字列の値で見る。
+                    let owner_private = |s: &str| run.contains_private(owner, s);
+                    let key_private = |s: &str| key.is_some_and(|k| s.contains(k));
+                    if owner_private(&raw_response)
+                        || key_private(&raw_response)
+                        || owner_private(&response.to_string())
+                        || any_string(&response, &key_private)
+                    {
                         (
                             Err(run.diagnostic(owner, InvalidResult.message())),
                             Value::Null,
