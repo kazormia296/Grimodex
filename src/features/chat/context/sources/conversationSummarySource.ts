@@ -3,7 +3,7 @@ import type { ChatMessage, ChatSummary } from "../../chatTypes";
 import {
   repliesMissingFromSummaries,
   splitStaleSummaries,
-  summariesToSend,
+  summariesToSendBesideRows,
   summaryMarkerId,
 } from "../../conversationHistory";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
@@ -81,7 +81,7 @@ export async function collectConversationSummary(
   const sentRowIds = new Set(request.messages.map(({ id }) => id));
   const hasMarker = ({ id }: ChatSummary) =>
     sentRowIds.has(summaryMarkerId(id));
-  const listed = summariesToSend(kept);
+  const listed = summariesToSendBesideRows(kept, request.messages);
   // `messages` にある印の行は、送る物だけを選んだ後の列なので、全部が履歴として送られる。
   const missing = repliesMissingFromSummaries(kept, [
     ...listed,

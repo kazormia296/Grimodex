@@ -64,7 +64,7 @@ describe("SceneMetaPanel (B-10)", () => {
     expect(header.getAttribute("data-scene-id")).toBe("scene-1");
   });
 
-  it("renders BeatsHeader with correct sceneId", () => {
+  it("renders BeatsHeader with correct sceneId", async () => {
     render(
       <SceneMetaPanel
         sceneId="scene-1"
@@ -72,7 +72,7 @@ describe("SceneMetaPanel (B-10)", () => {
         setMentionPopup={() => {}}
       />,
     );
-    const header = screen.getByTestId("beats-header");
+    const header = await screen.findByTestId("beats-header");
     expect(header.getAttribute("data-scene-id")).toBe("scene-1");
   });
 });

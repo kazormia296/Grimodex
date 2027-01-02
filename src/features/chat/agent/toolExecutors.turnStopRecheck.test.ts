@@ -1,5 +1,13 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import i18next from "@/lib/i18n";
+import {
+  en,
+  ja,
+  refusals,
+  otherFailures,
+} from "@/../electron/test-fixtures/fieldAuthorityRefusal";
+import { AGENT_RUN_FIXED_TEXT_LOCALES } from "@/../electron/shared/agentRunFixedTextLocales";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { enqueueIpc } from "@/lib/ipcQueue";
 import { agentApplyTreePlan } from "@/features/agent-writes/tree";
@@ -37,7 +45,9 @@ vi.mock("../contextBuilder", () => ({
   ensureTokenizer: async () => {},
 }));
 vi.mock("i18next", () => ({ default: { t: (key: string) => key } }));
-vi.mock("@/lib/i18n", () => ({ default: { t: (key: string) => key } }));
+vi.mock("@/lib/i18n", () => ({
+  default: { language: "ja", t: (key: string) => key },
+}));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: () => false,
 }));
@@ -486,6 +496,35 @@ it.each([...nullInputCases, ...emptyIdCases])(
         "effective",
       ) === canonicalAgentToolInputDigest(tool, input, true),
     ).toBe(legacy === null);
+  },
+);
+
+for (const [name, refusal] of Object.entries(refusals)) {
+  it.each([
+    ["ja", refusal, ja],
+    ["en", refusal, en],
+    ...otherFailures.map((message) => ["ja", message, message]),
+  ])(
+    `${name}: 行だけを訳し AI の文を保つ %s %s`,
+    async (language, error, summary) => {
+      i18next.language = language;
+      m.invoke.mockRejectedValueOnce(new Error(error));
+      expect(await run(name)).toMatchObject({ summary, error });
+      expect(m.invoke.mock.calls[0]?.[0]).toBe(fixtures[name][0]);
+    },
+  );
+}
+
+it.each(["ja", "en"] as const)(
+  "delete_event: 行も AI も削除の固定文 %s",
+  async (language) => {
+    i18next.language = language;
+    m.invoke.mockRejectedValueOnce(new Error(refusals.update_event));
+    const text = AGENT_RUN_FIXED_TEXT_LOCALES[language].executionFailed;
+    expect(await run("delete_event")).toMatchObject({
+      summary: text,
+      error: text,
+    });
   },
 );
 

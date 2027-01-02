@@ -311,7 +311,19 @@ export function stopLiveReaderComments(): void {
 }
 
 function editorText(editor: Editor, doc = editor.state.doc): string {
-  return doc.textBetween(0, doc.content.size, "\n");
+  const blocks: string[] = [];
+  doc.descendants((node) => {
+    if (node.type.name === "sceneBeat") return false;
+    if (node.isTextblock) {
+      blocks.push(node.textBetween(0, node.content.size, "\n"));
+      return false;
+    }
+    if (node.isBlock && node.isLeaf) {
+      const text = node.type.spec.leafText?.(node);
+      if (text) blocks.push(text);
+    }
+  });
+  return blocks.join("\n");
 }
 
 /** Attach the live reader listener after the feature has been enabled. */
@@ -407,6 +419,7 @@ export function attachLiveReaderComments({
     const { text: addedText, next } = takeLiveReaderInsertion(accumulator);
     accumulator = next;
     const sourceText = editorText(editor);
+    if (!sourceText.trim()) return;
     const capturedRevision = sourceRevision;
     const override = resolveLiveReaderModelOverride(
       useSettingsStore.getState(),

@@ -231,9 +231,19 @@ export async function runCategoryCheck(
   if (!runScope) return;
   try {
     switch (cat) {
-      case "typo":
-        reportOutcome(await runTypoCheck(runScope));
+      case "typo": {
+        const projectId = useTreeStore.getState().projectId;
+        const result = await runTypoCheck(runScope);
+        if (
+          "emptyScene" in result &&
+          result.emptyScene &&
+          projectId === useTreeStore.getState().projectId
+        ) {
+          toast.info(i18next.t("kouetsu.emptySceneNotSent"));
+        }
+        reportOutcome(result);
         return;
+      }
       case "consistency": {
         const { codex, intra } = await runConsistencyCheck(runScope);
         // 片側成功なら成功側の指摘は保存されている。失敗側のみ報告する。

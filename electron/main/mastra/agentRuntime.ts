@@ -20,6 +20,7 @@ import { MastraCompositeStore } from "@mastra/core/storage";
 import { Memory } from "@mastra/memory";
 import type { ModelMessage } from "ai";
 import type { BackgroundMemoryRole } from "../../shared/mastraBackgroundConsent.js";
+import { RESEARCH_SUBAGENT_TOOL } from "../../shared/researchToolDefinitions.js";
 import type { MastraRefusedApprovalArgs } from "../agentApprovalProtectedTools.js";
 
 import {
@@ -109,6 +110,7 @@ export const MASTRA_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
   "get_app_help",
   ...(CHAT_FIGURES_OPEN ? [SHOW_FIGURE] : []),
   ...(CHAT_PAGES_OPEN ? [SHOW_PAGE] : []),
+  RESEARCH_SUBAGENT_TOOL,
   // 手順の読み（main 専用。manifest と legacy の定義には入らない。DR-RB-4）。
   SESSION_PLAN_READ_TOOL_NAME,
   // 手順の書込み（D45）。owner の振り分けは、門と一緒に入る。
