@@ -1,5 +1,6 @@
 import { Schema } from "@tiptap/pm/model";
 import { toast } from "sonner";
+import { sceneHtml } from "@/lib/__fixtures__/sceneBodies";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   reloadForeshadowsAfterCommit,
@@ -103,7 +104,7 @@ vi.mock("./api", () => ({
   reinsertOrphanSetup: vi.fn(),
   proposePastSetups: vi.fn(),
   auditChapter: vi.fn(),
-  readAiVisibleForeshadowIds: vi.fn().mockResolvedValue(new Set()),
+  readAiVisibleForeshadowIds: vi.fn().mockResolvedValue(new Set(["f-1"])),
   detectRelatedCodex: vi.fn(),
 }));
 
@@ -1662,6 +1663,19 @@ describe("foreshadowStore", () => {
       mockDetectRelatedCodex.mockResolvedValue([]);
       mockAuditChapter.mockResolvedValue([]);
       mockSaveScene.mockResolvedValue(undefined);
+    });
+
+    it("HTML の言及を除いた本文で伏線を監査する", async () => {
+      mockUseSceneStore.getState.mockReturnValue({
+        nodes: [makeChapterScene("s-1", "a0")],
+      } as never);
+      mockLoadSceneContents.mockResolvedValueOnce(
+        new Map([["s-1", sceneHtml]]),
+      );
+      await useForeshadowStore.getState().auditChapter("ch-1");
+      expect(mockAuditChapter.mock.calls[0][0].scenes[0].bodyText).toBe(
+        "前後\n",
+      );
     });
 
     it("実行前に active scene の保存を flush し、検出 relatedCodex を渡す", async () => {

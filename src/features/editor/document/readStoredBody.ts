@@ -12,7 +12,7 @@
 import { createDocument, getSchema, type JSONContent } from "@tiptap/core";
 import type { Schema } from "@tiptap/pm/model";
 import { getEditorExtensions } from "@/features/editor/extensions";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { tiptapContentFromDb } from "@/lib/tiptapContent";
 import type { EditorDocumentIdentity } from "./types";
 
 /** schema の最上位に来る node の開きタグ。node を足したら試験が不足を知らせる。 */

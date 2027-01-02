@@ -2054,6 +2054,63 @@ it("閉じた入口では記憶と記録器を呼ばない", async () => {
   expect(f.send).not.toHaveBeenCalled();
 });
 
+it("同じ応答で出来事を書いた後の読みは、書いた出来事を返す", async () => {
+  const f = await fixture();
+  const title = "書いた後に読める出来事";
+  const create = (id: string, kind: string) => ({
+    type: "tool_use",
+    id,
+    name: "create_event",
+    // null と、無しの指定の空文字は、省略と同じに扱う。
+    input: {
+      title,
+      startTime: 1,
+      startGranularity: null,
+      endGranularity: null,
+      precision: null,
+      revealSceneId: "",
+      kind,
+    },
+  });
+  const read = (id: string) => ({
+    type: "tool_use",
+    id,
+    name: "list_events",
+    input: {},
+  });
+  f.send.mockResolvedValueOnce(
+    JSON.stringify({
+      blocks: [
+        read("before"),
+        create("refused", "party"),
+        create("write", "birth"),
+        read("after"),
+      ],
+      stopReason: "tool_use",
+    }),
+  );
+  const request = {
+    ...f.request,
+    tools: ["list_events", "create_event"] as const,
+    loop: { ...f.request.loop, contextWindow: 500_000 },
+  };
+  const result = await f.generate(request);
+  expect(result).toMatchObject({ status: "completed" });
+  const [before, refused, write, after] =
+    f.send.mock.calls[1]![0].messages.filter(
+      ({ role }) => role === "tool_result",
+    );
+  expect(refused).toMatchObject({
+    toolUseId: "refused",
+    isError: true,
+    content: "Error: kind must be one of: generic, birth, death",
+  });
+  expect(write).toMatchObject({ toolUseId: "write", isError: false });
+  expect(before!.content).not.toContain(title);
+  expect(after!.content).toContain(title);
+  await f.finish(request, f.context, "completed", result);
+});
+
 it("引数が object でない読みは実行せず、記憶つきの回と記録を最後まで続ける", async () => {
   const f = await fixture();
   const name = "list_events";
@@ -2299,7 +2356,11 @@ it.each([
 
 it.each([
   ["create_snippet", "snippets", { title: "断片", content: "内容" }],
-  ["create_codex_entry", "codex_entries", { name: "項目", type: "character" }],
+  [
+    "create_codex_entry",
+    "codex_entries",
+    { name: "項目", type: "character", parentId: "" },
+  ],
 ] as const)(
   "%s：記憶つきの回でも、置いた行を出典にして作り、返答の本文は 1 つの行だけに入る",
   async (name, table, input) => {

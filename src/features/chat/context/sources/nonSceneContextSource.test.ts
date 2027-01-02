@@ -292,6 +292,24 @@ describe("collectNonSceneContext", () => {
       const withMarker = await collect(["summary-2"]);
       expect(withMarker.promptInput.conversationSummary).toBeUndefined();
 
+      // 途中で切れた要約が 3 つ続くと、1 つ目の元の返答の数を記録する。送る文は変えない。
+      const cut = await collect([], async () =>
+        [1, 2, 3].map((generation) => ({
+          ...summaries[0]!,
+          id: `cut-${generation}`,
+          summary: `<!-- gen=${generation} source_msg_count=1 last_msg_id=a generated_at=b cut=1 -->\n\n${generation} 番目の要約`,
+          sourceMessageIds: [`source-${generation}`],
+          generation,
+        })),
+      );
+      const { prompt, contextPlan } = buildSystemPrompt(cut.promptInput);
+      expect(contextPlan?.decisions).toContainEqual(
+        expect.objectContaining({ reason: "missing-from-summary", count: 1 }),
+      );
+      expect(prompt).toBe(
+        buildSystemPrompt({ ...cut.promptInput, contextDecisions: [] }).prompt,
+      );
+
       const unavailable = await collect([], async () => {
         throw new Error("summaries unavailable");
       });

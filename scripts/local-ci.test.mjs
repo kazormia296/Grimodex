@@ -4401,7 +4401,7 @@ test("Full task plan preserves obligations across Cargo-native Rust shards", asy
     "--manifest-path",
     "electron/native/grimodex-node/Cargo.toml",
     "--features",
-    "licensing,legacy-keyring-migration",
+    "legacy-keyring-migration",
   ]);
   assert.equal(nativeTestsTask.command.cwd, ".");
   assert.deepEqual(nativeTestsTask.after, ["bootstrap.install"]);

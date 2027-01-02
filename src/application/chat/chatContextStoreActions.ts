@@ -10,7 +10,7 @@ import {
 } from "./chatContextPreparation";
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import { unavailablePromptPreview, type ChatState } from "./chatStoreTypes";
-import { hasSummarizedRows, readUsableSummaries } from "./chatSummaryRestore";
+import { hasSummarizedRows, readSentSummaries } from "./chatSummaryRestore";
 import {
   resolveCurrentChatTurnPolicy,
   resolveCurrentTurnWebSearchConfig,
@@ -22,7 +22,7 @@ import {
 } from "./chatTurnPayload";
 import { loadAgentToolsSnapshot } from "@/features/chat/agent/toolCatalog";
 import * as chatApi from "@/features/chat/chatApi";
-import type { ChatMessage } from "@/features/chat/chatTypes";
+import type { ChatMessage, ChatSummary } from "@/features/chat/chatTypes";
 import {
   trackRecallForPromote,
   type RecallPromoteState,
@@ -166,17 +166,18 @@ export function createChatContextStoreActions(
         agentMode,
         ragEnabled,
       });
-      // 送信と同じく、捨てた要約の元の行を並べる。要約を読めない時は今の一覧のまま組む。
+      let conversationSummaries: readonly ChatSummary[] | undefined;
+      // 送信と同じく、送る要約に入っていない行を原文に戻す。
       if (
         activeSessionId &&
         !routePolicy.publicWebSearchPath &&
         hasSummarizedRows(messages)
       ) {
-        const usable = await readUsableSummaries(
+        const sent = await readSentSummaries(
           chatApi,
           activeSessionId,
           messages,
-        ).catch(() => null);
+        );
         const current = get();
         const shown = new Map(current.messages.map((row) => [row.id, row]));
         if (
@@ -191,7 +192,8 @@ export function createChatContextStoreActions(
           throw new Error("chat conversation changed while copying");
         // 待つ間に削除した行は外し、待つ間に送った行は足さない。
         messages = messages.flatMap(({ id }) => shown.get(id) ?? []);
-        messages = usable?.restore(messages) ?? messages;
+        messages = sent.restore(messages);
+        conversationSummaries = sent.summaries;
       }
       const history = historyToSend(messages);
       const outgoing: ChatMessage = {
@@ -208,6 +210,7 @@ export function createChatContextStoreActions(
         const prepared = await get().refreshContextLayers({
           purpose: "copy",
           conversationMessages: copyMessages,
+          conversationSummaries,
           outgoingUserMessage: userInput,
           commandInstruction: options?.commandInstruction,
           mentionedSceneIds: options?.mentionedSceneIds,
@@ -410,6 +413,7 @@ export function createChatContextStoreActions(
             inputOverheadTokens,
           }),
           messages: publicWebSearchPath ? [] : privateMessages,
+          conversationSummaries: opts?.conversationSummaries,
           outgoingUserMessage: opts?.outgoingUserMessage ?? "",
           commandInstruction: opts?.commandInstruction,
           mentionedSceneIds: opts?.mentionedSceneIds ?? [],

@@ -242,6 +242,26 @@ fn has_mention_mark(fragment: &str) -> bool {
         })
 }
 
+/// 読める span の開始タグに言及の印があるか。言及として扱えない書き方も含む。
+pub(crate) fn has_mention_span(html: &str) -> bool {
+    let mut i = 0;
+    while let Some(n) = html[i..].find('<') {
+        let at = i + n;
+        i = at + 1;
+        if !opens_span(&html[at..]) {
+            continue;
+        }
+        if let Some(tag) = read_tag(html, at) {
+            if has_mention_mark(&html[at..=tag.end]) {
+                return true;
+            }
+            // 属性の中も調べ終えたので、同じ範囲を読み直さない。
+            i = tag.end + 1;
+        }
+    }
+    false
+}
+
 /// 引用符の外か中かを追う。引用符は `=` の後ろだけで開く。
 #[derive(Default)]
 struct Quote {

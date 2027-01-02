@@ -654,17 +654,24 @@ type ProposeResponse = {
 
 Phase 2 で実装した手動トリガの強度評価。setup テキストを 3 種の読者ペルソナ視点から評価し、伏線としての気づかれやすさを判定する。
 
-**設計上の制約**: payoff 本文は**渡さない**。理由：読者は payoff を読んでいない段階で setup を読む。payoff 本文を AI に渡すと「伏線として回収される」という知識を持った評価になり、naive reader simulation として不正確になる。
+**設計上の制約**: 初読時の気づきやすさを測るため、回収先の本文を別途取得して評価に加えない。
 
 **入力**
 
 ```ts
 type EvaluateStrengthRequest = {
   setupId: string;
-  setupExcerpt: string;        // setup テキスト前後 500 字
+  sceneId: string;             // Setup のある場面またはノート
+  content: string;             // 送る範囲を切り出すための保存済み ProseMirror JSON
   foreshadowIntent: string;    // foreshadow.intent（評価の参照軸）
 };
 ```
+
+- 「AI評価」「Setup を提案」は、`readAiVisibleForeshadowIds` で見えない伏線の意図も本文も送らない。除外ノートにしか Setup がない場合は理由を知らせる。見える場面にも Setup がある場合や、まだ Setup がない場合は提案できる。
+- 「AI評価」はさらに、対象の Setup が除外ノートにあれば `blockHiddenNote` で止める。「手動のみ」はボタンから評価できる。孤立した Setup はボタンを無効にする。判定・本文の読み取りの失敗、作品や作業場の切り替え、除外設定の保存中は送らない。章監査と同じく、依頼文の準備後と IPC 送出直前にも送信可否を確認する。
+- 対象の編集内容を `saveScene` で保存してから、保存済みの本文で `setupId` が一致する `foreshadowSetup` の印を探す。`fromPos`・`toPos` は使わない。印が見つからない時と、印がビートの中だけにある時は送信せず、評価失敗を知らせる。
+- `setupExcerpt` に入れるのは、同じ場面・ノートの最初の印の前の最大 500 字、印の付いた全文、最後の印の後の最大 500 字。後の文には、同じ場面・ノートの続きの本文がそのまま入る。本文中のビートは印の中でも外し、字数にも数えない。ビートから生成した本文は残す。離れた印の間に文があれば `…` だけの行に置き換え、空の段落や改行だけなら入れない。本文はチャットと同じ `prosemirrorToSceneText` で変換し、変換後に Unicode コードポイントで数える。本文と意図の言及には対象の場面で見せられる現在の名前だけを使い、判定に失敗したらどの名前も入れない。
+- 依頼文の言語に合わせ、各部分の前に `<<<前の文>>>`・`<<<Setup の文>>>`・`<<<後の文>>>`（英語は `Text before`・`Setup text`・`Text after`）を置く。前後が空ならその見出しも省く。本文中の `<`・`>` の連続よりも長くなるよう、全見出しの左右の記号数を同じだけ増やす。
 
 **プロンプト設計（3ペルソナ）**
 
@@ -744,7 +751,7 @@ interface ChapterAuditRequest {
   scenes: Array<{
     sceneId: string;
     title: string;
-    bodyText: string;  // フル本文（prosemirrorToText で平文変換済み）
+    bodyText: string;  // ビートを除いたフル本文（prosemirrorToSceneText で平文変換済み）
     orderIndex: number;
   }>;
   existingForeshadows: Array<{ id: string; title: string; intent: string | null }>;  // 除外リスト
@@ -753,6 +760,8 @@ interface ChapterAuditRequest {
 ```
 
 空シーン（bodyText 空文字）は送信前に除外。章全体が空の場合は即時 `[]` を返す。
+
+`withoutSceneBeats` で本文中のビートを外してから平文にするので、ビートしかないシーンも空シーンと同じに扱う。ビートから生成した本文は残す。関連 Codex の照合も、ビートを除いた本文で行う。既存伏線の除外リストは設置の登録から作るため、Setup がビートの中だけにある伏線も残る。
 
 **出力**
 
@@ -1189,7 +1198,7 @@ Phase 1 デフォルトは執筆モード。
   - 二重送信防止: `proposingForForeshadowIds: Set<string>` を store に追加（`evaluatingSetupIds` パターン踏襲）
 
 - **B. AI 監査パス（`auditChapter`）**
-  - 章配下の全シーン本文を AI に渡し、登録漏れ伏線候補を JSON で取得
+  - 章配下の全シーンの、ビートを除いた本文を AI に渡し、登録漏れ伏線候補を JSON で取得
   - 入力: `ChapterAuditRequest`（chapterId / scenes / existingForeshadows / relatedCodex）
   - 出力: `AuditCandidate[]`（suggestedTitle / suggestedIntent / evidenceSceneId / evidenceExcerpt / rationale / confidence）
   - 空シーン（bodyText 空文字）は事前除外
