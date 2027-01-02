@@ -1736,6 +1736,41 @@ describe("Mastra の道具だけの返答の保存", () => {
       ]);
     });
 
+    it("通常の会話を Main へ渡す開始要求は、system を一つだけ持つ", async () => {
+      mastraMocks.agentOffOpen = true;
+      onTestFinished(() => {
+        mastraMocks.agentOffOpen = false;
+      });
+      // 参照の行（system）が履歴に残っている会話。
+      const reference = {
+        ...admission.userMessage,
+        id: "reference-1",
+        sessionId: session.id,
+        role: "system" as const,
+        content: "参照の行",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+      useChatStore.setState({
+        agentMode: false,
+        activeSessionId: session.id,
+        messages: [reference],
+      });
+      respond({ finalText: "回答", toolCallRecords: [] });
+      await chat().sendMessage("質問");
+      expect(mastraMocks.start).toHaveBeenCalledOnce();
+      const [request] = mastraMocks.start.mock.calls[0]!;
+      expect(
+        request.messages.filter(
+          ({ role }: { role: string }) => role === "system",
+        ),
+      ).toHaveLength(1);
+      expect(request.messages[0]).toMatchObject({
+        role: "system",
+        content: "参照の行",
+      });
+      expect(request.loop.fallbackSystem).toBe("参照の行");
+    });
+
     it("busy から従来経路に移った回の実行中は別の会話を開始せず、終了後は送信できる", async () => {
       const writing = gate();
       const run = vi.mocked(legacy.runAgentLoop).getMockImplementation()!;

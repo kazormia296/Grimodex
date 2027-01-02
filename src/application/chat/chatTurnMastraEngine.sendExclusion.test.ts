@@ -158,7 +158,10 @@ function excludeNext(ids: Partial<Record<"codex" | "notes", string>>) {
   });
 }
 
-function run(overrides: Partial<MastraTurnExecutionContext> = {}) {
+function run(
+  overrides: Partial<MastraTurnExecutionContext> = {},
+  provider: "openai" | "anthropic" = "openai",
+) {
   const context = {
     chatSessionId: "session",
     projectId: "project",
@@ -207,14 +210,14 @@ function run(overrides: Partial<MastraTurnExecutionContext> = {}) {
   const attempt = createMastraTurnAttempt(
     {
       turnId: "turn",
-      provider: "openai",
+      provider,
       chatSessionId: "session",
       projectId: "project",
       projectLoaded: true,
       activeSceneId: "scene",
       tools: [],
       userMessage: { metadata: null } as never,
-      toolProtocol: "openai",
+      toolProtocol: provider === "anthropic" ? "native" : "openai",
       publicWebSearch: false,
       cancelBeforeTransport: () => false,
     },
@@ -292,6 +295,67 @@ it("cache の欄を使わない回は、組み直しても空のままにする"
       }),
     },
   });
+});
+
+const anthropicRoute = {
+  provider: "anthropic",
+  model: "model",
+  outputBudget: {},
+  thinking: {},
+  toolProtocol: "native",
+} as never;
+const anthropicMessages = [
+  { role: "system", content: "土台" },
+  { role: "system", content: "前の会話の参照" },
+  { role: "assistant", content: "前の返事" },
+  { role: "user", content: "続きを考えて" },
+] as never;
+
+it("区画のある Anthropic で除外が無い回は、前の会話の行を区画の後ろの塊で送る", async () => {
+  await run(
+    {
+      route: anthropicRoute,
+      messages: anthropicMessages,
+      fallbackSystem: "土台",
+    },
+    "anthropic",
+  ).outcome;
+  expect(sent()).toHaveLength(1);
+  expect(sent()[0]).toMatchObject({
+    messages: [
+      { role: "system", content: "土台\n前の会話の参照" },
+      { role: "assistant", content: "前の返事" },
+      { role: "user", content: "続きを考えて" },
+    ],
+    systemCacheSegments: ["土台", "リノカ／控え"],
+    systemVolatileTail: "末尾：リノカ／控え\n前の会話の参照",
+    loop: { fallbackSystem: "土台\n前の会話の参照" },
+  });
+  expect(without).not.toHaveBeenCalled();
+});
+
+it("区画のある Anthropic で除外した回は、組み直した system の後ろに前の会話の行を送る", async () => {
+  excludeNext({ codex: "person" });
+  await expect(
+    run({ route: anthropicRoute, messages: anthropicMessages }, "anthropic")
+      .outcome,
+  ).resolves.toMatchObject({ kind: "completed" });
+  const system = without.mock.results[0]!.value;
+  expect(sent()).toHaveLength(1);
+  const [request] = sent();
+  expect(
+    request.messages.filter(({ role }: { role: string }) => role === "system"),
+  ).toHaveLength(1);
+  expect(request.messages[0]).toEqual({
+    role: "system",
+    content: `${system.prompt}\n前の会話の参照`,
+  });
+  expect(request.loop.fallbackSystem).toBe(request.messages[0].content);
+  expect(request).toMatchObject({
+    systemCacheSegments: system.cacheSegments,
+    systemVolatileTail: `${system.volatileTail}\n前の会話の参照`,
+  });
+  expect(JSON.stringify(request)).not.toMatch(/リノカ|控え/);
 });
 
 it("列で待つ間に除外が変われば、その要求を送らずに 1 回だけ組み直す", async () => {
