@@ -64,6 +64,8 @@ import {
   readBodyMentionFingerprint,
   recordBodyMentionScans,
 } from "@/features/codex/bodyMentionIndexState";
+import { scheduleMentionBackfill } from "@/features/codex/mentionBackfill";
+import { rescanMatcherGuard } from "@/features/codex/mentionRescanSource";
 import { upsertSceneBodyMentions } from "@/features/editor/beat/bodyMentionApi";
 import {
   getCurrentWorkspaceIdentity,
@@ -344,19 +346,49 @@ async function runBodyMentionScan(sceneId: string): Promise<void> {
       if (allEntries.length === 0 || !isBodyMentionScanAuthoritative(current)) {
         return;
       }
+      // 補いの走査は場面だけを見るので、ノートは前提を付けずに書く。
+      if (
+        useTreeStore
+          .getState()
+          .nodes?.find((node) => node.id === current.sceneId)?.nodeType ===
+        "note"
+      ) {
+        await upsertSceneBodyMentions(
+          current.sceneId,
+          current.docJsonStr,
+          allEntries,
+        );
+        return;
+      }
+      // 読んだ後に別の窓が本文か項目を書いていたら、その新しい行を古い結果で置き換えない。
+      const revision = {
+        version: current.sceneVersion,
+        updatedAt: current.sceneUpdatedAt,
+      };
+      const matcherGuard = rescanMatcherGuard(current.projectId, allEntries);
       await upsertSceneBodyMentions(
         current.sceneId,
         current.docJsonStr,
         allEntries,
+        undefined,
+        revision,
+        matcherGuard,
       );
       if (!isBodyMentionScanAuthoritative(current)) return;
-      await recordBodyMentionScans(current.projectId, fingerprint, [
-        {
-          sceneId: current.sceneId,
-          version: current.sceneVersion,
-          updatedAt: current.sceneUpdatedAt,
-        },
-      ]);
+      const recorded = await recordBodyMentionScans(
+        current.projectId,
+        fingerprint,
+        [{ sceneId: current.sceneId, ...revision }],
+        matcherGuard,
+      );
+      // 書かなかった分は、次の保存の走査が控えていなければ、補いの走査を 1 回予約する。
+      if (
+        !recorded &&
+        !pendingBodyMentionScans.has(current.sceneId) &&
+        isBodyMentionScanAuthoritative(current)
+      ) {
+        scheduleMentionBackfill(current.projectId);
+      }
     } catch (error) {
       if (
         !isIpcLifecycleCancellation(error) &&

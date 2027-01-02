@@ -646,6 +646,9 @@ describe("applyExternalContent — Codex body mention + chat refresh", () => {
   });
 
   it("schedules the project-wide authoritative body mention scanner", async () => {
+    mockUpdateNode.mockResolvedValueOnce({
+      updatedAt: "2026-05-24T12:00:02.000Z",
+    });
     await applyExternalContent(
       "scene-1",
       "root-1",
@@ -659,7 +662,7 @@ describe("applyExternalContent — Codex body mention + chat refresh", () => {
       sceneId: "scene-1",
       docJsonStr: expect.any(String),
       sceneVersion: 7,
-      sceneUpdatedAt: "2026-05-24T12:00:01.000Z",
+      sceneUpdatedAt: "2026-05-24T12:00:02.000Z",
     });
   });
 

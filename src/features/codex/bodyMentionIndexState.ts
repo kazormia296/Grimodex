@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, type SQL } from "drizzle-orm";
 import { db } from "@/db/client";
 import { projectSettings, treeNodes } from "@/db/schema";
 import { parseAliases, type CodexMatchTarget } from "./codexMatcher";
@@ -155,13 +155,16 @@ async function serializeStateUpdate(
  * Record successful scans against the exact scene revisions and the fingerprint
  * (`readBodyMentionFingerprint`) read before they started. Scenes with zero matches are represented here even though
  * scene_codex_mentions intentionally has no sentinel row for them.
+ * 行を書いた時の条件（rescanMatcherGuard）を渡すと、それが崩れた場面の印は書かない。
+ * 全部の印を書けたかを返す。
  */
 export async function recordBodyMentionScans(
   projectId: string,
   fingerprint: string,
   scans: readonly BodyMentionSceneRevision[],
-): Promise<void> {
-  if (scans.length === 0) return;
+  matcherGuard?: SQL,
+): Promise<boolean> {
+  if (scans.length === 0) return true;
   const ids = [...new Set(scans.map((scan) => scan.sceneId))];
   const currentRows = await db
     .select({
@@ -175,6 +178,7 @@ export async function recordBodyMentionScans(
         eq(treeNodes.projectId, projectId),
         eq(treeNodes.nodeType, "scene"),
         inArray(treeNodes.id, ids),
+        matcherGuard,
       ),
     );
   const currentById = new Map(currentRows.map((row) => [row.sceneId, row]));
@@ -184,7 +188,7 @@ export async function recordBodyMentionScans(
       current?.version === scan.version && current.updatedAt === scan.updatedAt
     );
   });
-  if (currentScans.length === 0) return;
+  if (currentScans.length === 0) return false;
 
   await serializeStateUpdate(projectId, async () => {
     const previous = await loadState(projectId);
@@ -200,6 +204,7 @@ export async function recordBodyMentionScans(
     }
     await saveState(projectId, state);
   });
+  return currentScans.length === scans.length;
 }
 
 /** 本文を読まず、現在の版と項目の組が印にそろっていない場面を返す。 */
