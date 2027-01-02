@@ -145,7 +145,10 @@ describe("product delete path (gate, dialog, store)", () => {
     ]);
     const deletion = useTreeStore.getState().deleteNode(SCENE.id);
 
-    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    // 混んだ機械では描画と役割の検索も遅いので、既定の上限より長く待つ。
+    expect(
+      await screen.findByRole("dialog", {}, { timeout: 10_000 }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/1 件あります/)).toBeInTheDocument();
     expect(document.querySelectorAll("[role='dialog']")).toHaveLength(1);
     expect(api.deleteNode).not.toHaveBeenCalled();
@@ -155,7 +158,7 @@ describe("product delete path (gate, dialog, store)", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(api.deleteNode).toHaveBeenCalledTimes(1);
     expect(vi.mocked(api.deleteNode).mock.calls[0]?.[0]).toBe(SCENE.id);
-  });
+  }, 60_000);
 
   it("deletes without a dialog when no event uses the scene", async () => {
     listEventsMock.mockResolvedValue([]);

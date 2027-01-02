@@ -240,12 +240,17 @@ it("空のまま Escape で閉じても、焦点が入った時の題を予約�
 
 it("保存に失敗した題が残っていても、空のまま Escape で閉じると元の題で置き換える", async () => {
   render(<EscapeHarness />);
-  const input = await screen.findByDisplayValue<HTMLInputElement>("元の題");
+  const input = await screen.findByDisplayValue<HTMLInputElement>(
+    "元の題",
+    {},
+    { timeout: 10_000 },
+  );
   input.focus();
   const user = userEvent.setup();
   updateProject.mockRejectedValueOnce(new Error("disk full"));
-  input.select();
-  await user.keyboard("新");
+  // userEvent の打鍵は非同期なので、混むと 300ms の debounce が flush より先に走って
+  // 失敗の指定を使う。ここは同期の入力にして、間を空けずに flush する。
+  fireEvent.change(input, { target: { value: "新" } });
   await act(async () => {
     await expect(flushProjectMetadataWrites()).rejects.toThrow("disk full");
   });
@@ -257,7 +262,7 @@ it("保存に失敗した題が残っていても、空のまま Escape で閉�
   await act(flushProjectMetadataWrites);
   expect(updateProject).toHaveBeenCalledTimes(2);
   expect(updateProject).toHaveBeenLastCalledWith("p1", { title: "元の題" });
-});
+}, 60_000);
 
 it("空でない題のまま Escape で閉じても、余計な予約を出さない", async () => {
   render(<EscapeHarness />);

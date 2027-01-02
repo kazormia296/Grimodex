@@ -112,9 +112,10 @@ describe("browser mock schema template", () => {
 
   // Each fresh module re-initialises the ASM.js SQLite and (re)builds a
   // template, which is slow when the whole suite runs in parallel.
+  // テンプレートが使えない経路は DDL を流し直すので、混んだ機械では 1 分を超える。
   describe(
     "on a fresh module (template state is per process)",
-    { timeout: 60_000 },
+    { timeout: 180_000 },
     () => {
       afterEach(() => {
         vi.doUnmock("sql.js/dist/sql-asm.js");

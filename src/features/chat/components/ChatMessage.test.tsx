@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 import { createInstance } from "i18next";
 import ja from "@/locales/ja.json";
 import en from "@/locales/en.json";
@@ -270,6 +270,12 @@ describe("ChatMessage — 関係図", () => {
     inverseLabel: null,
   };
 
+  // 図のカードは遅延の読込み。混んだ機械では 1 回目が待ちの上限を超えるので、
+  // 先に読んでおく。
+  beforeAll(async () => {
+    await import("../figure/ChatFigureCard");
+  }, 60_000);
+
   it("検査に通る記録だけを描き、注記と現在の項目を表示し、項目を開く", async () => {
     listRelations.mockResolvedValue([]);
     renderMsg({
@@ -282,7 +288,8 @@ describe("ChatMessage — 関係図", () => {
         ],
       }),
     });
-    const svg = await screen.findByRole("group");
+    // 混んだ機械では描画と役割の検索も遅いので、既定の上限より長く待つ。
+    const svg = await screen.findByRole("group", {}, { timeout: 10_000 });
     expect(screen.getAllByText("chat.userQuestion.aiGenerated")).toHaveLength(
       1,
     );
@@ -305,7 +312,7 @@ describe("ChatMessage — 関係図", () => {
     );
     expect(listRelations).toHaveBeenCalledTimes(1);
     expect(listRelations).toHaveBeenCalledWith("project");
-  });
+  }, 60_000);
 
   it("関係の変更を反映し、取得失敗時や古い応答では線と一覧を分類しない", async () => {
     listRelations.mockResolvedValueOnce([relation]);
@@ -360,14 +367,21 @@ describe("ChatMessage — 関係図", () => {
     try {
       listRelations.mockResolvedValue([]);
       render(<ChatMessage msg={msg} isStreaming={false} onInsert={vi.fn()} />);
-      expect(await screen.findByText(figure.note)).toBeInTheDocument();
+      // resetModules の後は 2 つのカードを読み直すので、長く待つ。
       expect(
-        await screen.findByRole("heading", { name: page.title }),
+        await screen.findByText(figure.note, {}, { timeout: 10_000 }),
+      ).toBeInTheDocument();
+      expect(
+        await screen.findByRole(
+          "heading",
+          { name: page.title },
+          { timeout: 10_000 },
+        ),
       ).toBeInTheDocument();
     } finally {
       vi.unstubAllGlobals();
     }
-  });
+  }, 60_000);
 });
 
 const LEAKED_CONTENT =

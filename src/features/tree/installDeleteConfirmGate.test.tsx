@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const listEventsMock = vi.fn();
 vi.mock("@/features/chronicle/api", () => ({
@@ -10,6 +10,12 @@ vi.mock("@/features/chronicle/api", () => ({
 import { installDeleteConfirmGate } from "./installDeleteConfirmGate";
 import { requestDeleteConfirm } from "./deleteConfirmGate";
 import { useTreeStore } from "./treeStore";
+
+// 確認の本体は遅延の読込み。混んだ機械では 1 回目が確認を待つ上限を超えるので、
+// 先に読んでおく。
+beforeAll(async () => {
+  await import("./deleteRevealGate");
+}, 60_000);
 
 beforeEach(() => {
   listEventsMock.mockReset();
@@ -31,7 +37,10 @@ describe("installDeleteConfirmGate (product registration path)", () => {
       ids: ["scene-x"],
       projectId: "proj-install",
     });
-    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    // 混んだ機械では描画と役割の検索も遅いので、既定の上限より長く待つ。
+    expect(
+      await screen.findByRole("dialog", {}, { timeout: 10_000 }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/2 件あります/)).toBeInTheDocument();
     // 同じ対象の二度目の要求は、新しい確認を開かず、開いている確認の結果を待つ。
     const second = requestDeleteConfirm({
@@ -44,7 +53,7 @@ describe("installDeleteConfirmGate (product registration path)", () => {
     await expect(answer).resolves.toBe(true);
     await expect(second).resolves.toBe(true);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  });
+  }, 60_000);
 
   it("continues without a dialog when no events use the scene", async () => {
     installDeleteConfirmGate();

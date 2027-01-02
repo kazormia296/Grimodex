@@ -51,6 +51,7 @@ describe("browser foreshadow anchor save product journey", () => {
   let browser: PersistentBrowserMock;
   let editor: Editor;
 
+  // BrowserMock の DB の作成は、混んだ機械では hook の既定の 10 秒を超える。
   beforeEach(async () => {
     delete (window as unknown as Record<string, unknown>).grimodex;
     browser = await createBrowserMock({
@@ -89,7 +90,7 @@ describe("browser foreshadow anchor save product journey", () => {
       extensions: [StarterKit, ForeshadowSetupMark, ForeshadowPayoffMark],
       content: "<p>SETUP PAYOFF</p>",
     });
-  });
+  }, 60_000);
 
   afterEach(() => {
     editor?.destroy();

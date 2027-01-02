@@ -3,8 +3,8 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { StrictMode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// 試験ごとに module を読み直すので、負荷の高い時の既定の 5 秒では足りない。
-vi.setConfig({ testTimeout: 30_000 });
+// 試験ごとに module を読み直すので、負荷の高い時は 30 秒でも足りない。
+vi.setConfig({ testTimeout: 90_000 });
 
 afterEach(() => {
   cleanup();

@@ -67,6 +67,9 @@ import { useEditorSessionStore } from "./editorSessionStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useTabStore } from "./tabStore";
 
+// 場面の読込みと切替の待ち（各 10 秒）が、CI なしの試験の上限 5 秒で切れないようにする。
+vi.setConfig({ testTimeout: 60_000 });
+
 vi.mock("@/application/externalWrites/externalWriteProjectors", () => ({
   getExternalWriteProjectors: () => ({}),
 }));
@@ -193,7 +196,10 @@ async function tabs(target: "database" | "file" | "snippet", fromFile = false) {
   }
   useTabStore.getState().openPinned(id);
   const { container } = render(<SceneEditor />);
-  await waitFor(() => expect(editorIn(container).isEditable).toBe(true));
+  // 最初の読込みと次のタブの読込みは、混んだ機械では既定の 1 秒に収まらない。
+  await waitFor(() => expect(editorIn(container).isEditable).toBe(true), {
+    timeout: 10_000,
+  });
   const editor = editorIn(container);
   expect(editor.getText()).toBe("old body");
   append(editor, added);
@@ -203,7 +209,9 @@ async function tabs(target: "database" | "file" | "snippet", fromFile = false) {
     container.querySelector<HTMLElement>(`[data-editor-tab-id="${key}"]`)!;
   const switchTab = () => fireEvent.click(tab(other.id));
   const expectNextBody = () =>
-    waitFor(() => expect(editorIn(container).getText()).toBe("next body"));
+    waitFor(() => expect(editorIn(container).getText()).toBe("next body"), {
+      timeout: 10_000,
+    });
   const saves = () =>
     storage
       .bodyWrites()
