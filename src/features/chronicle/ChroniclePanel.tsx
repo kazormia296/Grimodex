@@ -2670,6 +2670,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               events={renderEvents}
               provisionalEventIds={provisionalEventIds}
               layout={beforeAfterLayout}
+              calendar={cal}
               lanes={lanes}
               selectedEventId={selectedEventId}
               onSelectEvent={handleSelectEvent}

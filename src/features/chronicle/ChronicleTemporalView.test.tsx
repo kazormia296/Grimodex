@@ -43,6 +43,8 @@ function event(
   };
 }
 
+const calendar = { daysPerYear: 365, startYear: 1, seasonBoundaries: [] };
+
 const events = [
   event("before", "前の出来事", "c1"),
   event("after", "後の出来事", "c1"),
@@ -107,9 +109,9 @@ describe("ChronicleTemporalView", () => {
     );
   });
 
-  it("shows borrowed spans as display-only marks without rendering their dates", () => {
+  it("shows borrowed spans with calendar dates without changing inputs", () => {
     const row = event("borrowed", "借り手", null);
-    const span = { start: 1440, end: 2880 };
+    const span = { start: 1440, end: 4320 };
     const source = {
       ...layout,
       sections: [
@@ -122,16 +124,19 @@ describe("ChronicleTemporalView", () => {
       storageEventIds: [],
     };
     const snapshot = structuredClone({ row, source });
-    const { getByTestId, getByText } = render(
+    const { getByTestId } = render(
       <ChronicleTemporalView
         events={[row]}
         layout={source}
+        calendar={calendar}
         lanes={[]}
         selectedEventId={null}
         onSelectEvent={vi.fn()}
       />,
     );
-    expect(getByText("借りた期間")).toBeTruthy();
+    expect(getByTestId("temporal-node-borrowed").textContent).toContain(
+      "借りた期間 1年第2日–1年第3日",
+    );
     expect(getByTestId("temporal-node-borrowed").textContent).not.toContain(
       "1440",
     );
@@ -150,8 +155,8 @@ describe("ChronicleTemporalView", () => {
       drawConflicts: [
         {
           eventId: "before",
-          left: { id: "event:before", span: { start: 1, end: 2 } },
-          right: { id: "scene:scene-a", span: { start: 3, end: 4 } },
+          left: { id: "event:before", span: { start: 1440, end: 2880 } },
+          right: { id: "scene:scene-a", span: { start: 4320, end: 5760 } },
         },
       ],
     };
@@ -159,6 +164,7 @@ describe("ChronicleTemporalView", () => {
       <ChronicleTemporalView
         events={[events[0], scene]}
         layout={conflictLayout}
+        calendar={calendar}
         lanes={[]}
         selectedEventId={null}
         onSelectEvent={vi.fn()}
@@ -170,6 +176,12 @@ describe("ChronicleTemporalView", () => {
     expect(
       getByTestId("temporal-conflict-0-scene:scene-a").textContent,
     ).toContain("場面：場面の題名");
+    expect(
+      getByTestId("temporal-conflict-0-event:before").textContent,
+    ).toContain("1年第2日–1年第2日");
+    expect(
+      getByTestId("temporal-conflict-0-scene:scene-a").textContent,
+    ).toContain("1年第4日–1年第4日");
   });
 
   it("marks only sections with draw containment reasons as one group", () => {
