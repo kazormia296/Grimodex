@@ -155,6 +155,29 @@ describe("synopsisSuggestionStore — bodyWrite gate", () => {
     expect(mockGenerate.mock.calls[0][1]).toBe("前後\n");
   });
 
+  it.each([
+    ["送信が止まった", () => Promise.reject(new Error("blocked"))],
+    ["生成が終わった", () => Promise.resolve("生成あらすじ")],
+  ])(
+    "generate: 待つ間に bodyWrite がオフになり%s時は、書かずに拒否だけを出す",
+    async (_, result) => {
+      const error = vi.spyOn(toast, "error");
+      const success = vi.spyOn(toast, "success");
+      mockGenerate.mockImplementationOnce(() => {
+        mockBlockIfPolicyOff.mockReturnValue(true);
+        return result();
+      });
+      await acceptProposal();
+      expect(mockGenerate).toHaveBeenCalledOnce();
+      expect(mockBlockIfPolicyOff).toHaveBeenCalledTimes(2);
+      expect(mockUpdateSynopsis).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+      expect(success).not.toHaveBeenCalled();
+      error.mockRestore();
+      success.mockRestore();
+    },
+  );
+
   describe("平文化の module を待つ間", () => {
     const original = () =>
       vi.importActual<typeof import("@/lib/prosemirror")>("@/lib/prosemirror");

@@ -48,6 +48,7 @@ vi.mock("sonner", () => ({
 }));
 const titleState = vi.hoisted(() => ({
   blockedProject: "",
+  bodyWrite: true,
   restricted: false,
   refresh: vi.fn(),
 }));
@@ -84,7 +85,7 @@ vi.mock("@/features/project/projectStore", () => ({
           preset: "custom",
           toggles: {
             chat: id !== titleState.blockedProject,
-            bodyWrite: true,
+            bodyWrite: titleState.bodyWrite,
             analysis: true,
           },
         }),
@@ -429,6 +430,22 @@ describe("generateSynopsisFromContent の作品境界", () => {
         workspace: null,
       }),
     );
+  });
+
+  it("準備の間に本文の提案がオフになったら、単発の送信を出さない", async () => {
+    const send = vi.fn(() => response);
+    invoke.mockImplementationOnce(async (_command, _args, guard) => {
+      titleState.bodyWrite = false;
+      return guard.allow() ? send() : guard.cancelledValue;
+    });
+    try {
+      await expect(generate()).rejects.toThrow();
+    } finally {
+      titleState.bodyWrite = true;
+    }
+    expect(cancelAiAuditExecution).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+    expect(recordUsage).not.toHaveBeenCalled();
   });
 
   it("送出を許さない時は、単発の送信を出さない", async () => {
