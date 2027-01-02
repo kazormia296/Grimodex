@@ -25,6 +25,7 @@ import {
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { hasPendingOrFailedAutoSaveForDocument } from "@/hooks/useAutoSave";
+import i18next from "@/lib/i18n";
 import { persistedVersion } from "@/lib/saveOutcome";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { makeNodeData } from "@/test-utils/nodeFixture";
@@ -345,10 +346,21 @@ it.each([
         ),
       );
     };
-    const choose = (button: "keep" | "reload") =>
-      act(async () =>
+    const choose = async (button: "keep" | "reload") => {
+      await act(async () =>
         fireEvent.click(screen.getByTestId(`external-edit-${button}`)),
       );
+      if (nodeType === "scene" && button === "keep") {
+        fireEvent.click(
+          screen.getByText(i18next.t("externalWrite.merge.useMine")),
+        );
+        await act(async () =>
+          fireEvent.click(
+            screen.getByText(i18next.t("externalWrite.merge.apply")),
+          ),
+        );
+      }
+    };
     const ai = useInlineAiStore.getState();
     act(() => {
       ai.startGeneration({

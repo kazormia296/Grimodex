@@ -17,7 +17,8 @@
  * どちらも tree_nodes.version を CAS で比べる（scene_body.rs と browser-mock.ts）。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor, screen } from "@testing-library/react";
+import i18next from "@/lib/i18n";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { toast } from "sonner";
@@ -783,6 +784,13 @@ describe("改名の波及が場面を書いた後の、中央の場面の保存"
             ) as HTMLButtonElement
           ).click();
         });
+        const mine = await screen.findByText(
+          i18next.t("externalWrite.merge.useMine"),
+        );
+        await act(async () => mine.click());
+        await act(async () =>
+          screen.getByText(i18next.t("externalWrite.merge.apply")).click(),
+        );
         await waitSceneText(`${OLD} walked. (U)`, 20_000);
         expect(
           treeWrites().map((w) => [w.ok, w.base]),

@@ -2782,6 +2782,7 @@ describe("作者の本文提案の反映", () => {
       await act(async () => {
         fireEvent.click(keep!);
       });
+      await confirmMine();
       await waitFor(() => expect(body.content).toContain("窓の打鍵"), {
         timeout: 10_000,
       });
@@ -2858,6 +2859,7 @@ describe("作者の本文提案の反映", () => {
     await act(async () => {
       fireEvent.click(keep!);
     });
+    await confirmMine();
     await waitFor(() => expect(body.content).toContain("窓の打鍵"), {
       timeout: 10_000,
     });
@@ -3145,6 +3147,7 @@ describe("作者の本文提案の反映", () => {
         }),
       );
     });
+    await confirmMine();
     expect(
       useEditorSessionStore.getState().isDocumentDirty(treeDocumentKey(SCENE)),
     ).toBe(true);
@@ -3186,6 +3189,7 @@ describe("作者の本文提案の反映", () => {
     body = { ...body, content: external, version: body.version + 1 };
     arrive("write-1");
     await keep();
+    await confirmMine();
     expect(useExternalWriteStore.getState().conflicts).toHaveLength(0);
     arrive("write-2");
     await act(async () => {
@@ -3206,6 +3210,17 @@ describe("作者の本文提案の反映", () => {
     expect(body.content).toContain(PROPOSAL);
   }, 20_000);
 });
+
+async function confirmMine() {
+  const dialog = within(screen.getByRole("dialog"));
+  for (const label of dialog.getAllByText(
+    i18next.t("externalWrite.merge.useMine"),
+  ))
+    fireEvent.click(label);
+  await act(async () =>
+    fireEvent.click(dialog.getByText(i18next.t("externalWrite.merge.apply"))),
+  );
+}
 
 // 読込みか保存の時と同じ本文に打って戻した画面は、帯の「保持」で打っていないに数える。
 describe("打って戻した場面の帯の「保持」", () => {
@@ -3356,6 +3371,7 @@ describe("打って戻した場面の帯の「保持」", () => {
     writeOutside();
     await showBanner();
     await keep();
+    await confirmMine();
     expect(conflicts()).toHaveLength(0);
     await act(flushAllAutoSaves);
     expect(body.content).toContain(`${ORIGINAL}字`);
@@ -3371,6 +3387,7 @@ describe("打って戻した場面の帯の「保持」", () => {
     writeOutside();
     await showBanner();
     await keep();
+    await confirmMine();
     await act(flushAllAutoSaves);
     expect(body.content).toContain(ORIGINAL);
     expect(body.content).not.toContain(OUTSIDE);
@@ -3464,6 +3481,7 @@ describe("打って戻した場面の帯の「保持」", () => {
     writeOutside();
     await showBanner();
     await keep();
+    await confirmMine();
     expect(conflicts()).toHaveLength(0);
     expect(manualRevisions()).toEqual([]);
   }, 20_000);
@@ -3474,6 +3492,7 @@ describe("打って戻した場面の帯の「保持」", () => {
     writeOutside();
     await showBanner();
     await keep();
+    await confirmMine();
     expect(conflicts()).toHaveLength(0);
     expect(manualRevisions()).toEqual([]);
   }, 20_000);
@@ -3573,6 +3592,7 @@ describe("打って戻した場面の帯の「保持」", () => {
       await act(async () => {
         fireEvent.click(paneKeep());
       });
+      if (timing === "保持の前") await confirmMine();
       if (timing === "版を書く間") {
         await typeIn(1, peerText);
         await act(async () => revisionGate!.release());
