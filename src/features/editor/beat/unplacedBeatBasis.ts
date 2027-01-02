@@ -120,6 +120,25 @@ export function recordUnplacedBeatBasis(
   else bases.set(sceneId, { version, doc });
 }
 
+// 場面ごとの、走っている本文の保存。成功すると、書いた列が基点になる。
+const bodySaves = new Map<string, Set<Promise<unknown>>>();
+
+export function trackBodySave(sceneId: string, save: Promise<unknown>): void {
+  const running = bodySaves.get(sceneId) ?? new Set();
+  bodySaves.set(sceneId, running.add(save));
+  const done = () => {
+    running.delete(save);
+    if (!running.size) bodySaves.delete(sceneId);
+  };
+  save.then(done, done);
+}
+
+/** 走っている本文の保存の、成功か失敗が決まるまで待つ。無ければ null。 */
+export function runningBodySave(sceneId: string): Promise<unknown> | null {
+  const running = bodySaves.get(sceneId);
+  return running ? Promise.allSettled([...running]) : null;
+}
+
 /** 場面の置き場を手放す時に、基点と草稿の確定値を消す。 */
 export function clearUnplacedBeatBasis(sceneId: string): void {
   bases.delete(sceneId);
