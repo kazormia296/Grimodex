@@ -27566,6 +27566,22 @@ export async function createBrowserMock(
       payload,
       identity.origin,
     );
+    let contextMode: string | null = null;
+    if (Object.hasOwn(payload, "contextMode")) {
+      if (nodeType !== "note" || Object.hasOwn(payload, "restoreState")) {
+        throw new Error(
+          `${command}: contextMode is only accepted for a new note`,
+        );
+      }
+      contextMode = requiredBrowserString(command, payload, "contextMode");
+      if (
+        !["hidden", "suppress", "mentioned", "always"].includes(contextMode)
+      ) {
+        throw new Error(
+          `${command}: contextMode must be hidden, suppress, mentioned, or always`,
+        );
+      }
+    }
     const journalId = identity.undoJournalId ?? identity.requestId;
 
     return withAppendLedgerLock(async () => {
@@ -27643,8 +27659,9 @@ export async function createBrowserMock(
         db.run(
           `INSERT INTO tree_nodes
             (id, project_id, parent_id, node_type, title, sort_order, synopsis,
-             status, source_uri, source_mtime, content, created_at, updated_at, version)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             status, source_uri, source_mtime, content, created_at, updated_at, version,
+             context_mode)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             id,
             identity.projectId,
@@ -27660,6 +27677,7 @@ export async function createBrowserMock(
             now,
             now,
             version,
+            contextMode,
           ],
         );
         if (db.getRowsModified() !== 1) {

@@ -6,6 +6,7 @@
 import type { Editor } from "@tiptap/core";
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
 import { resetHistory } from "./historyReset";
+import { recordShownForeshadowMarks } from "./shownForeshadowMarks";
 
 /**
  * asSent：分割の相手の画面の本文と保存の通知。生成ブロックの「利用者が直した」の判定は
@@ -29,6 +30,7 @@ export function applyPeerDocument(
   });
   if (resetUndo) chain.command(({ tr }) => resetHistory(tr));
   chain.run();
+  recordShownForeshadowMarks(editor);
 }
 
 /**

@@ -78,6 +78,7 @@ import {
 } from "./document/loadFailure";
 import { previousSceneSave } from "./document/previousSceneSave";
 import { recordReloadBody, reloadCheck } from "./document/reloadGuard";
+import { recordShownForeshadowMarks } from "./document/shownForeshadowMarks";
 import type { LoadedEditorDocument } from "./document/types";
 import { getDocText } from "@/features/editor/RubyNode";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
@@ -605,13 +606,18 @@ export function useEditorPaneDocumentLoad({
           heldBeforeRead ??= holdConflict(nextDocumentKey);
           const committedProjectId = loaded.projectId ?? loadProjectId;
           const scope = draftScope(committedProjectId);
-          const draft =
-            externalReloadRequested || isFileBacked
-              ? undefined
-              : retainedDraftFor(nextDocumentKey, scope);
+          // ファイルと結ばずに入れ直した場面の下書きは、結んでいた時の鍵に残る。
+          const draftKey: DocumentKey =
+            nextDocumentKey.kind === "tree" &&
+            nextDocumentKey.storage === "database" &&
+            !retainedDraftFor(nextDocumentKey, scope)
+              ? { ...nextDocumentKey, storage: "file" }
+              : nextDocumentKey;
+          const draft = externalReloadRequested
+            ? undefined
+            : retainedDraftFor(draftKey, scope);
           const previous =
-            draft &&
-            previousSceneSave(nextDocumentKey, abandoned.signal, retryLoad);
+            draft && previousSceneSave(draftKey, abandoned.signal, retryLoad);
           if (previous) {
             await previous;
             if (!isLoadStale()) retryLoad();
@@ -780,11 +786,7 @@ export function useEditorPaneDocumentLoad({
           }
           if (draft) {
             const pauseDraft = () =>
-              resolveRetiringEditorSave(
-                nextDocumentKey,
-                draft.instanceId,
-                true,
-              );
+              resolveRetiringEditorSave(draftKey, draft.instanceId, true);
             const requirePhaseCopyChoice = () => {
               if (draft.base.phaseCopyChoice) return;
               draft.base.phaseCopyChoice = "pending";
@@ -816,8 +818,8 @@ export function useEditorPaneDocumentLoad({
             );
             if (isLoadStale()) return;
             if (
-              hasRetiringSave(nextDocumentKey) ||
-              retainedDraftFor(nextDocumentKey, scope) !== draft
+              hasRetiringSave(draftKey) ||
+              retainedDraftFor(draftKey, scope) !== draft
             ) {
               return retryLoad();
             }
@@ -853,6 +855,7 @@ export function useEditorPaneDocumentLoad({
                 restoreDraftBody(
                   editor!,
                   loadedBinding,
+                  draftKey,
                   draft,
                   shownBeats,
                   beatLoad ? restoredBeatsAccess : null,
@@ -880,6 +883,7 @@ export function useEditorPaneDocumentLoad({
           setLoadedPhaseId(
             loadedBinding.kind === "codex" ? loadedBinding.phaseId : null,
           );
+          recordShownForeshadowMarks(editor!);
           mutationGate.commitLoad(loadedBinding, editor!);
           splitLineage.load(loadedBinding.kind);
           loadedTimelapseDescriptorRef.current =

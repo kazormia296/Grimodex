@@ -11,11 +11,13 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useProjectStore } from "@/features/project/projectStore";
+import { registerDeleteConfirmGate } from "@/features/tree/deleteConfirmGate";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { hasRetiringSave } from "@/hooks/useAutoSave";
 import i18next from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { makeNodeData } from "@/test-utils/nodeFixture";
 import { EditorPane } from "./EditorPane";
 import { LinearSceneBlock } from "./LinearSceneBlock";
@@ -161,6 +163,53 @@ it("保存済みの本文を開くと、linear の下書きは書き出し用に
     "old body + draft",
   ]);
 });
+
+it("下書きが残る場面を削除して取り消すと、保存済みの本文のまま、下書きを選ぶ画面が出る", async () => {
+  const { leaveUnsaved } = await editLinear();
+  await leaveUnsaved();
+  const first = openCentral();
+  fireEvent.click(await openSaved());
+  await ready(first.container, "old body");
+  first.unmount();
+
+  // 削除と入れ直しに答える。入れ直した行の版は、native と同じく前より大きくする。
+  const { invoke } = db.bridge;
+  const writes: string[] = [];
+  const receipt = {
+    changeEventUid: "event",
+    maintenanceTransactionId: "transaction",
+    undoJournalId: "journal",
+  };
+  db.bridge.invoke = async (command, args) => {
+    if (command === "tree_node_delete") {
+      writes.push(command);
+      return { ok: true, value: { deletedIds: [ID], ...receipt } as never };
+    }
+    if (command === "tree_node_create") {
+      writes.push(command);
+      db.outsideWrite({ content: String(args!.payload!.content) });
+      return { ok: true, value: { ...db.row, ...receipt } as never };
+    }
+    return invoke(command, args);
+  };
+  registerDeleteConfirmGate(async () => true);
+  useGlobalHistoryStore.getState().clear();
+  await act(async () => {
+    expect(await useTreeStore.getState().deleteNode(ID)).toBe(true);
+  });
+  await act(() => useGlobalHistoryStore.getState().undo());
+  expect(writes).toEqual(["tree_node_delete", "tree_node_create"]);
+
+  const { container } = openCentral();
+  await restore();
+  expect(docText(db.row.content)).toBe("old body");
+  fireEvent.click(await openSaved());
+  await ready(container, "old body");
+  expect(db.bodyWrites()).toHaveLength(1);
+  expect(collectEditorRecoveryDrafts().map((d) => d.plainText)).toEqual([
+    "old body + draft",
+  ]);
+}, 20_000);
 
 it("linear を離れる時に保存できた本文は中央でそのまま開く", async () => {
   const { unmount } = await editLinear();

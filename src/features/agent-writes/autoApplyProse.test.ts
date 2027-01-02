@@ -83,6 +83,12 @@ vi.mock("@/features/editor/editorSaveRegistry", () => ({
 vi.mock("@/features/editor/persistSceneBody", () => ({
   persistSceneBody: h.persistSceneBody,
 }));
+vi.mock("@/features/foreshadow/saveAnchors", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/foreshadow/saveAnchors")
+  >()),
+  loadForeshadowAnchors: async () => [],
+}));
 vi.mock("@/features/agent-writes/prose", () => ({
   agentAcceptProseStage: h.agentAcceptProseStage,
 }));

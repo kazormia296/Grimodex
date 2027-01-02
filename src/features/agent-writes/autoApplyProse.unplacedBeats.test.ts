@@ -70,6 +70,12 @@ vi.mock("@/features/timelapse/bodyWriteMode", () => ({
     },
   ) => callbacks.commit().then(callbacks.project),
 }));
+vi.mock("@/features/foreshadow/saveAnchors", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/foreshadow/saveAnchors")
+  >()),
+  loadForeshadowAnchors: async () => [],
+}));
 vi.mock("@/features/agent-writes/prose", () => ({
   agentAcceptProseStage: h.accept,
 }));

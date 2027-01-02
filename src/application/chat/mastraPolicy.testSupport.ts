@@ -144,11 +144,21 @@ export function prepare(
   vi.spyOn(chatApi, "listMessages").mockResolvedValue(
     useChatStore.getState().messages,
   );
-  vi.spyOn(chatApi, "addSummary").mockResolvedValue({
-    ...summary,
-    id: `next-${id}`,
-    generation: 4,
-  });
+  // DB と同じく、保存した要約を次の読取りで返す。
+  vi.spyOn(chatApi, "addSummary").mockImplementation(
+    async (_sessionId, text, sourceMessageIds) => {
+      const next = {
+        ...summary,
+        id: `next-${id}`,
+        summary: text,
+        sourceMessageIds,
+        sourceMsgCount: sourceMessageIds.length,
+        generation: 4,
+      };
+      list.mockResolvedValue([summary, next]);
+      return next;
+    },
+  );
   vi.spyOn(chatApi, "markMessagesSummarized").mockResolvedValue(undefined);
   const summarize = vi
     .spyOn(chatApi, "sendChatMessageWithThinking")

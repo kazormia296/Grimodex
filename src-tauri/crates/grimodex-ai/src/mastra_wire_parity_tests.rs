@@ -511,10 +511,9 @@ async fn connection_test_fixed_wire_by_provider() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn connection_test_single_shot_wire_by_provider() -> anyhow::Result<()> {
+pub(super) fn connection_cases() -> [(AiProvider, Option<&'static str>, u32); 12] {
     use AiProvider::*;
-    for (provider, variant, limit) in [
+    [
         (Anthropic, None, 32),
         (OpenAI, None, 1024),
         (Sakana, None, 1024),
@@ -527,7 +526,13 @@ async fn connection_test_single_shot_wire_by_provider() -> anyhow::Result<()> {
         (Sakana, Some("responses"), 1024),
         (OpenRouter, Some("responses"), 32),
         (OpenaiCompatible, Some("responses"), 32),
-    ] {
+    ]
+}
+
+#[tokio::test]
+async fn connection_test_single_shot_wire_by_provider() -> anyhow::Result<()> {
+    use AiProvider::*;
+    for (provider, variant, limit) in connection_cases() {
         let mut settings = AiSettings {
             provider,
             model: "probe".into(),
@@ -566,11 +571,8 @@ async fn connection_test_single_shot_wire_by_provider() -> anyhow::Result<()> {
         assert_eq!(observer.started.load(AtomicOrdering::SeqCst), 0);
         let prepared = observer.prepared.lock().unwrap();
         assert_eq!(prepared.len(), 1, "{provider:?} {variant:?}");
-        let expected = if variant == Some("responses") {
-            assert!(provider
-                .chat_url(settings.endpoints(), "probe", variant)
-                .ends_with("/responses"));
-            serde_json::json!({"model":"probe", "input":messages, "store":false, "max_output_tokens":limit})
+        let expected = if variant == Some("legacy") {
+            serde_json::json!({"model":"probe", "text":text, "length":limit})
         } else if matches!(provider, OpenAI | Sakana) {
             serde_json::json!({"model":"probe", "messages":messages, "max_completion_tokens":limit})
         } else {

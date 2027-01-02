@@ -660,6 +660,7 @@ function createRuntime(
       if (fixtureHistory && memory)
         throw new Error("MASTRA_AGENT_REENTRY_PROBE_MEMORY_FORBIDDEN");
       const providerIdsBySdkId = new Map<string, string>();
+      const malformedToolCalls = new Set<string>();
       const steps =
         memory?.durableRun &&
         createDurableMemorySteps(
@@ -761,6 +762,7 @@ function createRuntime(
               names: toolNames,
               bindings,
               providerIdsBySdkId,
+              malformedToolCalls,
               tokenBudget: input.tokenBudget!,
               countTokens: input.countTokens!,
               signal: input.signal,
@@ -779,6 +781,7 @@ function createRuntime(
         priorToolUses: history?.priorToolUses,
         priorToolResponseCount: history?.responseCount,
         providerIdsBySdkId,
+        malformedToolCalls: input.agentOff ? undefined : malformedToolCalls,
         prepareSend,
         assertSendAllowed: steps
           ? async (context) => {

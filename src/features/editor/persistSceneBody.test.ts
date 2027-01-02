@@ -58,7 +58,9 @@ const h = vi.hoisted(() => ({
   >(() => Promise.resolve()),
   upsertSceneBodyMentions: vi.fn(() => Promise.resolve()),
   listCodexMatchTargets: vi.fn(async () => [] as Array<{ id: string }>),
-  recordBodyMentionScans: vi.fn(() => Promise.resolve()),
+  recordBodyMentionScans: vi.fn(() => Promise.resolve(true)),
+  scheduleMentionBackfill: vi.fn(),
+  matcherGuard: vi.fn(() => "guard"),
   scheduleSceneIndex: vi.fn(),
   recordChangeEvent: vi.fn(),
   scheduleWriteBack: vi.fn(),
@@ -173,6 +175,12 @@ vi.mock("@/features/codex/bodyMentionIndexState", () => ({
   readBodyMentionFingerprint: async () => h.state.fingerprint,
   recordBodyMentionScans: h.recordBodyMentionScans,
 }));
+vi.mock("@/features/codex/mentionBackfill", () => ({
+  scheduleMentionBackfill: h.scheduleMentionBackfill,
+}));
+vi.mock("@/features/codex/mentionRescanSource", () => ({
+  rescanMatcherGuard: h.matcherGuard,
+}));
 vi.mock("@/features/codex/api", () => ({
   listCodexMatchTargets: h.listCodexMatchTargets,
 }));
@@ -199,6 +207,10 @@ vi.mock("@/features/editor/sceneBodySnapshot", () => ({
 }));
 vi.mock("@/features/editor/sceneBodyBundleApi", () => ({
   saveSceneBodyBundle: h.saveSceneBodyBundle,
+  applyProseStageWithSceneBody: (_stagingId: string, body: unknown) =>
+    h.saveSceneBodyBundle(body),
+  revertProseStageWithSceneBody: (_stagingId: string, body: unknown) =>
+    h.saveSceneBodyBundle(body),
 }));
 vi.mock("@/features/timelapse/recorder", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/timelapse/recorder")>()),
@@ -292,6 +304,9 @@ afterEach(() => {
   setCurrentWorkspaceIdentity(null);
   _resetSceneBodyCommitRegistryForTests();
 });
+
+/** 保存の返事の版。走査は、この版のままの時だけ書く。 */
+const SAVED = { version: 1, updatedAt: "2026-07-13T00:00:01.000Z" };
 
 describe("persistSceneBody — committed-body publication", () => {
   it("publishes the exact scope immediately after content commit even if a later side effect fails", async () => {
@@ -693,6 +708,65 @@ describe("persistSceneBody — DB-native scene", () => {
     });
   });
 
+  describe("作者が消した伏線の印", () => {
+    const removedForeshadowMarks = {
+      setupIds: ["setup-1"],
+      foreshadowIds: ["f-1"],
+    };
+    type Options = Partial<Parameters<typeof persistSceneBody>[2]>;
+    const sentFor = async (options: Options) => {
+      h.state.electron = true;
+      const saved = await persistSceneBody("scene-1", fakeDoc, {
+        removedForeshadowMarks,
+        ...options,
+      } as never);
+      const sent = h.saveSceneBodyBundle.mock.calls[0]?.[0] as
+        | Options
+        | undefined;
+      // 伝えた印だけを返す。呼び手はそれを控えから外す。
+      expect(saved.removedForeshadowMarks).toEqual(
+        sent?.removedForeshadowMarks,
+      );
+      return sent;
+    };
+
+    it("作者の通常の保存だけで送る", async () => {
+      expect(await sentFor({ writer: "editor-autosave" })).toMatchObject({
+        removedForeshadowMarks,
+      });
+    });
+
+    it.each([
+      ["画面の無い書き手", {}],
+      ["AI の反映", { writer: "editor-autosave", origin: "ai-apply" }],
+      ["提案の反映", { writer: "editor-autosave", proseStagingId: "stage-1" }],
+      [
+        "提案の反映の取り消し",
+        {
+          writer: "editor-autosave",
+          proseRevertStagingId: "stage-1",
+          baseVersion: 0,
+        },
+      ],
+      [
+        "渡されない",
+        { writer: "editor-autosave", removedForeshadowMarks: undefined },
+      ],
+    ] as const)("送らない：%s", async (_name, options) => {
+      expect(await sentFor(options)).not.toHaveProperty(
+        "removedForeshadowMarks",
+      );
+    });
+
+    it("送らない：外部の file の場面", async () => {
+      h.state.treeNodes = [{ id: "scene-1", sourceUri: "file:///x.md" }];
+      h.state.fileBacked = true;
+      expect(await sentFor({ writer: "editor-autosave" })).not.toHaveProperty(
+        "removedForeshadowMarks",
+      );
+    });
+  });
+
   it("saves foreshadow sidecars of a note in the browser fallback", async () => {
     h.state.treeNodes = [{ id: "scene-1", nodeType: "note" }];
 
@@ -770,19 +844,69 @@ describe("persistSceneBody — DB-native scene", () => {
       "scene-1",
       JSON.stringify(DOC_JSON),
       h.state.codexEntries,
+      undefined,
+      SAVED,
+      "guard",
     );
     expect(h.recordBodyMentionScans).toHaveBeenCalledWith(
       "proj-1",
       "fingerprint",
-      [
-        {
-          sceneId: "scene-1",
-          version: 1,
-          updatedAt: "2026-07-13T00:00:01.000Z",
-        },
-      ],
+      [{ sceneId: "scene-1", ...SAVED }],
+      "guard",
     );
+    expect(h.matcherGuard).toHaveBeenCalledWith("proj-1", h.state.codexEntries);
+    expect(h.scheduleMentionBackfill).not.toHaveBeenCalled();
   });
+
+  it("ノートは前提を付けずに行を書き、印も補いの予約も付けない", async () => {
+    h.state.codexEntries = [{ id: "codex-1" }];
+    h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);
+    const nodes = h.state.treeNodes;
+    h.state.treeNodes = [{ id: "note-1", nodeType: "note" }] as typeof nodes;
+    try {
+      await persistSceneBody("note-1", fakeDoc);
+      await flushQuiescenceProviderStage("scoped-mutations");
+    } finally {
+      h.state.treeNodes = nodes;
+    }
+    expect(h.upsertSceneBodyMentions.mock.calls).toEqual([
+      ["note-1", JSON.stringify(DOC_JSON), h.state.codexEntries],
+    ]);
+    expect(h.recordBodyMentionScans).not.toHaveBeenCalled();
+    expect(h.scheduleMentionBackfill).not.toHaveBeenCalled();
+  });
+
+  it("走査の前提が変わって行を書かなかった時は、補いの走査を 1 回だけ予約する", async () => {
+    h.state.codexEntries = [{ id: "codex-1" }];
+    h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);
+    h.recordBodyMentionScans.mockResolvedValueOnce(false);
+    await persistSceneBody("scene-1", fakeDoc);
+    await flushQuiescenceProviderStage("scoped-mutations");
+    expect(h.scheduleMentionBackfill.mock.calls).toEqual([["proj-1"]]);
+  });
+
+  it.each(["次の保存の走査が控えている", "作業場が替わった"])(
+    "行を書かなかった時でも、%sなら補いの走査を予約しない",
+    async (reason) => {
+      h.state.codexEntries = [{ id: "codex-1" }];
+      h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);
+      h.recordBodyMentionScans.mockImplementationOnce(async () => {
+        if (reason === "作業場が替わった")
+          setCurrentWorkspaceIdentity({
+            path: "/workspace/replacement",
+            openRevision: 8,
+          });
+        else await persistSceneBody("scene-1", fakeDoc);
+        return false;
+      });
+      await persistSceneBody("scene-1", fakeDoc);
+      await flushQuiescenceProviderStage("scoped-mutations");
+      expect(h.recordBodyMentionScans).toHaveBeenCalledTimes(
+        reason === "作業場が替わった" ? 1 : 2,
+      );
+      expect(h.scheduleMentionBackfill).not.toHaveBeenCalled();
+    },
+  );
 
   it("走査の途中で指紋が変わっても、走査の前の指紋で印を書く", async () => {
     h.state.codexEntries = [{ id: "codex-1" }];
@@ -803,6 +927,7 @@ describe("persistSceneBody — DB-native scene", () => {
       "proj-1",
       "before",
       expect.any(Array),
+      "guard",
     );
   });
 
@@ -833,6 +958,7 @@ describe("persistSceneBody — DB-native scene", () => {
       "proj-1",
       "before",
       expect.any(Array),
+      "guard",
     );
   });
 
@@ -873,6 +999,9 @@ describe("persistSceneBody — DB-native scene", () => {
       "scene-1",
       JSON.stringify({ type: "doc", content: [{ text: "second" }] }),
       h.state.codexEntries,
+      undefined,
+      SAVED,
+      "guard",
     );
   });
 
@@ -942,6 +1071,9 @@ describe("persistSceneBody — DB-native scene", () => {
       "scene-1",
       JSON.stringify(DOC_JSON),
       [character, location],
+      undefined,
+      SAVED,
+      "guard",
     );
   });
 

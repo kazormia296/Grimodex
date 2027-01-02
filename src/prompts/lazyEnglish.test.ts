@@ -39,6 +39,7 @@ describe("英語の指示文の遅延読込", () => {
       chatSystem: chatSystem.EN_CHAT_SYSTEM,
       agentControl: agentControl.EN_AGENT_CONTROL,
       "summarization.buildPrompt": summarization.buildSummarizationPromptEn,
+      "summarization.omitted": summarization.SUMMARIZATION_OMITTED_EN,
       "beat.buildSystemPrompt": beat.buildBeatSystemPromptEn,
       "beat.buildUserPrompt": beat.buildBeatUserPromptEn,
       "inferMentionRoles.buildPrompt": mentionRoles.buildMentionRolesPromptEn,
@@ -94,7 +95,7 @@ function valueAt(root: unknown, path: string): unknown {
     );
 }
 
-/** 目録の葉のパス。chatSystem・agentControl は値そのもの、他は関数の項目。 */
+/** 目録の葉のパス。chatSystem・agentControl は値そのもの、他は関数と文字列の項目。 */
 function leafPaths(catalog: Record<string, unknown>): string[] {
   const out: string[] = [];
   for (const [key, value] of Object.entries(catalog)) {
@@ -104,7 +105,8 @@ function leafPaths(catalog: Record<string, unknown>): string[] {
     }
     if (value && typeof value === "object") {
       for (const [sub, fn] of Object.entries(value)) {
-        if (typeof fn === "function") out.push(`${key}.${sub}`);
+        if (typeof fn === "function" || typeof fn === "string")
+          out.push(`${key}.${sub}`);
       }
     }
   }

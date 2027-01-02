@@ -2325,6 +2325,7 @@ fn save_body(db: &Database, scene: &str, req: &str, text: &str) -> anyhow::Resul
             annotation_anchors: vec![],
             beat_mentions: vec![],
             beat_pov_overrides: vec![],
+            removed_foreshadow_marks: None,
             doc_content_size: 2 + text.chars().count() as i64,
         },
     )

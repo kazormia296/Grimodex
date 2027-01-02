@@ -46,6 +46,7 @@ vi.mock("@/db/client", () => ({
 
 import { inferReadings } from "@/features/codex/codexYomi";
 import { proposePlotThreads } from "@/features/plot-threads/extractThreadsApi";
+import { captureAiOperationAuthority } from "./projectScope";
 
 const scene = {
   sceneId: "s1",
@@ -64,7 +65,11 @@ const cases: Array<[string, string, () => Promise<unknown>]> = [
   [
     "筋の抽出",
     "plot_thread_propose",
-    () => proposePlotThreads({ scenes: [scene], existingThreads: [] }),
+    () =>
+      proposePlotThreads(
+        { scenes: [scene], existingThreads: [] },
+        captureAiOperationAuthority(h.project, "plot_thread_propose"),
+      ),
   ],
 ];
 

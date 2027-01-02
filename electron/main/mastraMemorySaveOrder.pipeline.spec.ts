@@ -20,15 +20,18 @@ import {
 } from "./ipc.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import {
+  HOLD_EVENT_STICKIES,
   RESERVE_REPLY_ROW,
   type MastraAgentTurnStartRequest,
 } from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import {
   AGENT_APPROVAL_FIXED_TEXT_LOCALES,
   AGENT_RUN_FIXED_TEXT_LOCALES,
 } from "../shared/agentRunFixedTextLocales.js";
 import { AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES } from "../shared/agentRunLimits.js";
+import { TOOL_INPUT_NOT_OBJECT_MESSAGE } from "../shared/agentToolFailure.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { mastraApprovalArgsTooLarge } from "./agentApprovalProtectedTools.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
@@ -98,7 +101,7 @@ type Write = {
   }[];
 };
 
-async function fixture(open = true, emptyResource = false) {
+async function fixture(open = true, emptyResource = false, detached = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), "memory-order-"));
   const appData = path.join(root, "app");
   await mkdir(appData);
@@ -304,10 +307,13 @@ async function fixture(open = true, emptyResource = false) {
         { issuer: "mastra" },
       ),
     sendQuestion: (_, payload) => {
-      question.resolve(payload);
+      if (payload.toolName === HOLD_EVENT_STICKIES)
+        queueMicrotask(() => void owner.answer(context, screenAnswer(payload)));
+      else question.resolve(payload);
       return true;
     },
     open,
+    ...(detached && { sessionPlanToolsOpen: true, detachedApprovalOpen: true }),
     backend,
     profile,
     memoryOwner,
@@ -1640,6 +1646,236 @@ it.each([
   60_000,
 );
 
+it.each([
+  "approved",
+  "read-then-approved",
+  "refused",
+  "expired",
+  "stopped",
+] as const)(
+  "切り出した承認を待つ間に段と返事を保存し、決着後に回を閉じる: %s",
+  async (decision) => {
+    const f = await fixture(true, false, true);
+    const { projectId, native, context, db } = f;
+    const request = { ...f.request, tools: ["delete_event"] as const };
+    await native.authorMemorySettingSet!(f.workspace, projectId, {
+      key: "workingMemory",
+      value: true,
+    });
+    const work = (payload: object) =>
+      native.sessionWorkMain!({
+        projectId,
+        chatSessionId: request.chatSessionId,
+        ...payload,
+      });
+    await work({
+      op: "update_plan_agent",
+      update: {
+        kind: "add_tasks",
+        planId: "plan",
+        tasks: [
+          { taskId: "a", title: "A", expectsWrite: true },
+          { taskId: "b", title: "B", expectsWrite: false },
+        ],
+      },
+    });
+    await work({
+      op: "set_task_status_agent",
+      taskId: "a",
+      expectedTaskVersion: 0,
+      status: "in_progress",
+    });
+    const eventId = randomUUID();
+    await native.agentEventCreate!({
+      ...bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: randomUUID(),
+          sessionId: "writer",
+          executionId: randomUUID(),
+          mainOwnedProvenanceId: randomUUID(),
+        },
+        "interactive-agent-command",
+      ),
+      eventId,
+      title: "Event",
+      startTime: 0,
+    });
+    readEvents.set(eventId, 1);
+    onTestFinished(() => readEvents.clear());
+    const refused = decision === "refused";
+    const send = native.agentEventDelete!.bind(native);
+    const remove = vi.spyOn(native, "agentEventDelete");
+    if (refused) {
+      // 最後の照合の後、Native が書く前に、作者が題名を自分の物にする。
+      remove.mockImplementationOnce(async (...args) => {
+        await db
+          .prepare(
+            "UPDATE narrative_field_authority SET owner_kind='human' WHERE entity_id=? AND field_path='/title'",
+          )
+          .run(eventId);
+        return send(...args);
+      });
+    }
+    const generation = vi.spyOn(f.memoryOwner, "withTurn");
+    f.send.mockResolvedValueOnce(
+      JSON.stringify({
+        blocks: [
+          {
+            type: "tool_use",
+            id: "delete",
+            name: "delete_event",
+            input: { eventId },
+          },
+        ],
+        stopReason: "tool_use",
+      }),
+    );
+    const readNext = decision === "read-then-approved";
+    if (readNext) {
+      f.send.mockResolvedValueOnce(
+        JSON.stringify({
+          blocks: [
+            {
+              type: "tool_use",
+              id: "plan",
+              name: "get_session_plan",
+              input: {},
+            },
+          ],
+          stopReason: "tool_use",
+        }),
+      );
+    }
+    const turn = f.generate(request);
+    onTestFinished(async () => {
+      f.owner.forceStopForProfileEgress();
+      await turn.catch(() => undefined);
+    });
+    await Promise.race([
+      vi.waitFor(() => expect(f.approvalNotice).toHaveBeenCalledOnce(), {
+        timeout: 30_000,
+      }),
+      turn.then(() => {
+        throw new Error("承認が開かなかった");
+      }),
+    ]);
+    const { interactionId } = f.approvalNotice.mock.calls[0]![2] as {
+      interactionId: string;
+    };
+    expect((await f.run())?.status).toBe("running");
+    await generation.mock.results[0]!.value;
+    expect(f.send).toHaveBeenCalledTimes(readNext ? 3 : 2);
+    expect(f.owner.activeTurnCount()).toBe(1);
+    expect((await f.run())?.status).toBe("running");
+    await verifyWrites(f);
+    // SDK の返事の ID は、開始要求の chatMessageId とは別。
+    expect(
+      await db
+        .prepare(
+          "SELECT content FROM chat_messages WHERE session_id=? AND role='assistant'",
+        )
+        .all(request.chatSessionId),
+    ).toContainEqual({ content: expect.stringContaining("response") });
+    const saved = await db
+      .prepare(
+        "SELECT checkpoint_step,tool_call_ledger FROM agent_runs WHERE turn_id=?",
+      )
+      .get(request.turnId);
+    expect(saved?.checkpoint_step).toBe(readNext ? 2 : 1);
+    if (readNext) {
+      expect(JSON.parse(String(saved?.tool_call_ledger))).toMatchObject([
+        {
+          toolCallId: "delete",
+          name: "delete_event",
+          capabilityState: "awaiting_approval",
+        },
+        { toolCallId: "plan", name: "get_session_plan" },
+      ]);
+      expect(f.send.mock.calls[2]![0].messages).toContainEqual(
+        expect.objectContaining({
+          role: "tool_result",
+          toolUseId: "plan",
+          isError: false,
+        }),
+      );
+    }
+    const interaction = () =>
+      db
+        .prepare(
+          "SELECT status FROM agent_run_interactions WHERE interaction_id=?",
+        )
+        .get(interactionId);
+    const link = () =>
+      db
+        .prepare(
+          "SELECT outcome FROM session_work_task_links WHERE task_id='a' AND ref_id=?",
+        )
+        .get(interactionId);
+    expect(await interaction()).toEqual({ status: "pending" });
+    expect(await link()).toEqual({ outcome: "pending_approval" });
+    expect(remove).not.toHaveBeenCalled();
+    const stopped = decision === "stopped";
+    const approved = decision === "approved" || readNext || refused;
+    const deleted = approved && !refused;
+    if (stopped) {
+      expect(f.owner.cancel(context, { turnId: request.turnId })).toMatchObject(
+        { found: true },
+      );
+    } else {
+      const clock =
+        !approved &&
+        vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30 * 60_000);
+      try {
+        expect(
+          f.approval.answer({
+            senderId: context.sender.id,
+            projectId,
+            interactionId,
+            decision: "approved",
+          }),
+        ).toBe(approved ? "accepted" : "unknown");
+      } finally {
+        if (clock) clock.mockRestore();
+      }
+    }
+    const result = await turn;
+    expect(result).toMatchObject({
+      status: "completed",
+      memorySaved: true,
+      loopResult: { stoppedReason: stopped ? "aborted" : "completed" },
+    });
+    await f.finish(
+      request,
+      context,
+      stopped ? "author_stop" : "completed",
+      result,
+    );
+    expect(await interaction()).toEqual({
+      status: approved ? "resolved" : stopped ? "cancelled" : "expired",
+    });
+    expect(await link()).toEqual({
+      outcome: deleted ? "confirmed" : "failed",
+    });
+    expect(remove).toHaveBeenCalledTimes(approved ? 1 : 0);
+    expect(
+      await db.prepare("SELECT id FROM events WHERE id=?").all(eventId),
+    ).toHaveLength(deleted ? 0 : 1);
+    if (stopped) {
+      const next = {
+        ...request,
+        turnId: randomUUID(),
+        chatMessageId: randomUUID(),
+        userMessageId: randomUUID(),
+      };
+      const following = await f.generate(next);
+      expect(following.status).toBe("completed");
+      await f.finish(next, context, "completed", following);
+    }
+  },
+  60_000,
+);
+
 it("開始の途中で止めた回の後も、同じ会話の次の回が始まって保存される", async () => {
   const f = await fixture();
   const stop = () => f.owner.cancel(f.context, { turnId: f.request.turnId });
@@ -1816,6 +2052,72 @@ it("閉じた入口では記憶と記録器を呼ばない", async () => {
   expect(f.read).not.toHaveBeenCalled();
   expect(f.start).not.toHaveBeenCalled();
   expect(f.send).not.toHaveBeenCalled();
+});
+
+it("引数が object でない読みは実行せず、記憶つきの回と記録を最後まで続ける", async () => {
+  const f = await fixture();
+  const name = "list_events";
+  const raw = "not-an-object-argument";
+  f.send.mockResolvedValueOnce(
+    JSON.stringify({
+      blocks: [
+        { type: "tool_use", id: "bad", name, input: [raw] },
+        { type: "tool_use", id: "good", name, input: { kind: "birth" } },
+      ],
+      stopReason: "tool_use",
+    }),
+  );
+  const request = {
+    ...f.request,
+    tools: [name] as const,
+    loop: { ...f.request.loop, contextWindow: 500_000 },
+  };
+  const result = await f.generate(request);
+  expect(result).toMatchObject({ status: "completed", memorySaved: true });
+  expect(f.send).toHaveBeenCalledTimes(2);
+  expect(
+    f.send.mock.calls[1]![0].messages.filter(
+      ({ role }) => role === "tool_result",
+    ),
+  ).toMatchObject([
+    {
+      toolUseId: "bad",
+      isError: true,
+      content: `Error: ${TOOL_INPUT_NOT_OBJECT_MESSAGE}`,
+    },
+    { toolUseId: "good", isError: false },
+  ]);
+  const saved = await f.db
+    .prepare("SELECT tool_call_ledger FROM agent_runs WHERE turn_id=?")
+    .get(request.turnId);
+  expect(JSON.parse(String(saved!.tool_call_ledger))).toMatchObject([
+    {
+      toolCallId: "bad",
+      argsDigest: createHash("sha256").update("{}").digest("hex"),
+    },
+    { toolCallId: "good" },
+  ]);
+  const { events } = JSON.parse(
+    await f.native.aiAuditReadSnapshot(
+      f.workspace,
+      f.projectId,
+      undefined,
+      undefined,
+      undefined,
+    ),
+  ) as { events: { eventType: string; payload: object }[] };
+  expect(
+    events.find(({ eventType }) => eventType === "response.completed")?.payload,
+  ).toMatchObject({ response: { blocks: [{ id: "bad", input: {} }, {}] } });
+  // 元の引数の中身は、監査・段の記録・記憶のどれにも書かない。
+  const parts = await f.db
+    .prepare("SELECT parts_json FROM mastra_message_parts")
+    .all();
+  expect(parts.length).toBeGreaterThan(0);
+  expect(
+    JSON.stringify([events, saved, parts, f.send.mock.calls]),
+  ).not.toContain(raw);
+  await f.finish(request, f.context, "completed", result);
 });
 
 it("保存件数が同じでも今回の返答 ID が返らなければ画面が保存する", async () => {

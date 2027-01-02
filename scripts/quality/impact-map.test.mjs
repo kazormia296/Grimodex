@@ -758,6 +758,10 @@ test("NIR-1 post-B paths select executable core/DB checks and retain separate Na
     // DA-2b typed writers (DR-DA2-57): feature-gated, so named here.
     "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-db --features native-current-human-capture --test chat_typed_writers --test d2a_m_t_typed_writers --test d2a_restricted_generic_sql_shapes",
     "cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --lib typed_writers::tests -- --test-threads=1",
+    // The license crate runs in both configurations; distribution leaves
+    // `licensing` off.
+    "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-license",
+    "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-license --features licensing",
   ]) {
     assert.ok(commandLines.includes(command), command);
   }

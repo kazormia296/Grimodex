@@ -40,10 +40,13 @@ import { markRangeIn } from "@/features/editor/anchorLoads";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
 import {
+  findQuotedRange,
   insertForeshadowText,
   prepareForeshadowBody,
+  prepareSetupBody,
   writeForeshadowBody,
   writePayoffBody,
+  writeSetupBody,
 } from "./foreshadowSceneBody";
 import { createRevision } from "@/features/revision/api";
 import {
@@ -61,6 +64,7 @@ import {
   resetForeshadowHistoryStops,
 } from "./historyConflict";
 import { getActiveEditor } from "@/features/editor/editorProjection";
+import { addShownForeshadowSetup } from "@/features/editor/document/shownForeshadowMarks";
 import {
   getActiveTreeSceneId,
   listTreeNodes,
@@ -776,6 +780,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
             baseVersion: row?.version ?? loadedForeshadowVersion(foreshadowId),
           })
           .run();
+        addShownForeshadowSetup(editor, resolved.id);
       }
 
       set((s) => {
@@ -858,6 +863,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
           baseVersion: inserted.foreshadow.version,
         })
         .run();
+      addShownForeshadowSetup(editor, inserted.setup.id);
 
       const setups = get().setupsByForeshadowId[foreshadowId] ?? [];
       const nextSetups = setups
@@ -1139,14 +1145,48 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       isOrphan: false,
     };
 
-    try {
-      const created = await createForeshadowSetup(
-        setupPayload,
-        loadedForeshadowVersion(foreshadowId),
+    const { sceneId, existingExcerpt } = candidate;
+    const projectId = getCurrentProjectId();
+    // 引用した文が本文にあれば、行をその位置で作り、本文にも印を付ける。
+    const adopt = async (
+      step: <T>(write: () => Promise<T>) => Promise<T> = (write) => write(),
+      requestId = setupId,
+    ) => {
+      const body = existingExcerpt
+        ? await step(() => prepareSetupBody(sceneId, projectId))
+        : null;
+      const range =
+        body &&
+        findQuotedRange(body, existingExcerpt!, {
+          from: setupPayload.fromPos,
+          to: setupPayload.toPos,
+        });
+      const { foreshadow } = await step(() =>
+        createForeshadowSetup(
+          range
+            ? { ...setupPayload, fromPos: range.from, toPos: range.to }
+            : setupPayload,
+          loadedForeshadowVersion(foreshadowId),
+          requestId,
+        ),
       );
-      publishAuthoritativeForeshadowRows([created.foreshadow]);
-
+      publishAuthoritativeForeshadowRows([foreshadow]);
+      if (range) {
+        // 行はもうあるので、本文に書けなくても採用は済んでいる。印は、次に開いた時に
+        // 行の位置へ付く。
+        await writeSetupBody(body, foreshadow, setupId, range).catch((e) =>
+          debugLog.error(
+            "ForeshadowStore",
+            "adoptProposedSetup mark failed",
+            errorDetail(e),
+          ),
+        );
+      }
       await get().loadSetups(foreshadowId);
+    };
+
+    try {
+      await adopt();
 
       set((s) => ({
         proposeResults: {
@@ -1177,10 +1217,14 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyAdoptSetup"),
       async undo() {
+        const body = await step(() => prepareSetupBody(sceneId, projectId));
         const row = await step(() =>
-          deleteSetup(setupPayload.id, loadedForeshadowVersion(foreshadowId)),
+          deleteSetup(setupId, loadedForeshadowVersion(foreshadowId)),
         );
-        if (row) publishAuthoritativeForeshadowRows([row]);
+        if (row) {
+          publishAuthoritativeForeshadowRows([row]);
+          await writeSetupBody(body, row, setupId);
+        }
         await get().loadSetups(foreshadowId);
         // Restore candidate to proposeResults at original index
         set((s) => {
@@ -1192,14 +1236,8 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         });
       },
       async redo() {
-        const created = await step(() =>
-          createForeshadowSetup(
-            setupPayload,
-            loadedForeshadowVersion(foreshadowId),
-          ),
-        );
-        publishAuthoritativeForeshadowRows([created.foreshadow]);
-        await get().loadSetups(foreshadowId);
+        // 伏線の版が変わっているので、最初の採用の再送とは別の要求にする。
+        await adopt(step, crypto.randomUUID());
         set((s) => ({
           proposeResults: {
             ...s.proposeResults,

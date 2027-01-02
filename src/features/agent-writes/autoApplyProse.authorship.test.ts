@@ -86,6 +86,7 @@ const scene = {
   projectId: "p",
 };
 const writes: SaveSceneBodyBundlePayload[] = [];
+let foreshadowRows: object[] = [];
 
 function apply(over: Partial<PendingProseProposal> = {}) {
   return autoApplyProseProposal({
@@ -100,6 +101,7 @@ function apply(over: Partial<PendingProseProposal> = {}) {
 beforeEach(() => {
   vi.clearAllMocks();
   writes.length = 0;
+  foreshadowRows = [];
   scene.content = original;
   scene.version = 3;
   h.loadSceneFull.mockImplementation(async () => ({ ...scene }));
@@ -124,6 +126,8 @@ beforeEach(() => {
       args: { payload: { body: SaveSceneBodyBundlePayload } },
     ) => {
       if (command === "db_execute") return { ok: true, value: { rows: [] } };
+      if (command === "foreshadow_load_anchors_for_scene")
+        return { ok: true, value: foreshadowRows };
       if (command !== "agent_apply_prose_stage")
         return { ok: true, value: null };
       const { body } = args.payload;
@@ -321,5 +325,100 @@ describe("本文提案の自動反映と作者の行", () => {
     h.loadAuthorshipSpans.mockResolvedValue([]);
     await apply();
     expect(writes[0].authorshipSpans).toEqual([appended]);
+  });
+});
+
+describe("本文提案の自動反映と伏線の行", () => {
+  const insertBefore = {
+    mode: "insert",
+    anchorText: "Hello",
+    anchorPosition: "before",
+  } as const;
+  const setup = (from: number, to: number) => ({
+    from,
+    to,
+    markName: "foreshadowSetup",
+    attrs: { setupId: "key", foreshadowId: "f1", baseVersion: 2 },
+  });
+  const moved = expect.objectContaining({ id: "key", fromPos: 9, toPos: 12 });
+
+  it("本文に印の無い伏線も、前に段落が入った分だけ後ろへずらす", async () => {
+    foreshadowRows = [
+      setup(2, 5),
+      {
+        from: 2,
+        to: 5,
+        markName: "foreshadowPayoff",
+        attrs: { foreshadowId: "f2", baseVersion: 4 },
+      },
+    ];
+    await apply(insertBefore);
+    expect(writes[0].foreshadowSetups).toEqual([moved]);
+    expect(writes[0].foreshadowPayoffs).toEqual([
+      expect.objectContaining({ foreshadowId: "f2", fromPos: 9, toPos: 12 }),
+    ]);
+  });
+
+  it("本文に印がある伏線は、行の位置ではなく印に付いていく", async () => {
+    foreshadowRows = [setup(2, 5)];
+    await apply(insertBefore);
+    foreshadowRows = [setup(1, 2)];
+    await apply({ ...insertBefore, stagingId: "stage-2", text: "Again" });
+    expect(writes[1].foreshadowSetups).toEqual([
+      expect.objectContaining({ id: "key", fromPos: 16, toPos: 19 }),
+    ]);
+    // 印を付け直す手順を、段落の挿入に混ぜない。
+    expect(writes[1].timelapseSteps).toHaveLength(1);
+  });
+
+  // 一部の設置だけに印を付けた本文を保存すると、native は残りの設置を孤立にする。
+  it.each([
+    { name: "同じ範囲に 2 つある", other: { from: 2, to: 5 } },
+    { name: "1 つが本文の外にある", other: { from: 900, to: 903 } },
+  ])("設置が $name 時は、どれにも印を付けない", async ({ other }) => {
+    foreshadowRows = [
+      setup(2, 5),
+      {
+        ...setup(2, 5),
+        ...other,
+        attrs: { setupId: "other", foreshadowId: "f2", baseVersion: 0 },
+      },
+    ];
+    await apply(insertBefore);
+    expect(writes[0].foreshadowSetups).toEqual([]);
+    expect(JSON.stringify(writes[0].timelapseSteps)).not.toContain(
+      "foreshadowSetup",
+    );
+  });
+
+  it("別の場面から貼った設置の印だけがある時も、一部の設置だけには付けない", async () => {
+    foreshadowRows = [setup(2, 5)];
+    await apply(insertBefore);
+    const other = { setupId: "other", foreshadowId: "f2", baseVersion: 0 };
+    foreshadowRows = [
+      { ...setup(2, 5), attrs: { ...other, setupId: "here" } },
+      { ...setup(2, 5), attrs: other },
+    ];
+    await apply({ ...insertBefore, stagingId: "stage-2", text: "Again" });
+    expect(writes[1].foreshadowSetups).toEqual([
+      expect.objectContaining({ id: "key" }),
+    ]);
+  });
+
+  it("印を付けられない行が残っていても、ほかの印を付け直さない", async () => {
+    foreshadowRows = [setup(2, 5)];
+    await apply(insertBefore);
+    foreshadowRows = [
+      setup(9, 12),
+      {
+        ...setup(900, 903),
+        attrs: { setupId: "other", foreshadowId: "f2", baseVersion: 0 },
+      },
+    ];
+    await apply({ ...insertBefore, stagingId: "stage-2", text: "Again" });
+    expect(writes[1].foreshadowSetups).toEqual([
+      expect.objectContaining({ id: "key" }),
+    ]);
+    expect(writes[1].timelapseSteps).toHaveLength(1);
   });
 });

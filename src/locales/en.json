@@ -1452,7 +1452,6 @@
         "description": "Not a terms document — words from the developer (Japanese only)"
       },
       "licensingEnabled": "Licensing enabled",
-      "licensingDisabled": "No licensing (beta)",
       "npmPackages": "npm Packages",
       "rustCrates": "Rust Crates"
     },
@@ -2379,9 +2378,11 @@
       "childViaParent": "via {{name}}",
       "viaIndicator": "↑{{name}}",
       "decisionSummary": "{{count}} not included",
+      "decisionListHeading": "{{count}} excluded or shortened",
       "decisionSummaryTitle": "Context decisions",
       "decisionUnavailable": "Unavailable",
       "decisionTrimmed": "Trimmed by budget",
+      "decisionShortened": "Trimmed by budget",
       "decisionExcluded": "Excluded by policy",
       "decisionMore": "and {{count}} more",
       "policyHiddenHint": "Some Codex entries that do not reach the AI are set to \"Exclude from AI\". Some others were also left out because of the amount limit.",
@@ -5951,6 +5952,7 @@
   "license": {
     "writeBlocked": "Editing is locked without a valid license (reading, search, and export remain available)",
     "settings": {
+      "betaThanks": "Thank you for helping us beta test Grimodex.",
       "statusLabel": "License status",
       "status": {
         "trial": "Trial — {{days}} days left (only days you write count)",

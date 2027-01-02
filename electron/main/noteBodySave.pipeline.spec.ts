@@ -89,6 +89,13 @@ type Backend = NapiBackendLike & {
   shutdownWorkspaceLifecycle(): Promise<string>;
 };
 
+/** 画面が開いた時か最後に保存した時の本文。版だけが進んだ時の保存し直しに使う。 */
+interface SceneBodyBaseline {
+  version: number;
+  contentJson: string;
+  unplacedBeatsDoc: string;
+}
+
 interface RendererModules {
   "@/application/project/currentProjectAuthority": {
     publishCurrentProjectId: typeof publishCurrentProjectId;
@@ -118,7 +125,12 @@ interface RendererModules {
   "@/features/tree/treeStore": {
     useTreeStore: {
       setState(state: { projectId?: string; nodes?: StoreNode[] }): void;
-      getState(): { nodes: StoreNode[] };
+      getState(): {
+        nodes: StoreNode[];
+        reloadTreeOrThrow(projectId: string): Promise<unknown>;
+        deleteNode(id: string): Promise<boolean>;
+        deleteNodes(ids: string[]): Promise<boolean>;
+      };
     };
   };
   "@/features/foreshadow/api": {
@@ -172,7 +184,10 @@ interface RendererModules {
       binding: TreeBinding,
       doc: ProseMirrorNode,
       services: undefined,
-      options: { timelapseDocumentIdentity: TimelapseDocument },
+      options: {
+        timelapseDocumentIdentity: TimelapseDocument;
+        sceneBodyBaseline?: SceneBodyBaseline;
+      },
     ): Promise<{ binding: TreeBinding }>;
   };
   "@/features/editor/persistSceneBody": {
@@ -185,6 +200,34 @@ interface RendererModules {
         timelapseSteps?: readonly unknown[];
       },
     ): Promise<{ contentVersion: number }>;
+  };
+  // 型の読込みで DOM の型が混ざらないよう、ここで形だけを書く。
+  "@testing-library/react": {
+    renderHook<T>(hook: () => T): { result: { current: T }; unmount(): void };
+  };
+  "@/hooks/useAutoSave": {
+    useAutoSave(
+      save: () => Promise<void>,
+      delayMs: number,
+      lifecycle: {
+        documentKey(): { kind: "tree"; id: string; storage: "database" };
+      },
+    ): { schedule(): boolean; cancel(): void; status(): string };
+    flushAutoSavesForEntity(kind: "tree", id: string): Promise<void>;
+    hasPendingOrFailedAutoSaveForEntity(kind: "tree", id: string): boolean;
+    discardAllAutoSaves(): void;
+  };
+  "@/features/tree/deleteConfirmGate": {
+    registerDeleteConfirmGate(gate: () => Promise<boolean>): void;
+  };
+  "@/store/globalHistoryStore": {
+    useGlobalHistoryStore: {
+      getState(): {
+        undo(): Promise<void>;
+        redo(): Promise<void>;
+        clear(): void;
+      };
+    };
   };
   "@/lib/quiescenceProviders": {
     flushQuiescenceProviderStage(stage: "scoped-mutations"): Promise<void>;
@@ -350,11 +393,16 @@ function documentWithSource(
   ]);
 }
 
-async function saveEditor(binding: TreeBinding, doc: ProseMirrorNode) {
+async function saveEditor(
+  binding: TreeBinding,
+  doc: ProseMirrorNode,
+  sceneBodyBaseline?: SceneBodyBaseline,
+) {
   const { saveEditorDocument } = await renderer(
     "@/features/editor/document/saveEditorDocument",
   );
   const saved = await saveEditorDocument(binding, doc, undefined, {
+    ...(sceneBodyBaseline && { sceneBodyBaseline }),
     timelapseDocumentIdentity: {
       projectId: PROJECT,
       domain: "editor",
@@ -641,3 +689,180 @@ it("伏線の印があるノートの版を復元した後も、保存すると�
   await saveEditor((await load(id)).binding, marked("後"));
   expect(await setups()).toEqual([{ from_pos: 2, is_orphan: 0 }]);
 });
+
+it.each(["場面", "メモ", "章", "まとめて"])(
+  "%sを、打った直後に削除して取り消すと、最後の入力まで元のままになる",
+  async (name) => {
+    const tree = await renderer("@/features/tree/api");
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { renderHook } = await renderer("@testing-library/react");
+    const { useAutoSave } = await renderer("@/hooks/useAutoSave");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const { registerDeleteConfirmGate } = await renderer(
+      "@/features/tree/deleteConfirmGate",
+    );
+    registerDeleteConfirmGate(async () => true);
+    const key = { 場面: "s", メモ: "n", 章: "f", まとめて: "m" }[name]!;
+    const node = { projectId: PROJECT, title: name, sortOrder: "a5" };
+    const folder = `typed-${key}-folder`;
+    await tree.createNode({ ...node, id: folder, nodeType: "folder" });
+    const bodies = (["scene", "note"] as const).map((nodeType) => ({
+      id: `typed-${key}-${nodeType}`,
+      nodeType,
+    }));
+    for (const body of bodies) {
+      await tree.createNode({
+        ...node,
+        ...body,
+        ...(name === "章" ? { parentId: folder } : {}),
+      });
+    }
+    await useTreeStore.getState().reloadTreeOrThrow(PROJECT);
+    useGlobalHistoryStore.getState().clear();
+
+    const typed = name === "場面" ? [0] : name === "メモ" ? [1] : [0, 1];
+    const editors = typed.map((index) => {
+      const { id, nodeType } = bodies[index]!;
+      const doc = documentWithSource(`${id} の最後の入力`);
+      const save = async () => {
+        await saveEditor((await load(id, nodeType)).binding, doc);
+      };
+      const editor = renderHook(() =>
+        useAutoSave(save, 60_000, {
+          documentKey: () => ({ kind: "tree", id, storage: "database" }),
+        }),
+      );
+      return { id, editor, content: JSON.stringify(doc.toJSON()) };
+    });
+    const content = async () =>
+      (
+        await rows<{ id: string; content: string }>(
+          `SELECT id, content FROM tree_nodes WHERE id IN (${editors.map(() => "?").join()}) ORDER BY id DESC`,
+          editors.map(({ id }) => id),
+        )
+      ).map((found) => ({ id: found.id, content: found.content }));
+    try {
+      for (const { editor } of editors)
+        expect(editor.result.current.schedule()).toBe(true);
+      const store = useTreeStore.getState();
+      const roots = name === "章" ? [folder] : editors.map(({ id }) => id);
+      expect(
+        name === "まとめて"
+          ? await store.deleteNodes(roots)
+          : await store.deleteNode(roots[0]!),
+      ).toBe(true);
+      expect(await content()).toEqual([]);
+      for (let i = 0; i < roots.length; i++)
+        await useGlobalHistoryStore.getState().undo();
+      expect(await content()).toEqual(
+        editors.map(({ id, content: text }) => ({ id, content: text })),
+      );
+    } finally {
+      for (const { editor } of editors) {
+        editor.result.current.cancel();
+        editor.unmount();
+      }
+    }
+  },
+);
+
+it.each(["版が古い", "一時の失敗", "削除の後の入力"])(
+  "閉じた画面に下書きがある場面（%s）を削除して取り消し、やり直して取り消しても、下書きは本文を置き換えない",
+  async (reason) => {
+    const tree = await renderer("@/features/tree/api");
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { renderHook } = await renderer("@testing-library/react");
+    const autoSave = await renderer("@/hooks/useAutoSave");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const { registerDeleteConfirmGate } = await renderer(
+      "@/features/tree/deleteConfirmGate",
+    );
+    registerDeleteConfirmGate(async () => true);
+    const stale = reason === "版が古い";
+    const late = reason === "削除の後の入力";
+    const id = `closed-draft-${stale ? "stale" : late ? "late" : "failed"}`;
+    await tree.createNode({
+      id,
+      projectId: PROJECT,
+      nodeType: "scene",
+      title: id,
+      sortOrder: "a6",
+    });
+    const loaded = (await load(id, "scene")).binding;
+    const base = stale
+      ? loaded
+      : await saveEditor(loaded, documentWithSource("保存済み"));
+    if (stale) await saveEditor(loaded, documentWithSource("保存済み"));
+    // 製品の画面と同じく、開いた時か最後に保存した時の本文と版を土台に渡す。
+    const [row] = await rows<{ content: string; beats: string }>(
+      "SELECT content, unplaced_beats_doc AS beats FROM tree_nodes WHERE id = ?",
+      [id],
+    );
+    const baseline = {
+      version: base.loadedVersion!,
+      contentJson: stale ? "" : row!.content,
+      unplacedBeatsDoc: row!.beats,
+    };
+    await useTreeStore.getState().reloadTreeOrThrow(PROJECT);
+    useGlobalHistoryStore.getState().clear();
+
+    let offline = reason === "一時の失敗";
+    const editor = renderHook(() =>
+      autoSave.useAutoSave(
+        async () => {
+          if (offline) throw new Error("一時の失敗");
+          await saveEditor(base, documentWithSource("下書き"), baseline);
+        },
+        60_000,
+        { documentKey: () => ({ kind: "tree", id, storage: "database" }) },
+      ),
+    );
+    const body = async () =>
+      (
+        await rows<{ content: string }>(
+          "SELECT content FROM tree_nodes WHERE id = ?",
+          [id],
+        )
+      ).map(({ content }) => content);
+    const saved = [JSON.stringify(documentWithSource("保存済み").toJSON())];
+    const hasDraft = () =>
+      autoSave.hasPendingOrFailedAutoSaveForEntity("tree", id);
+    const leaveDraft = async () => {
+      expect(editor.result.current.schedule()).toBe(true);
+      editor.unmount();
+      await expect(
+        autoSave.flushAutoSavesForEntity("tree", id),
+      ).rejects.toThrow();
+    };
+    try {
+      if (!late) await leaveDraft();
+      expect(await body()).toEqual(saved);
+
+      expect(await useTreeStore.getState().deleteNode(id)).toBe(true);
+      expect(await body()).toEqual([]);
+      if (late) await leaveDraft();
+      offline = false;
+      const history = useGlobalHistoryStore.getState();
+      for (const redo of [false, true]) {
+        if (redo) {
+          await history.redo();
+          expect(await body()).toEqual([]);
+        }
+        await history.undo();
+        expect(await body()).toEqual(saved);
+        // 下書きは、利用者が選ぶまで本文へ書かれずに残る。
+        await expect(
+          autoSave.flushAutoSavesForEntity("tree", id),
+        ).rejects.toThrow("paused");
+        expect(await body()).toEqual(saved);
+        expect(hasDraft()).toBe(true);
+      }
+    } finally {
+      autoSave.discardAllAutoSaves();
+    }
+  },
+);

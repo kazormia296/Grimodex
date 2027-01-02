@@ -39,19 +39,13 @@ it("openMastraAgentTurnGate は製品設定に従う", () => {
       MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN,
     );
   }
-  expect(
-    MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN ||
-      code("./mastraAgentTurnGate.ts").includes(
-        "export function openMastraAgentTurnGate(options: { readonly seam: MastraAgentTurnCiSeam; readonly isPackaged: boolean; }): boolean { return options.seam.active && options.isPackaged === false; }",
-      ),
-  ).toBe(true);
+  expect(code("./mastraAgentTurnGate.ts")).toContain(
+    "export function openMastraAgentTurnGate(options: { readonly seam: MastraAgentTurnCiSeam; readonly isPackaged: boolean; }): boolean { return ( MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN || (options.seam.active && options.isPackaged === false) ); }",
+  );
 });
 
 it("createMastraAgentTurnRoute は本体の判定を使う", () => {
-  expect(
-    MASTRA_AGENT_TURN_PRODUCT_GATE_OPEN ||
-      code("./ipc.ts").includes(
-        "createMastraAgentTurnRoute({ open: mastraTurnOwner?.open ?? openMastraAgentTurnGate({ seam: parseMastraAgentTurnCiSeam(nir1LocalGenerationLaunch), isPackaged: nir1LocalGenerationLaunch.isPackaged, }),",
-      ),
-  ).toBe(true);
+  expect(code("./ipc.ts")).toContain(
+    "createMastraAgentTurnRoute({ open: mastraTurnOwner?.open ?? openMastraAgentTurnGate({ seam: parseMastraAgentTurnCiSeam(nir1LocalGenerationLaunch), isPackaged: nir1LocalGenerationLaunch.isPackaged, }),",
+  );
 });

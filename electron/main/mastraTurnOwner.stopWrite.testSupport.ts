@@ -2,10 +2,12 @@ import { EventEmitter } from "node:events";
 import { afterAll, beforeAll, expect, vi } from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import {
+  HOLD_EVENT_STICKIES,
   type MastraAgentTurnStartRequest,
   parseMastraAgentTurnStartResult,
   type MastraAgentTurnQuestionPayload,
 } from "../shared/mastraAgentTurnWire.js";
+import { screenAnswer } from "./mastraScreenRequest.testSupport.js";
 import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
@@ -62,7 +64,7 @@ export const records = writes.map(({ id, name, input }, i) => {
 interface FixtureCall {
   id: string;
   name: MastraAgentTurnStartRequest["tools"][number];
-  input: object;
+  input: unknown;
 }
 
 /** `calls` は応答ごとの道具の呼び出し。配列の要素は 1 つの応答に並べる。 */
@@ -147,6 +149,7 @@ export function fixture(
       }
       return policyRow(true);
     },
+    abortChatStream: async () => true,
     sendAgentMessage: async () => {
       const blocks = [calls[sends++] ?? []].flat();
       return JSON.stringify(
@@ -205,6 +208,16 @@ export function fixture(
     bindWriteCapability,
     sendWriteCompleted,
     sendQuestion: (sender, question) => {
+      // 付箋の控えは、試験が自分で答える時のほかは、すぐに済ませる。
+      if (
+        question.toolName === HOLD_EVENT_STICKIES &&
+        !overrides.sendQuestion
+      ) {
+        queueMicrotask(
+          () => void owner.answer(context, screenAnswer(question)),
+        );
+        return true;
+      }
       delivery.resolve(question);
       return overrides.sendQuestion?.(sender, question) ?? true;
     },
