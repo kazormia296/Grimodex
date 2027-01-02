@@ -235,7 +235,13 @@ export const shots = {
     file,
     surface: "plot_thread_propose",
     product: () =>
-      proposePlotThreads({ scenes: plotScenes, existingThreads: [] }),
+      proposePlotThreads(
+        { scenes: plotScenes, existingThreads: [] },
+        captureAiOperationAuthority(
+          getCurrentProjectId(),
+          "plot_thread_propose",
+        ),
+      ),
     live: async () => [
       prompts().plotThread.buildProposePlotThreadsPrompt({
         existingList: "(なし)",

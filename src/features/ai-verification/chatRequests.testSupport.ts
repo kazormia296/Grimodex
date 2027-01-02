@@ -189,7 +189,7 @@ export const chatRequests: RequestCase[] = [
             route.resolvedOllamaEndpoint,
           );
         },
-        summaryOptions,
+        { ...summaryOptions, projectId: getCurrentProjectId() },
       ),
     live: summarizationArgs,
   },

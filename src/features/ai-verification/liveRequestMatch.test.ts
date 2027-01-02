@@ -62,7 +62,7 @@ const requests: RequestCase[] = [
     surface: "codex_judgment",
     product: () =>
       judgeCandidates(
-        CANDIDATES.map((c) => ({ ...c, firstSceneId: "scene-1" })),
+        CANDIDATES.map((c) => ({ ...c, firstSceneId: "scene-1", forAi: c })),
         EXISTING.map((e) => ({ ...e, aliases: JSON.stringify(e.aliases) })),
       ),
     live: async () => [judgmentPrompt()],
