@@ -393,7 +393,7 @@ export interface ApplyRenameParams {
   newName: string;
   /** User-confirmed occurrences (caller filters out partial-ruby + unchecked rows). */
   selected: RenameOccurrence[];
-  /** ルビの付いた旧名に付け直すふりがな。空文字ならルビを外して新しい名前だけにする。 */
+  /** 未指定なら各行の読みを残す。空文字ならルビを外して新しい名前だけにする。 */
   rubyReading?: string;
 }
 
@@ -423,7 +423,7 @@ export async function applyRenamePropagation(
       g = { source: s, spans: [] };
       groups.set(key, g);
     }
-    g.spans.push({ from: occ.from, to: occ.to });
+    g.spans.push(occ);
   }
   await dropChangedSceneFiles(groups);
 

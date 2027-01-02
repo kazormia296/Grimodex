@@ -1,9 +1,14 @@
-import { Plugin, PluginKey, type Transaction } from "@tiptap/pm/state";
-import { isHistoryTransaction } from "@tiptap/pm/history";
-import { ReplaceStep } from "@tiptap/pm/transform";
+import {
+  Plugin,
+  PluginKey,
+  type Selection,
+  type Transaction,
+} from "@tiptap/pm/state";
+import { Mapping, ReplaceStep } from "@tiptap/pm/transform";
 import type { EditorView } from "@tiptap/pm/view";
 import { applyRubyToRange } from "../rubyRange";
 import {
+  createAppearsBefore,
   findAutoRuby,
   longestSurface,
   type AutoRubyEntry,
@@ -37,24 +42,29 @@ export interface AutoRubyOptions {
   onAsk: (ask: Extract<AutoRubyResult, { kind: "ask" }>) => void;
 }
 
-/** 作者の打鍵ではない変更（貼り付け、AI の挿入、読み込み、取り消しなど）。 */
-function isNotTyping(tr: Transaction): boolean {
-  const uiEvent: unknown = tr.getMeta("uiEvent");
+/** 変換中の置き換えか、キャレットでの直接入力だけを拾う。 */
+function isTyping(
+  tr: Transaction,
+  step: ReplaceStep,
+  selection: Selection,
+): boolean {
+  const content = step.slice.content;
+  if (
+    tr.steps.length !== 1 ||
+    content.childCount !== 1 ||
+    !content.firstChild?.isText
+  )
+    return false;
+  if (tr.getMeta("composition") !== undefined) return true;
   return (
-    isHistoryTransaction(tr) ||
-    tr.getMeta("paste") !== undefined ||
-    uiEvent === "paste" ||
-    uiEvent === "drop" ||
-    uiEvent === "cut" ||
-    tr.getMeta("programmaticInsert") === true ||
-    tr.getMeta("preventUpdate") !== undefined ||
-    tr.getMeta("addToHistory") === false
+    tr.isGeneric && step.from === selection.from && step.to === selection.to
   );
 }
 
 function nextTyped(
   typed: TypedRange | null,
   tr: Transaction,
+  selection: Selection,
 ): TypedRange | null {
   const meta = tr.getMeta(autoRubyKey) as AutoRubyMeta | undefined;
   if (meta === "clear") return null;
@@ -77,15 +87,16 @@ function nextTyped(
     });
     // 作者の印や書式だけの変更は、字も位置も変えない。
     if (!changes) continue;
-    if (isNotTyping(tr)) return null;
+    if (!(step instanceof ReplaceStep)) return null;
     range = range && mapRange(range, map);
-    if (!(step instanceof ReplaceStep)) continue;
-    const inserted = step.slice.content.textBetween(
-      0,
-      step.slice.content.size,
-      "",
-    );
-    if (!inserted) continue;
+    // 改行は打った範囲を増やさず、直前の名前から離れたことだけを伝える。
+    if (
+      step.slice.openStart &&
+      step.from === step.to &&
+      !step.slice.content.textBetween(0, step.slice.content.size)
+    )
+      continue;
+    if (!isTyping(tr, step, selection)) return null;
     const from = map.map(step.from, -1);
     const to = map.map(step.to, 1);
     range =
@@ -118,8 +129,8 @@ export function createAutoRubyPlugin(
     key: autoRubyKey,
     state: {
       init: () => ({ typed: null }),
-      apply: (tr, value) => {
-        const typed = nextTyped(value.typed, tr);
+      apply: (tr, value, prev) => {
+        const typed = nextTyped(value.typed, tr, prev.selection);
         return typed === value.typed ? value : { typed };
       },
     },
@@ -127,41 +138,55 @@ export function createAutoRubyPlugin(
       let timer: ReturnType<typeof setTimeout> | null = null;
       let delay = TYPING_QUIET_MS;
       let blurred = false;
+      let settling = false;
 
       const arm = () => {
         if (timer !== null) clearTimeout(timer);
         timer = setTimeout(() => {
           timer = null;
-          settle(editorView);
+          settling = true;
+          try {
+            settle(editorView);
+          } finally {
+            settling = false;
+          }
         }, delay);
       };
 
       const settle = (view: EditorView) => {
         if (view.isDestroyed || options.isComposing()) return;
         delay = TYPING_QUIET_MS;
+        const entries = options.getEntries();
+        const mapping = new Mapping();
+        const appearsBefore = createAppearsBefore(
+          view.state.doc,
+          entries,
+          mapping,
+        );
         // 1 回の入力に複数の名前が入ることがある（まとめて確定した時）。
         for (let guard = 0; guard < 50; guard++) {
           const typed = autoRubyKey.getState(view.state)?.typed;
           if (!typed || !view.editable) return;
           const { selection, doc } = view.state;
           const left =
-            blurred ||
-            !selection.empty ||
-            selection.from < typed.from ||
-            selection.from > typed.to;
+            blurred || selection.to < typed.from || selection.from > typed.to;
           const result = findAutoRuby(
             doc,
             typed,
-            left ? null : selection.from,
-            options.getEntries(),
+            left ? null : Math.max(selection.from, typed.from),
+            entries,
             options.shouldAsk,
+            appearsBefore,
           );
           if (result?.kind === "apply") {
             const applied = applyRubyToRange(
               view,
               result,
               result.reading,
-              (tr) => tr.setMeta(autoRubyKey, "keep" satisfies AutoRubyMeta),
+              (tr) => {
+                tr.setMeta(autoRubyKey, "keep" satisfies AutoRubyMeta);
+                mapping.appendMapping(tr.mapping);
+              },
             );
             if (applied) continue;
           }
@@ -171,7 +196,7 @@ export function createAutoRubyPlugin(
             continue;
           }
           // 見終えた所は範囲から外す。長く打ち続けても、見直すのはキャレットの近くだけになる。
-          const from = selection.from - longestSurface(options.getEntries());
+          const from = selection.from - longestSurface(entries);
           if (left || from > typed.from) {
             const meta: AutoRubyMeta = left ? "clear" : { from };
             view.dispatch(view.state.tr.setMeta(autoRubyKey, meta));
@@ -208,7 +233,7 @@ export function createAutoRubyPlugin(
       return {
         update(view, prevState) {
           const typed = autoRubyKey.getState(view.state)?.typed;
-          if (!typed || options.isComposing()) return;
+          if (settling || !typed || options.isComposing()) return;
           if (
             view.state.doc !== prevState.doc ||
             !view.state.selection.eq(prevState.selection)

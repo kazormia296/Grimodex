@@ -6,6 +6,10 @@ import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { buildLintDecorations } from "@/features/editor/LintDecorationPlugin";
+import {
+  autoRubyKey,
+  createAutoRubyPlugin,
+} from "@/features/editor/autoRuby/AutoRubyPlugin";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { CommentMark } from "@/features/editor/CommentMark";
 import { EmphasisDotsMark } from "@/features/editor/EmphasisDotsMark";
@@ -321,6 +325,25 @@ it("親文字と段内改行を含む置換でもルビと改行を残す", asyn
   expect(await fix(diag)).toBe(true);
   expect(editor.getJSON()).toEqual(scene("正隣", "次末"));
 });
+
+it.each([0, 1])(
+  "キャレット位置での Lint の修正（長さ %i）を自動ルビの打鍵に含めない",
+  async (end) => {
+    const [diag] = await scan(() => [diagnostic({ start: 0, end }, "霧島は")]);
+    editor.commands.setTextSelection({ from: 1, to: 1 + end });
+    editor.registerPlugin(
+      createAutoRubyPlugin({
+        getEntries: () => [],
+        isComposing: () => false,
+        shouldAsk: () => false,
+        onAsk: vi.fn(),
+      }),
+    );
+    expect(await fix(diag)).toBe(true);
+    expect(editor.state.doc.firstChild?.textContent).toMatch(/^霧島は/);
+    expect(autoRubyKey.getState(editor.state)?.typed).toBeNull();
+  },
+);
 
 function nextFix(next: WireLintBlock) {
   return diagnostic(oneChar(next.str_offset_start + next.text.indexOf("誤")));

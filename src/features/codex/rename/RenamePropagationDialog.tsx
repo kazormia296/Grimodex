@@ -63,22 +63,24 @@ export function RenamePropagationDialog() {
   );
   const ambiguous = pending?.result.ambiguous ?? false;
 
-  // Default selection: ambiguous → none; otherwise every non-ruby row.
-  // Re-initialised whenever a new rename session opens (idiomatic effect, not
-  // a render-phase setState which can wedge re-renders across sessions).
+  const initialReading =
+    occurrences.find((o) => o.rubyReading)?.rubyReading ?? "";
+  // 読みが分かれる時は、ルビの行を作者が選んだ時だけ改名する。
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [rubyReading, setRubyReading] = useState("");
   useEffect(() => {
     if (!pending) return;
+    const mixed = occurrences.some(
+      (o) => o.rubyReading !== undefined && o.rubyReading !== initialReading,
+    );
     const init: Record<string, boolean> = {};
-    for (const o of pending.result.occurrences) {
-      init[occKey(o)] = !pending.result.ambiguous && !o.ruby;
+    for (const o of occurrences) {
+      init[occKey(o)] =
+        !ambiguous && !o.ruby && !(mixed && o.rubyReading !== undefined);
     }
     setChecked(init);
-    setRubyReading(
-      pending.result.occurrences.find((o) => o.rubyReading)?.rubyReading ?? "",
-    );
-  }, [pending]);
+    setRubyReading(initialReading);
+  }, [pending, occurrences, ambiguous, initialReading]);
 
   const groups = useMemo<Group[]>(() => {
     const labels = kindLabels();
@@ -123,7 +125,7 @@ export function RenamePropagationDialog() {
         oldName: pending.oldName,
         newName: pending.newName,
         selected,
-        rubyReading,
+        rubyReading: rubyReading === initialReading ? undefined : rubyReading,
       });
       close();
     } catch (e) {

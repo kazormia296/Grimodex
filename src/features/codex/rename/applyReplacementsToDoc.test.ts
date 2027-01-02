@@ -55,6 +55,34 @@ describe("applyReplacementsToDoc", () => {
         ],
       });
 
+    it("読みを指定し直さない改名では、それぞれの読みを残す", () => {
+      const readings = ["きりしま", "あいつ"];
+      const editor = editorWith({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: readings.map((annotation) => ({
+              type: "ruby",
+              attrs: { base: "霧島", annotation },
+            })),
+          },
+        ],
+      });
+      const doc = editor.state.doc;
+      const spans = spansOf(doc, "霧島").map((span, i) => ({
+        ...span,
+        rubyReading: readings[i],
+      }));
+      const res = applyReplacementsToDoc(doc, spans, "榛名");
+      expect(res.doc.firstChild!.child(1).attrs).toMatchObject({
+        base: "榛名",
+        annotation: "あいつ",
+      });
+      expect(res.applied).toBe(2);
+      editor.destroy();
+    });
+
     it("親文字とふりがなを書き換え、作者の印を継ぐ", () => {
       const editor = withRuby("霧島");
       const doc = editor.state.doc;

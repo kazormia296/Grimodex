@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { Editor } from "@tiptap/core";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactElement } from "react";
 import { useCodexStore } from "@/features/codex/codexStore";
@@ -54,6 +55,7 @@ describe("useAutoRuby", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     toastShow.mockClear();
+    vi.mocked(toast.dismiss).mockClear();
     registerRubyReading.mockReset().mockResolvedValue(true);
     editor = new Editor({
       extensions: getEditorExtensions({ setMentionPopup: vi.fn() }),
@@ -102,6 +104,37 @@ describe("useAutoRuby", () => {
     await act(async () => shown().action!.onClick());
     expect(registerRubyReading).toHaveBeenCalledWith("k", "霧島", "きりしま");
     expect(ruby()).toBe("きりしま");
+  });
+
+  it.each(["別の場面", "ノート", "設定OFF"])(
+    "%s に移ると質問を閉じ、古い返事を受け付けない",
+    async (next) => {
+      setTargets([target(["きりしま"])]);
+      const hook = renderHook<void, string | null>(
+        (id) => useAutoRuby(editor, id, true),
+        { initialProps: "s1" },
+      );
+      type("霧島は");
+      const answer = shown().action!;
+      if (next === "設定OFF") setSettings({ [SETTING]: "false" });
+      else hook.rerender(next === "ノート" ? null : "s2");
+      expect.soft(toast.dismiss).toHaveBeenCalledWith("auto-ruby-reading");
+      await act(async () => answer.onClick());
+      expect(ruby()).toBeNull();
+      expect(registerRubyReading).not.toHaveBeenCalled();
+    },
+  );
+
+  it("読みの登録中に場面を移ったら、登録後に付けない", async () => {
+    setTargets([target(["きりしま"])]);
+    const hook = renderHook((id: string) => useAutoRuby(editor, id, true), {
+      initialProps: "s1",
+    });
+    type("霧島は");
+    shown().action!.onClick();
+    hook.rerender("s2");
+    await act(async () => {});
+    expect(ruby()).toBeNull();
   });
 
   it("登録できなかった時は、付けない", async () => {
