@@ -580,23 +580,209 @@ fn plot_thread_feed_continues_with_ordinary_writes() {
     assert_eq!(counts(&db), json!([1, 1, 1, 1, 1]));
 }
 
-#[test]
-fn plot_thread_refuses_undo_and_redo_without_changes() {
+fn applied() -> (Database, Value) {
     let (db, plan) = approved();
     let receipt = apply(&db, prepared(&db, &plan)).unwrap();
-    for (key, action) in [
-        (
-            "undo",
-            nx::narrative_extraction_undo_commit
-                as fn(&Database, nx::UndoCommitPayload) -> anyhow::Result<Value>,
-        ),
-        ("redo", nx::narrative_extraction_redo_commit),
-    ] {
-        let request = serde_json::from_value(json!({"projectId":"p","sessionId":"session","requestId":key,"commitId":receipt["commitId"]})).unwrap();
-        refused(
-            action(&db, request),
-            "NEX_PLOT_AGGREGATE_REPLAY_UNSUPPORTED",
-        );
-        assert_eq!(counts(&db), json!([1, 3, 1, 1, 1]));
+    (db, receipt)
+}
+
+fn request(receipt: &Value, key: &str) -> nx::UndoCommitPayload {
+    serde_json::from_value(json!({"projectId":"p","sessionId":"session",
+        "requestId":key,"commitId":receipt["commitId"]}))
+    .unwrap()
+}
+
+fn plot_contents(db: &Database) -> Value {
+    query(db, "SELECT json_array(
+        (SELECT json_group_array(json_array(id,project_id,name,description,color,sort_order,start_node_id,end_node_id))
+         FROM (SELECT * FROM plot_threads ORDER BY id)),
+        (SELECT json_group_array(json_array(id,thread_id,node_id,phase_type,note,sort_order,semantic_key))
+         FROM (SELECT * FROM plot_thread_scene_links ORDER BY id)))")
+}
+
+fn replay_state(db: &Database) -> Value {
+    let records = query(db, "SELECT json_array(
+        (SELECT count(*) FROM plot_thread_branches), (SELECT count(*) FROM plot_thread_plans),
+        (SELECT count(*) FROM change_events), (SELECT count(*) FROM narrative_change_events),
+        (SELECT count(*) FROM narrative_change_transactions), (SELECT count(*) FROM narrative_field_authority),
+        (SELECT count(*) FROM narrative_application_contributions),
+        (SELECT after_json FROM narrative_commit_journals), (SELECT status FROM narrative_apply_commits))");
+    json!([counts(db), plot_contents(db), records])
+}
+
+#[test]
+fn plot_thread_undo_and_redo_restore_approved_contents() {
+    let (db, receipt) = applied();
+    let contents = plot_contents(&db);
+    assert_eq!(counts(&db), json!([1, 3, 1, 1, 1]));
+    let undone = nx::narrative_extraction_undo_commit(&db, request(&receipt, "undo")).unwrap();
+    assert_eq!(undone["status"], "undone");
+    assert_eq!(counts(&db), json!([0, 0, 1, 1, 1]));
+    let redone = nx::narrative_extraction_redo_commit(&db, request(&receipt, "redo")).unwrap();
+    assert_eq!(redone["status"], "redone");
+    assert_eq!(counts(&db), json!([1, 3, 1, 1, 1]));
+    assert_eq!(plot_contents(&db), contents);
+}
+
+#[test]
+fn plot_thread_undo_preserves_other_threads_and_markers() {
+    let (db, plan) = approved();
+    append_thread(&db, "a0");
+    sql(
+        &db,
+        "INSERT INTO plot_thread_scene_links(id,thread_id,node_id,phase_type)
+        SELECT 'other',id,'a','develop' FROM plot_threads",
+    );
+    let other = plot_contents(&db);
+    let receipt = apply(&db, prepared(&db, &plan)).unwrap();
+    assert_eq!(counts(&db), json!([2, 4, 1, 1, 1]));
+    nx::narrative_extraction_undo_commit(&db, request(&receipt, "undo")).unwrap();
+    assert_eq!(counts(&db), json!([1, 1, 1, 1, 1]));
+    assert_eq!(plot_contents(&db), other);
+}
+
+const REPLAY_CONFLICT: &str = "NEX_PLOT_AGGREGATE_REPLAY_UNSUPPORTED";
+
+fn assert_edit_preserved(change: &str) {
+    let (db, receipt) = applied();
+    append_thread(&db, "a1");
+    sql(&db, change);
+    // 削除を始める前に断ることも確かめる。
+    sql(
+        &db,
+        "CREATE TRIGGER stop_delete BEFORE DELETE ON plot_thread_scene_links
+        BEGIN SELECT RAISE(ABORT,'削除開始'); END",
+    );
+    let before = replay_state(&db);
+    refused(
+        nx::narrative_extraction_undo_commit(&db, request(&receipt, "undo")),
+        REPLAY_CONFLICT,
+    );
+    assert_eq!(replay_state(&db), before);
+    refused(
+        nx::narrative_extraction_redo_commit(&db, request(&receipt, "redo")),
+        REPLAY_CONFLICT,
+    );
+    assert_eq!(replay_state(&db), before);
+}
+
+#[test]
+fn plot_thread_refuses_added_marker() {
+    assert_edit_preserved(
+        "INSERT INTO plot_thread_scene_links(id,thread_id,node_id,phase_type)
+        SELECT 'added',id,'d','develop' FROM plot_threads WHERE name='旅'",
+    );
+}
+
+#[test]
+fn plot_thread_refuses_changed_or_deleted_marker() {
+    assert_edit_preserved("UPDATE plot_thread_scene_links SET note='追記' WHERE node_id='b'");
+    assert_edit_preserved("DELETE FROM plot_thread_scene_links WHERE node_id='c'");
+    assert_edit_preserved("UPDATE plot_thread_scene_links SET id='other' WHERE node_id='a'");
+}
+
+#[test]
+fn plot_thread_refuses_branches_in_either_direction() {
+    for (from, to) in [("旅", "別の筋"), ("別の筋", "旅")] {
+        assert_edit_preserved(&format!(
+            "INSERT INTO plot_thread_branches
+            (id,project_id,from_thread_id,to_thread_id,at_node_id,kind)
+            SELECT 'branch','p',a.id,b.id,'a','branch' FROM plot_threads a,plot_threads b
+            WHERE a.name='{from}' AND b.name='{to}'"
+        ));
     }
+}
+
+#[test]
+fn plot_thread_refuses_author_plan() {
+    assert_edit_preserved(
+        "INSERT INTO plot_thread_plans(id,thread_id,sort_order)
+        SELECT 'plan',id,'a0' FROM plot_threads WHERE name='旅'",
+    );
+}
+
+#[test]
+fn plot_thread_refuses_renamed_or_edited_thread() {
+    assert_edit_preserved("UPDATE plot_threads SET name='帰郷',version=version+1 WHERE name='旅'");
+    assert_edit_preserved("UPDATE plot_threads SET description='追記' WHERE name='旅'");
+}
+
+#[test]
+fn plot_thread_redo_refuses_reused_ids_and_moved_scenes() {
+    for change in [
+        "INSERT INTO plot_threads(id,project_id,name) SELECT json_extract(after_json,'$.entities[0].entityId'),'p','新しい筋' FROM narrative_commit_journals",
+        "INSERT INTO plot_thread_scene_links(id,thread_id,node_id,phase_type)
+         SELECT json_extract(after_json,'$.entities[1].entityId'),t.id,'d','turn' FROM narrative_commit_journals,plot_threads t",
+        "UPDATE tree_nodes SET project_id='q' WHERE id='a'",
+    ] {
+        let (db, receipt) = applied();
+        nx::narrative_extraction_undo_commit(&db, request(&receipt, "undo")).unwrap();
+        append_thread(&db, "a1");
+        sql(&db, change);
+        let before = replay_state(&db);
+        refused(
+            nx::narrative_extraction_redo_commit(&db, request(&receipt, "redo")),
+            REPLAY_CONFLICT,
+        );
+        assert_eq!(replay_state(&db), before);
+    }
+}
+
+#[test]
+fn plot_thread_redo_appends_only_when_order_is_taken() {
+    let (db, receipt) = applied();
+    nx::narrative_extraction_undo_commit(&db, request(&receipt, "undo")).unwrap();
+    append_thread(&db, "a0");
+    append_thread(&db, "a4");
+    nx::narrative_extraction_redo_commit(&db, request(&receipt, "redo")).unwrap();
+    assert_eq!(
+        query(
+            &db,
+            "SELECT json_array(sort_order) FROM plot_threads WHERE name='旅'"
+        ),
+        json!(["a5"])
+    );
+    nx::narrative_extraction_undo_commit(&db, request(&receipt, "again")).unwrap();
+    append_thread(&db, "a7");
+    nx::narrative_extraction_redo_commit(&db, request(&receipt, "repeat")).unwrap();
+    assert_eq!(
+        query(
+            &db,
+            "SELECT json_array(sort_order) FROM plot_threads WHERE name='旅'"
+        ),
+        json!(["a5"])
+    );
+}
+
+#[test]
+fn plot_thread_redo_keeps_free_orders_in_the_same_commit() {
+    let (db, mut plan) = approved();
+    plan.applications.push(other_application(&db));
+    let prepared = prepare(&db, plan).unwrap();
+    let payload = serde_json::from_value(json!({"projectId":"p","requestId":"request",
+        "sessionId":"session","preparedCommitId":prepared["preparedCommitId"]}))
+    .unwrap();
+    let receipt = apply(&db, payload).unwrap();
+    nx::narrative_extraction_undo_commit(&db, request(&receipt, "undo")).unwrap();
+    append_thread(&db, "a0");
+    nx::narrative_extraction_redo_commit(&db, request(&receipt, "redo")).unwrap();
+    assert_eq!(counts(&db), json!([3, 6, 2, 2, 1]));
+    assert_eq!(
+        query(&db, "SELECT json_group_array(sort_order) FROM (SELECT t.sort_order FROM narrative_apply_operations o
+            JOIN plot_threads t ON o.result_entity_id=t.id ORDER BY o.operation_index)"),
+        json!(["a2", "a1"])
+    );
+}
+
+#[test]
+fn plot_thread_failed_second_deletion_keeps_all_records() {
+    let (db, receipt) = applied();
+    let before = replay_state(&db);
+    sql(&db, "CREATE TRIGGER stop_second BEFORE DELETE ON plot_thread_scene_links
+        WHEN (SELECT count(*) FROM plot_thread_scene_links)=2 BEGIN SELECT RAISE(ABORT,'二つ目の削除'); END");
+    refused(
+        nx::narrative_extraction_undo_commit(&db, request(&receipt, "undo")),
+        "二つ目の削除",
+    );
+    assert_eq!(replay_state(&db), before);
 }
