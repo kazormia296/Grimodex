@@ -283,6 +283,23 @@ describe("list_codex_tags", () => {
       expect(JSON.stringify(search)).not.toContain("hid-only");
     },
   );
+
+  it.each([
+    ["s1", []],
+    ["s3", [{ id: "t-released", name: "released", usageCount: 1 }]],
+  ])(
+    "lists a tag used only by an entry a Phase releases from that scene on (scene=%s)",
+    async (scene, expected) => {
+      const h = harness({ scene, tags: false });
+      h.sqlite.exec(`
+      insert into codex_tags values
+        ('t-released', 'p-a', 'released', null, null, '${T}');
+      insert into codex_entry_tags values ('rel', 't-released');
+    `);
+      const result = await listCodexTags(h.ctx, {});
+      expect(result.content).toEqual(expected);
+    },
+  );
 });
 
 describe("the order of the checks: arguments, then the project, then the reads", () => {
