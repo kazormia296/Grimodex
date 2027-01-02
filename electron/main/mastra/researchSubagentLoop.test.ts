@@ -181,6 +181,7 @@ function fixture() {
     countTokens: (text: string) => text.length,
     tokenBudget: 4000,
     maxToolCalls: 6,
+    inputWindowTokens: 1_000_000,
     toolDefinitions,
     bindings,
     send,
@@ -382,6 +383,55 @@ it("親ではなく調べ役の予算で道具の結果を切る", async () => {
   expect(f.send.mock.calls[1][0].messages.at(-1)?.content).toBe(
     `${"a".repeat(500)}...[truncated: 元 800 tokens]`,
   );
+});
+
+it("窓を超える時は道具を外し、それでも超える時は結果を短くしてまとめさせる", async () => {
+  const text = "a".repeat(400);
+  const run = async (inputWindowTokens = 1_000_000) => {
+    const f = fixture();
+    f.execute.mockResolvedValue({ text, tokensUsed: 1, summary: "found" });
+    f.send
+      .mockResolvedValueOnce(response("", "search_events"))
+      .mockResolvedValue(response("まとめ"));
+    const countTokens = vi.fn((value: string) => value.length);
+    const result = await f.run({ inputWindowTokens, countTokens });
+    const counts = countTokens.mock.calls.filter(
+      ([value]) => value === f.instructions,
+    ).length;
+    return { f, result, counts, estimated: result.usage.estimatedInputTokens! };
+  };
+  const first = fixture();
+  const firstSend = (await first.run()).usage.estimatedInputTokens!;
+  const whole = await run();
+  const needed = whole.estimated - firstSend;
+  const sentTools = JSON.stringify(whole.f.send.mock.calls[1]![0].tools).length;
+
+  const fits = await run(needed);
+  expect(fits.f.send.mock.calls[1]![0].messages).toEqual(
+    whole.f.send.mock.calls[1]![0].messages,
+  );
+  expect(fits.f.send.mock.calls[1]![0].tools).not.toEqual([]);
+
+  const closed = await run(needed - 1);
+  const last = closed.f.send.mock.calls[1]![0];
+  expect(last.tools).toEqual([]);
+  expect(last.messages.at(-2)?.content).toBe(text);
+  expect(last.messages.at(-1)).toMatchObject({
+    role: "user",
+    content: "summarize",
+  });
+  expect(closed.result).toMatchObject({ status: "completed", toolCalls: 1 });
+
+  const window = needed - sentTools - 100;
+  const cut = await run(window);
+  const shortened = cut.f.send.mock.calls[1]![0].messages.at(-2)!.content;
+  expect(shortened).toMatch(/^a+\.\.\.\[truncated: /);
+  expect(shortened.length).toBeLessThan(text.length);
+  expect(cut.estimated - firstSend).toBeLessThanOrEqual(window);
+  // 数え直しでも、変わらない指示は 1 回の送信につき 1 回だけ数える。
+  expect(whole.counts).toBe(2);
+  expect(cut.counts).toBe(2);
+  expect(cut.result).toMatchObject({ status: "completed", toolCalls: 1 });
 });
 
 it("宣言外の登録済み道具は実行せず、次の送信に断りを載せる", async () => {
