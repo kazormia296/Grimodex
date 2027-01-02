@@ -13,6 +13,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { useCodexStore } from "@/features/codex/codexStore";
 import { beginNoteExclusion } from "@/features/tree/noteAiVisibility";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { publishTreeNodeMutation } from "@/lib/treeNodeMutationRegistry";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as api from "./api";
 import { ForeshadowPanel } from "./ForeshadowPanel";
@@ -227,6 +228,65 @@ it("離れた印の間は省き、隣り合う印や段落を保つ。前後が�
   );
 });
 
+it("空の段落や改行だけを挟む印の間に省略の印を入れない", async () => {
+  h.body.mockResolvedValue(
+    saved(
+      paragraph(marked("一"), { type: "hardBreak" }, marked("二")),
+      paragraph(),
+      paragraph(marked("三")),
+    ),
+  );
+  await click();
+  expect(excerpt()).toBe("<<<Setup の文>>>\n一\n二\n三");
+});
+
+describe("本文中のビート", () => {
+  const beat = (...content: unknown[]) => ({ type: "sceneBeat", content });
+
+  it("前後・印の間・印の中のビートを外し、500字はビート抜きで数える", async () => {
+    const before = "前".repeat(500);
+    const after = "後".repeat(500);
+    h.body.mockResolvedValue(
+      saved(
+        paragraph(text("外" + before)),
+        beat(text("構成メモ1")),
+        paragraph(marked("一")),
+        beat(text("構成メモ2")),
+        paragraph(marked("二")),
+        beat(marked("構成メモ3")),
+        {
+          type: "generatedProseBlock",
+          content: [
+            beat(text("構成メモ4")),
+            paragraph(marked("三"), text(after + "外")),
+          ],
+        },
+      ),
+    );
+    await click();
+    expect(excerpt()).toBe(
+      `<<<前の文>>>\n${before}\n<<<Setup の文>>>\n一\n二\n三\n<<<後の文>>>\n${after}`,
+    );
+    expect(prompt()).not.toContain("構成メモ");
+  });
+
+  it.each([true, false])(
+    "ビートの中だけの Setup は送らず評価失敗を通知する（前後の本文=%s）",
+    async (around) => {
+      const prose = around ? [paragraph(text("本文"))] : [];
+      h.body.mockResolvedValue(
+        saved(...prose, beat(text("構成"), marked("メモ")), ...prose),
+      );
+      await click();
+      expect(h.send).not.toHaveBeenCalled();
+      expect(api.updateSetup).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        "AI評価の取得に失敗しました",
+      );
+    },
+  );
+});
+
 it("見出しと同じ記号があれば全見出しの記号を揃えて増やし、本文は変えない", async () => {
   h.project.mockResolvedValue({ language: "en" });
   h.body.mockResolvedValue(
@@ -305,6 +365,20 @@ it("対象の印が保存済みの本文になければ送らず評価失敗を�
   );
 });
 
+it("評価の保存中に作品が替わったら、画面に反映せず知らせない", async () => {
+  vi.mocked(api.updateSetup).mockImplementationOnce(async () => {
+    publishCurrentProjectId("other");
+    return item;
+  });
+  await click();
+  expect(api.updateSetup).toHaveBeenCalledOnce();
+  expect(
+    useForeshadowStore.getState().setupsByForeshadowId.f?.[0]?.aiReasoning ??
+      null,
+  ).toBe(setup.aiReasoning ?? null);
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
 it("見える場面もあるが評価対象が除外ノートならその旨だけを知らせる", async () => {
   h.placements.mockResolvedValue({ rows: [scene, hidden] });
   vi.mocked(api.listSetups).mockResolvedValue([{ ...setup, sceneId: "note" }]);
@@ -352,6 +426,67 @@ it("Setup がまだ無くても提案できる", async () => {
 });
 
 describe.each([evaluate, propose])("%s", (button) => {
+  it.each([false, true])(
+    "除外ノートの本文の保存で更新時刻が進んでも判定できる（除外だけ=%s）",
+    async (only) => {
+      const updatedAt = "2027-01-01T00:00:00.000Z";
+      useTreeStore.setState(({ nodes }) => ({
+        nodes: nodes.map((n) => ({
+          ...n,
+          projectId: "p",
+          updatedAt,
+          ...(n.id === "note" ? { contextMode: "hidden" as const } : {}),
+        })),
+      }));
+      const saved = "2027-01-02T00:00:00.000Z";
+      h.save.mockImplementation(async () =>
+        publishTreeNodeMutation({
+          workspacePath: "workspace",
+          workspaceOpenRevision: 1,
+          projectId: "p",
+          nodeId: "note",
+          updatedAt: saved,
+        }),
+      );
+      h.placements.mockResolvedValue({
+        rows: only ? [hidden] : [scene, hidden],
+      });
+      await click(button);
+      expect(
+        useTreeStore.getState().nodes.find((n) => n.id === "note")?.updatedAt,
+      ).toBe(saved);
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(h.send).toHaveBeenCalledTimes(only ? 0 : 1);
+      expect(vi.mocked(toast.info).mock.calls.map((c) => c[1]?.id)).toEqual(
+        only ? ["foreshadow.store.setupsHidden"] : [],
+      );
+    },
+  );
+
+  it.each(["作品の切り替え", "作業場の開き直し"])(
+    "送信後の%sでは結果を書かず、何も知らせない",
+    async (change) => {
+      const answer = await h.send();
+      h.send.mockClear();
+      h.send.mockImplementationOnce(async () => {
+        if (change === "作品の切り替え") publishCurrentProjectId("other");
+        else
+          setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 2 });
+        return answer;
+      });
+      await click(button);
+      expect(h.send).toHaveBeenCalledOnce();
+      expect(api.updateSetup).not.toHaveBeenCalled();
+      const state = useForeshadowStore.getState();
+      expect(state.proposeResults).toEqual({});
+      expect(state.setupsByForeshadowId.f?.[0]?.aiReasoning ?? null).toBe(
+        setup.aiReasoning ?? null,
+      );
+      expect(toast.info).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+
   it("除外ノートだけなら送らず、理由を一度だけ知らせる", async () => {
     h.placements.mockResolvedValue({ rows: [hidden, hidden] });
     vi.mocked(api.listSetups).mockResolvedValue([

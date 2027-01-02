@@ -7,6 +7,7 @@ const mockBlockIfPolicyOff = vi.hoisted(() => vi.fn(() => false));
 vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageWithThinking: mockSendChatMessageWithThinking,
 }));
+vi.mock("@/features/project/api", () => ({ getProject: async () => null }));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: mockBlockIfPolicyOff,
 }));

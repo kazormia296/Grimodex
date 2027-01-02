@@ -53,7 +53,9 @@ export async function proposalInput(req: ProposeRequest) {
 type SetupPart = { marked: boolean; node: JSONContent };
 
 // 段落や入れ子を残したまま、対象の印が切り替わる所だけで doc を分ける。
+// 本文中のビートは読者が読まない構成メモなので、印の中でも外す。
 function splitSetup(node: JSONContent, setupId: string): SetupPart[] {
+  if (node.type === "sceneBeat") return [];
   if (
     !node.content?.length ||
     node.type === "mention" ||
@@ -91,9 +93,19 @@ function setupExcerpt(
   // 分割した段落の終端に変換が補った改行だけを外す。本文の空白は削らない。
   const read = ({ node }: SetupPart) =>
     prosemirrorToSceneText(JSON.stringify(node), names).replace(/\n$/, "");
-  const marked = parts.filter((part) => part.marked).map(read);
-  if (!marked.some((text) => text.length))
-    throw new Error("missing-setup-text");
+  let marked = "";
+  let skipped = false;
+  for (const part of parts) {
+    const text = read(part);
+    if (!part.marked) skipped ||= text.length > 0;
+    else if (text) {
+      // 空の段落や改行だけを挟む印の間には、省略の印を入れない。
+      if (marked) marked += skipped ? "\n…\n" : "\n";
+      marked += text;
+      skipped = false;
+    }
+  }
+  if (!marked) throw new Error("missing-setup-text");
   const first = parts[0];
   const last = parts.at(-1)!;
   const before = first.marked
@@ -102,7 +114,7 @@ function setupExcerpt(
   const after = last.marked
     ? ""
     : Array.from(read(last)).slice(0, 500).join("");
-  const texts = [before, marked.join("\n…\n"), after];
+  const texts = [before, marked, after];
   const headings =
     lang === "en"
       ? ["Text before", "Setup text", "Text after"]

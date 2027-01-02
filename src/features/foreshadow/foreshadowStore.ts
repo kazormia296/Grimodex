@@ -210,11 +210,18 @@ function foreshadowAiScope(projectId: string) {
   const inScope = foreshadowScope(projectId);
   const isCurrent = () => inScope() && getProjectRevision() === revision;
   // 保存値での判定後に始まった除外も、一度外して戻した除外も、送出時に止める。
-  const hiddenBeforeRead = new Map(
-    listTreeNodes()
-      .filter(isNoteHiddenFromAi)
-      .map((n) => [n.id, n.updatedAt]),
-  );
+  const hiddenNotes = () =>
+    new Map(
+      listTreeNodes()
+        .filter(isNoteHiddenFromAi)
+        .map((n) => [n.id, n.updatedAt]),
+    );
+  let hiddenBeforeRead = hiddenNotes();
+  // 本文の保存も更新時刻を進めるため、保存の後、可視性を読む前に控え直す。
+  const saveBeforeRead = async (sceneId: string) => {
+    await saveScene(sceneId);
+    hiddenBeforeRead = hiddenNotes();
+  };
   const canSend = () =>
     isCurrent() &&
     !listTreeNodes().some(
@@ -225,7 +232,7 @@ function foreshadowAiScope(projectId: string) {
             (!hiddenBeforeRead.has(n.id) ||
               hiddenBeforeRead.get(n.id) !== n.updatedAt))),
     );
-  return { isCurrent, canSend };
+  return { isCurrent, canSend, saveBeforeRead };
 }
 
 async function visibleForSetupAi(
@@ -903,14 +910,16 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     );
     if (!item || !setup || setup.isOrphan || evaluatingSetupIds.has(setupId))
       return;
-    const { isCurrent, canSend } = foreshadowAiScope(item.projectId);
+    const { isCurrent, canSend, saveBeforeRead } = foreshadowAiScope(
+      item.projectId,
+    );
     set((s) => ({
       evaluatingSetupIds: new Set([...s.evaluatingSetupIds, setupId]),
     }));
     try {
       if (!canSend()) throw new Error("send-authority-lost");
       const { sceneId } = setup;
-      await saveScene(sceneId);
+      await saveBeforeRead(sceneId);
       if (!(await visibleForSetupAi(item, canSend))) return;
       if (await blockHiddenNote(sceneId)) return;
       const body = await loadSceneFull(sceneId);
@@ -1007,7 +1016,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
-    const { isCurrent, canSend } = foreshadowAiScope(foreshadow.projectId);
+    const { isCurrent, canSend, saveBeforeRead } = foreshadowAiScope(
+      foreshadow.projectId,
+    );
     set((s) => ({
       proposingForForeshadowIds: new Set([
         ...s.proposingForForeshadowIds,
@@ -1020,7 +1031,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       // (ChatPanel.handleSend と同じ仕組み)。
       if (!canSend()) throw new Error("send-authority-lost");
       const activeSceneId = getActiveTreeSceneId();
-      if (activeSceneId) await saveScene(activeSceneId);
+      if (activeSceneId) await saveBeforeRead(activeSceneId);
       if (!(await visibleForSetupAi(foreshadow, canSend))) return;
 
       // 回収場面より前の場面は読む順（木の DFS 順）で決める。sortOrder は親ごとの
@@ -1390,7 +1401,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   auditChapter: async (chapterId) => {
     if (get().auditingChapterIds.has(chapterId)) return;
     const projectId = getCurrentProjectId();
-    const { isCurrent, canSend } = foreshadowAiScope(projectId);
+    const { isCurrent, canSend, saveBeforeRead } = foreshadowAiScope(projectId);
 
     set((s) => ({
       auditingChapterIds: new Set([...s.auditingChapterIds, chapterId]),
@@ -1400,7 +1411,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       // DB content を読む前に、編集中シーンの debounce 未 flush 保存を確定させる
       // (ChatPanel.handleSend と同じ仕組み)。
       const activeSceneId = getActiveTreeSceneId();
-      if (activeSceneId) await saveScene(activeSceneId);
+      if (activeSceneId) await saveBeforeRead(activeSceneId);
 
       const nodes = listTreeSceneSummaries();
       const sceneNodes = nodes
