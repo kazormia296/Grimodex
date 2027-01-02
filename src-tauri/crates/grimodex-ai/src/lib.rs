@@ -7370,43 +7370,18 @@ mod tests {
         assert!(body.get("max_completion_tokens").is_none());
     }
 
+    /// 画面側の `isReasoningModelName` も同じ file を見る。規則を変える時は両方を直す。
     #[test]
     fn test_is_openrouter_reasoning_model() {
-        // 推論モデル(provider プレフィックス有無どちらも検出する)。
-        for m in [
-            "openai/gpt-5",
-            "openai/gpt-5-mini",
-            "openai/gpt-5-pro",
-            "gpt-5",
-            "openai/gpt-5-2025-08-01", // 日付サフィックスでも検出
-            "openai/gpt-5.1",
-            "openai/gpt-6-luna", // 次の世代も検出(4096 で JSON が切れた)
-            "gpt-6",
-            "openai/gpt-7-mini",
-            "openai/o1",
-            "openai/o1-mini",
-            "openai/o3-mini",
-            "openai/o4-mini",
-            "deepseek/deepseek-r1",
-            "deepseek-r1",
-        ] {
-            assert!(is_openrouter_reasoning_model(m), "expected reasoning: {m}");
-        }
-        // 非 reasoning(gpt-5-chat は明示除外・その他通常モデル)。
-        for m in [
-            "openai/gpt-5-chat",
-            "gpt-5-chat",
-            "openai/gpt-6-chat",
-            "openai/gpt-4o-mini",
-            "openai/gpt-4.1",
-            "openai/gpt-4o",
-            "anthropic/claude-opus-4-8",
-            "meta-llama/llama-3.1-70b-instruct",
-        ] {
-            assert!(
-                !is_openrouter_reasoning_model(m),
-                "expected non-reasoning: {m}"
-            );
+        let names: BTreeMap<String, Vec<String>> = serde_json::from_str(include_str!(
+            "../../../../src/features/ai-context/__fixtures__/reasoning-model-names.json"
+        ))
+        .unwrap();
+        for (kind, expected) in [("reasoning", true), ("other", false)] {
+            assert!(!names[kind].is_empty());
+            for m in &names[kind] {
+                assert_eq!(is_openrouter_reasoning_model(m), expected, "{kind}: {m}");
+            }
         }
     }
 

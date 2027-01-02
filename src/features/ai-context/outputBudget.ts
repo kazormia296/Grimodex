@@ -3,6 +3,8 @@ import type { AiProvider } from "@/features/chat/types";
 const DEFAULT_VISIBLE_OUTPUT_TOKENS = 4_096;
 const DEFAULT_REASONING_RESERVATION_TOKENS = 32_000;
 const MINIMUM_INPUT_HEADROOM_TOKENS = 1_024;
+/** 推論の分まで出力を取っても、入力が十分に残る窓。窓が分からないモデルは 8,000 として扱う。 */
+const ROOMY_CONTEXT_WINDOW_TOKENS = 128_000;
 
 interface ThinkingLike {
   thinking?: {
@@ -48,15 +50,23 @@ function modelBasename(model: string): string {
   return model.split("/").at(-1) ?? model;
 }
 
-function isReasoningModelName(model: string): boolean {
+/**
+ * 推論の token も出力の上限に数えるモデルの名前か。gpt は世代が 5 以上で、`-chat` を除く。
+ * Rust の `is_openrouter_reasoning_model` と同じ規則にする（`reasoning-model-names.json`）。
+ */
+export function isReasoningModelName(model: string): boolean {
   const name = modelBasename(model);
-  if (name.startsWith("gpt-5-chat")) return false;
+  const gpt = /^gpt-(\d+)(.*)$/.exec(name);
+  if (gpt) return Number(gpt[1]) >= 5 && !gpt[2]!.startsWith("-chat");
+  return /^(?:o1|o3|o4|deepseek-r1)/.test(name);
+}
+
+/** 名前だけで、推論の分の出力を取るモデルか。gpt の世代 6 以降は、窓が足りる時だけ取る。 */
+function reservesReasoningByName(input: ResolveOutputBudgetPlanInput): boolean {
   return (
-    name.startsWith("gpt-5") ||
-    name.startsWith("o1") ||
-    name.startsWith("o3") ||
-    name.startsWith("o4") ||
-    name.startsWith("deepseek-r1")
+    isReasoningModelName(input.model) &&
+    (input.contextWindow >= ROOMY_CONTEXT_WINDOW_TOKENS ||
+      !/^gpt-(?!5)/.test(modelBasename(input.model)))
   );
 }
 
@@ -158,18 +168,25 @@ export function resolveOutputBudgetPlan(
         : visibleOutputTokens;
   } else if (usesResponsesApi(input)) {
     const reasoningActive =
-      (input.reserveAgentReasoning && input.contextWindow >= 128_000) ||
+      (input.reserveAgentReasoning &&
+        input.contextWindow >= ROOMY_CONTEXT_WINDOW_TOKENS) ||
       input.thinking?.reasoningEnabled === true ||
       (input.thinking?.reasoningEnabled === false &&
         supportsReasoningNone(input.model)) ||
-      isReasoningModelName(input.model);
+      reservesReasoningByName(input);
     requestMaxOutputTokens = reasoningActive
       ? reasoningReservationTokens
       : visibleOutputTokens;
   } else {
-    requestMaxOutputTokens = isReasoningModelName(input.model)
-      ? reasoningReservationTokens
-      : visibleOutputTokens;
+    // 推論を頼むと、考える分も上限に数えられる。Ollama の窓は、実際に使う大きさとは限らない。
+    const asksReasoning =
+      input.thinking?.reasoningEnabled === true &&
+      input.provider !== "ollama" &&
+      input.contextWindow >= ROOMY_CONTEXT_WINDOW_TOKENS;
+    requestMaxOutputTokens =
+      asksReasoning || reservesReasoningByName(input)
+        ? reasoningReservationTokens
+        : visibleOutputTokens;
   }
 
   requirePositiveSafeInteger(requestMaxOutputTokens, "requestMaxOutputTokens");
