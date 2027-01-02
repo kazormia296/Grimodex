@@ -8,7 +8,19 @@ vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageWithThinking: mockSendChatMessageWithThinking,
 }));
 
+vi.mock("@/features/project/api", () => ({ getProject: async () => null }));
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
+
 import { auditChapter, type ChapterAuditRequest } from "./api";
+
+const operation = {
+  projectId: "p",
+  expectedWorkspacePath: "/workspace",
+  resourceId: "foreshadow_audit_chapter",
+  operationId: "operation",
+};
 
 const BASE_REQ: ChapterAuditRequest = {
   chapterId: "ch-1",
@@ -53,7 +65,7 @@ describe("auditChapter", () => {
       thinkingBlocks: [],
     });
 
-    const result = await auditChapter(BASE_REQ);
+    const result = await auditChapter(BASE_REQ, operation);
     expect(result).toHaveLength(1);
     expect(result[0]).toMatchObject({
       suggestedTitle: "赤いスカーフの伏線",
@@ -68,7 +80,7 @@ describe("auditChapter", () => {
       thinkingBlocks: [],
     });
 
-    await expect(auditChapter(BASE_REQ)).resolves.toEqual([]);
+    await expect(auditChapter(BASE_REQ, operation)).resolves.toEqual([]);
   });
 
   it("excludes candidates with invalid confidence values", async () => {
@@ -96,7 +108,7 @@ describe("auditChapter", () => {
       thinkingBlocks: [],
     });
 
-    const result = await auditChapter(BASE_REQ);
+    const result = await auditChapter(BASE_REQ, operation);
     expect(result).toHaveLength(1);
     expect(result[0].suggestedTitle).toBe("valid");
   });
@@ -125,7 +137,7 @@ describe("auditChapter", () => {
       ],
     };
 
-    await auditChapter(req);
+    await auditChapter(req, operation);
 
     const calledWith = mockSendChatMessageWithThinking.mock.calls[0]?.[0];
     expect(calledWith).toBeDefined();
@@ -138,7 +150,7 @@ describe("auditChapter", () => {
     mockSendChatMessageWithThinking.mockResolvedValue({
       text: '{"candidates":[]}',
     });
-    await auditChapter({
+    const req = {
       chapterId: "ch-1",
       scenes: [
         {
@@ -156,7 +168,8 @@ describe("auditChapter", () => {
           summary: "テストの概要",
         },
       ],
-    });
+    };
+    await auditChapter(req, operation);
 
     const prompt =
       mockSendChatMessageWithThinking.mock.calls[0]?.[0][0].content;
@@ -173,7 +186,7 @@ describe("auditChapter", () => {
       ],
     };
 
-    const result = await auditChapter(req);
+    const result = await auditChapter(req, operation);
 
     expect(mockSendChatMessageWithThinking).not.toHaveBeenCalled();
     expect(result).toEqual([]);
@@ -197,7 +210,7 @@ describe("auditChapter", () => {
       thinkingBlocks: [],
     });
 
-    const result = await auditChapter(BASE_REQ);
+    const result = await auditChapter(BASE_REQ, operation);
     expect(result[0].similarToExistingForeshadowId).toBe("existing-fid");
   });
 
@@ -213,7 +226,7 @@ describe("auditChapter", () => {
       thinkingBlocks: [],
     });
 
-    await auditChapter(BASE_REQ);
+    await auditChapter(BASE_REQ, operation);
 
     const calledWith = mockSendChatMessageWithThinking.mock.calls[0]?.[0];
     expect(calledWith).toBeDefined();

@@ -13,6 +13,7 @@ import { IpcInvokeError } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
 import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 // ── Fixtures ────────────────────────────────────────────────────────
@@ -224,6 +225,7 @@ describe("foreshadowStore", () => {
   beforeEach(() => {
     // 作成と再生の続きは、今の作品が行の作品と同じ時だけ一覧と履歴に入る。
     publishCurrentProjectId("proj-1");
+    useWorkspaceStore.setState({ activeWorkspacePath: "workspace" });
     vi.clearAllMocks();
     mockCreateForeshadow.mockReset();
     mockApplyUndoJournal.mockReset().mockResolvedValue(undefined);

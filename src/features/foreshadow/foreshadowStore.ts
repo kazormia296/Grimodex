@@ -25,6 +25,7 @@ import {
   getCreateResultMetadata,
   isCreateResultEntityPresent,
 } from "@/lib/createResultMetadata";
+import { captureAiOperationAuthority } from "@/features/ai-audit/projectScope";
 import { loadSceneContents, loadSceneFull } from "@/features/tree/api";
 import {
   blockHiddenNote,
@@ -927,10 +928,14 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     const { isCurrent, canSend, saveBeforeRead } = foreshadowAiScope(
       item.projectId,
     );
-    set((s) => ({
-      evaluatingSetupIds: new Set([...s.evaluatingSetupIds, setupId]),
-    }));
     try {
+      const operation = captureAiOperationAuthority(
+        item.projectId,
+        "foreshadow_evaluate_setup_strength",
+      );
+      set((s) => ({
+        evaluatingSetupIds: new Set([...s.evaluatingSetupIds, setupId]),
+      }));
       if (!canSend()) throw new Error("send-authority-lost");
       const { sceneId } = setup;
       await saveBeforeRead(sceneId);
@@ -946,6 +951,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
           content: body.content,
           foreshadowIntent: item.intent ?? "",
         },
+        operation,
         canSend,
       );
       if (!isCurrent()) return;
@@ -1033,14 +1039,18 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     const { isCurrent, canSend, saveBeforeRead } = foreshadowAiScope(
       foreshadow.projectId,
     );
-    set((s) => ({
-      proposingForForeshadowIds: new Set([
-        ...s.proposingForForeshadowIds,
-        foreshadowId,
-      ]),
-    }));
-
     try {
+      const operation = captureAiOperationAuthority(
+        foreshadow.projectId,
+        "foreshadow_propose_past_setups",
+      );
+      set((s) => ({
+        proposingForForeshadowIds: new Set([
+          ...s.proposingForForeshadowIds,
+          foreshadowId,
+        ]),
+      }));
+
       // DB content を読む前に、編集中シーンの debounce 未 flush 保存を確定させる
       // (ChatPanel.handleSend と同じ仕組み)。
       if (!canSend()) throw new Error("send-authority-lost");
@@ -1097,6 +1107,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
           pastScenes,
           relatedCodex,
         },
+        operation,
         canSend,
       );
       if (!isCurrent()) return;
@@ -1451,12 +1462,15 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     if (get().auditingChapterIds.has(chapterId)) return;
     const projectId = getCurrentProjectId();
     const { isCurrent, canSend, saveBeforeRead } = foreshadowAiScope(projectId);
-
-    set((s) => ({
-      auditingChapterIds: new Set([...s.auditingChapterIds, chapterId]),
-    }));
-
     try {
+      const operation = captureAiOperationAuthority(
+        projectId,
+        "foreshadow_audit_chapter",
+      );
+      set((s) => ({
+        auditingChapterIds: new Set([...s.auditingChapterIds, chapterId]),
+      }));
+
       // DB content を読む前に、編集中シーンの debounce 未 flush 保存を確定させる
       // (ChatPanel.handleSend と同じ仕組み)。
       const activeSceneId = getActiveTreeSceneId();
@@ -1507,8 +1521,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         .map(({ id, title, intent }) => ({ id, title, intent }));
       const candidates = await auditChapterApi(
         { chapterId, scenes, existingForeshadows, relatedCodex },
+        operation,
         canSend,
       );
+      if (!isCurrent()) return;
 
       set((s) => ({
         auditResults: { ...s.auditResults, [chapterId]: candidates },

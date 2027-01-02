@@ -7,6 +7,9 @@ const mockSendChatMessageWithThinking = vi.hoisted(() => vi.fn());
 vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageWithThinking: mockSendChatMessageWithThinking,
 }));
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
 
 // 英語の指示文の「未読込」と「読込の失敗」だけを、この試験の中で作る（実体は読込み済みのまま）。
 const englishPrompts = vi.hoisted(() => ({ unloaded: false }));
@@ -39,6 +42,13 @@ vi.mock("@/features/project/api", async (original) => ({
 
 import { proposePastSetups, type ProposeRequest } from "./api";
 
+const operation = {
+  projectId: "p",
+  expectedWorkspacePath: "/workspace",
+  resourceId: "foreshadow_propose_past_setups",
+  operationId: "operation",
+};
+
 describe("proposePastSetups", () => {
   beforeEach(() => {
     mockSendChatMessageWithThinking.mockReset();
@@ -50,20 +60,23 @@ describe("proposePastSetups", () => {
     englishPrompts.unloaded = true;
     try {
       await expect(
-        proposePastSetups({
-          intent: "古井戸の秘密が後半で明かされる",
-          payoffSceneId: "scene-9",
-          payoffExcerpt: "井戸の底から王家の印章が見つかった。",
-          pastScenes: [
-            {
-              sceneId: "scene-1",
-              title: "第一章",
-              excerpt: "古井戸の描写がある。",
-              orderIndex: 1,
-            },
-          ],
-          relatedCodex: [],
-        }),
+        proposePastSetups(
+          {
+            intent: "古井戸の秘密が後半で明かされる",
+            payoffSceneId: "scene-9",
+            payoffExcerpt: "井戸の底から王家の印章が見つかった。",
+            pastScenes: [
+              {
+                sceneId: "scene-1",
+                title: "第一章",
+                excerpt: "古井戸の描写がある。",
+                orderIndex: 1,
+              },
+            ],
+            relatedCodex: [],
+          },
+          operation,
+        ),
       ).rejects.toThrow();
     } finally {
       englishPrompts.unloaded = false;
@@ -102,7 +115,7 @@ describe("proposePastSetups", () => {
       relatedCodex: [],
     };
 
-    const result = await proposePastSetups(req);
+    const result = await proposePastSetups(req, operation);
     expect(result).toHaveLength(1);
     expect(result[0]).toMatchObject({
       sceneId: "scene-1",
@@ -125,14 +138,14 @@ describe("proposePastSetups", () => {
       relatedCodex: [],
     };
 
-    await expect(proposePastSetups(req)).resolves.toEqual([]);
+    await expect(proposePastSetups(req, operation)).resolves.toEqual([]);
   });
 
   it("検出済みの概要を提案のプロンプトに平文で渡す", async () => {
     mockSendChatMessageWithThinking.mockResolvedValue({
       text: '{"candidates":[]}',
     });
-    await proposePastSetups({
+    const req = {
       intent: "テスト",
       payoffSceneId: "scene-1",
       payoffExcerpt: "一行目",
@@ -144,7 +157,8 @@ describe("proposePastSetups", () => {
           summary: "テストの概要",
         },
       ],
-    });
+    };
+    await proposePastSetups(req, operation);
 
     const prompt =
       mockSendChatMessageWithThinking.mock.calls[0]?.[0][0].content;
@@ -172,7 +186,7 @@ describe("proposePastSetups", () => {
       relatedCodex: [],
     };
 
-    await proposePastSetups(req);
+    await proposePastSetups(req, operation);
 
     const calledWith = mockSendChatMessageWithThinking.mock.calls[0]?.[0];
     expect(calledWith).toBeDefined();

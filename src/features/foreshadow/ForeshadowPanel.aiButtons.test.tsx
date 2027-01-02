@@ -13,6 +13,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { useCodexStore } from "@/features/codex/codexStore";
 import { beginNoteExclusion } from "@/features/tree/noteAiVisibility";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
 import { publishTreeNodeMutation } from "@/lib/treeNodeMutationRegistry";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import * as api from "./api";
@@ -88,6 +89,7 @@ const propose = "foreshadow-propose-setups-f";
 beforeEach(() => {
   vi.resetAllMocks();
   publishCurrentProjectId("p");
+  useWorkspaceStore.setState({ activeWorkspacePath: "workspace" });
   setCurrentWorkspaceIdentity({ path: "workspace", openRevision: 1 });
   useTreeStore.setState({
     projectId: "p",
@@ -500,6 +502,8 @@ describe.each([evaluate, propose])("%s", (button) => {
       });
       await click(button);
       expect(h.send).toHaveBeenCalledOnce();
+      const context = h.send.mock.calls[0][1];
+      expect(context.metadata.operationScopeId).toBe(context.pathId);
       expect(api.updateSetup).not.toHaveBeenCalled();
       const state = useForeshadowStore.getState();
       expect(state.proposeResults).toEqual({});

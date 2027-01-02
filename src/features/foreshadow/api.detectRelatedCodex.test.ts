@@ -270,16 +270,26 @@ describe("detectRelatedCodex", () => {
           text: '{"candidates":[]}',
           thinkingBlocks: [],
         });
+        const operation = {
+          projectId: "proj-1",
+          expectedWorkspacePath: "/workspace",
+          operationId: "operation",
+          resourceId:
+            route === "提案"
+              ? "foreshadow_propose_past_setups"
+              : "foreshadow_audit_chapter",
+        };
         if (route === "提案") {
-          await proposePastSetups({
+          const req = {
             intent: "確認",
             payoffSceneId: "scene-2",
             payoffExcerpt: "甲",
             pastScenes: [],
             relatedCodex,
-          });
+          };
+          await proposePastSetups(req, operation);
         } else {
-          await auditChapter({
+          const req = {
             chapterId: "ch",
             scenes: [
               {
@@ -291,7 +301,8 @@ describe("detectRelatedCodex", () => {
             ],
             existingForeshadows: [],
             relatedCodex,
-          });
+          };
+          await auditChapter(req, operation);
         }
         const prompt = send.mock.lastCall![0][0].content;
         expect(prompt).toContain(`- 基点: ${plain}`);
