@@ -50,7 +50,12 @@ export default function SynopsisDraftChoice({
         // 一覧の行などがこの欄の Enter と Space の既定の動きを止めると、選ぶボタンが押せない。
         // ここでは伝播だけを止め、ボタンの押下は既定の動きのまま残す。
         if (event.key === "Enter" || event.key === " ") event.stopPropagation();
-        if (event.key === "Escape") onEscape();
+        // Escape は親の画面の操作（拡大の解除、一覧の選択の解除）へ届かせない。
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          onEscape();
+        }
       }}
       className="mb-1 space-y-1 rounded border border-border bg-muted/40 px-2 py-1.5 text-xs outline-none"
     >

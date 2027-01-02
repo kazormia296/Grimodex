@@ -278,6 +278,51 @@ export function isSynopsisHeld(held: HeldSynopsis): boolean {
   return heldDrafts.some(({ request }) => request === held);
 }
 
+/**
+ * 持ち主が、保存できずに持っている同じ欄の入力（`except` 以外）を、書く待ちに戻す。
+ * 選んだ文で置き換える前に、これを先に書く。待つ入力が既にあれば戻さず、持ったままにする。
+ */
+export function resumeOwnHeldSynopsis(
+  key: string,
+  owner: PendingSynopsisSaveOwner,
+  except: HeldSynopsis,
+): void {
+  const own = heldDrafts
+    .filter(
+      ({ key: heldKey, request }) =>
+        heldKey === key && request.owner === owner && request !== except,
+    )
+    .at(-1)?.request;
+  if (!own) return;
+  const slot = slotsByKey.get(key);
+  if (slot?.pending || slot?.failed || slot?.runningRequest) return;
+  schedulePendingSynopsisSave({
+    key,
+    owner,
+    value: own.value,
+    persist: own.persist,
+    onError: own.onError,
+    isOpen: own.isOpen,
+    base: own.base,
+    shown: own.shown,
+    compare: own.compare,
+    onSaved: own.onSaved,
+    delayMs: 0,
+  });
+}
+
+/** 持ち主が、同じ欄に保存できず持っている入力（`except` 以外）があるか。 */
+export function hasOwnHeldSynopsis(
+  key: string,
+  owner: PendingSynopsisSaveOwner,
+  except: HeldSynopsis,
+): boolean {
+  return heldDrafts.some(
+    ({ key: heldKey, request }) =>
+      heldKey === key && request.owner === owner && request !== except,
+  );
+}
+
 /** 保存済みの値のままにすると選んだ時に、持っている入力を捨てる。 */
 export function discardHeldSynopsis(held: HeldSynopsis): void {
   releaseHeld(({ request }) => request === held);

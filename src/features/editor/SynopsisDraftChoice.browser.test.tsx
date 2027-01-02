@@ -5,7 +5,7 @@
  * その上限で切れないこと、続けて押したボタンが次の文まで選ばないことを測る。
  */
 import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { useTreeStore } from "@/features/tree/treeStore";
 import i18next from "@/lib/i18n";
@@ -158,6 +158,29 @@ describe("保存できていないあらすじを選ぶ画面", () => {
     await userEvent.dblClick(keepSaved);
     await expect.element(screen.getByText("「一つ目」")).toBeVisible();
     expect(kept()).toEqual(["一つ目"]);
+  });
+
+  it("選ぶ画面の Escape を、親の画面の操作へ届けない", async () => {
+    await leaveUnsaved("一つ目");
+    await i18next.changeLanguage("ja");
+    const parentKeys = vi.fn();
+    render(
+      <div onKeyDown={(event) => parentKeys(event.key)}>
+        <InlineSynopsisEditor
+          nodeId="f1"
+          synopsis="今の値"
+          className="line-clamp-2 cursor-text rounded text-[11px] leading-snug"
+          rows={3}
+          triggerOn="doubleClick"
+        />
+      </div>,
+    );
+    await userEvent.dblClick(screen.getByText("今の値"));
+    const use = await screen.findByRole("button", { name: names.ja.use });
+    use.focus();
+    await userEvent.keyboard("{Escape}");
+    expect(parentKeys).not.toHaveBeenCalledWith("Escape");
+    expect(writes).toEqual([]);
   });
 
   it("Enter を押し続けても、次の文を選ばず、欄を閉じない", async () => {

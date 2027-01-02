@@ -10,8 +10,10 @@ import {
   cancelPendingSynopsisSave,
   flushPendingSynopsisSaves,
   flushPendingSynopsisSavesForNode,
+  hasOwnHeldSynopsis,
   hasPendingSynopsisSaveForNode,
   holdClosedSynopsisFailures,
+  resumeOwnHeldSynopsis,
   schedulePendingSynopsisSave,
   settleAndHoldClosedSynopses,
   unsavedSynopsisOf,
@@ -880,5 +882,79 @@ describe("the pending-save probe (CB-3 declaration guard)", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(persist).toHaveBeenCalledTimes(1);
     unsubscribe();
+  });
+});
+
+describe("選んだ文で置き換える前に、持ち主が持つ自分の入力を書く", () => {
+  const key = "tree-synopsis\u0000s1";
+  // 選ぶ文（ほかの欄か閉じた欄の保留）の代わり。同じ持ち主の入力とは別物。
+  const chosen = { value: "選んだ文" };
+
+  /** 持ち主 F の「甲」が保存できず、別の欄（G）の「乙」の保存で、F の保留に移った状態を作る。 */
+  async function holdOwnFailure(persistOwn: ReturnType<typeof vi.fn>) {
+    const owner = Symbol("F");
+    schedulePendingSynopsisSave({
+      key,
+      owner,
+      value: "甲",
+      persist: persistOwn,
+      isOpen: () => true,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    schedulePendingSynopsisSave({
+      key,
+      owner: Symbol("G"),
+      value: "乙",
+      persist: vi.fn().mockResolvedValue(undefined),
+      isOpen: () => true,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    return owner;
+  }
+
+  it("保留の入力を書き直して書けた時は、その文を書き、まだ保留には残らない", async () => {
+    const persistOwn = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("disk"))
+      .mockResolvedValue(undefined);
+    const owner = await holdOwnFailure(persistOwn);
+    expect(hasOwnHeldSynopsis(key, owner, chosen)).toBe(true);
+
+    resumeOwnHeldSynopsis(key, owner, chosen);
+    await flushPendingSynopsisSavesForNode("s1");
+
+    expect(persistOwn.mock.calls.at(-1)?.[0]).toBe("甲");
+    expect(hasOwnHeldSynopsis(key, owner, chosen)).toBe(false);
+  });
+
+  it("書き直しても書けなければ、その入力は失われず、保存の失敗として残る", async () => {
+    const persistOwn = vi.fn().mockRejectedValue(new Error("disk"));
+    const owner = await holdOwnFailure(persistOwn);
+
+    resumeOwnHeldSynopsis(key, owner, chosen);
+    await expect(flushPendingSynopsisSavesForNode("s1")).rejects.toThrow();
+
+    expect(persistOwn.mock.calls.at(-1)?.[0]).toBe("甲");
+    expect(hasPendingSynopsisSaveForNode("s1")).toBe(true);
+  });
+
+  it("持ち主の保留が無い時は、何もせず、書き込みも増やさない", async () => {
+    const persistOwn = vi.fn().mockResolvedValue(undefined);
+    const owner = Symbol("only");
+    schedulePendingSynopsisSave({
+      key,
+      owner,
+      value: "一つだけ",
+      persist: persistOwn,
+      isOpen: () => true,
+    });
+    await flushPendingSynopsisSavesForNode("s1");
+    const calls = persistOwn.mock.calls.length;
+
+    resumeOwnHeldSynopsis(key, owner, chosen);
+    await flushPendingSynopsisSavesForNode("s1");
+
+    expect(persistOwn).toHaveBeenCalledTimes(calls);
+    expect(hasOwnHeldSynopsis(key, owner, chosen)).toBe(false);
   });
 });

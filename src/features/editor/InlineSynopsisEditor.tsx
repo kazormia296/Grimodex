@@ -17,9 +17,11 @@ import {
   discardHeldSynopsis,
   flushPendingSynopsisSave,
   flushSynopsisOnClose,
+  hasOwnHeldSynopsis,
   isSynopsisHeld,
   offerHeldSynopsis,
   refreshHeldSynopses,
+  resumeOwnHeldSynopsis,
   schedulePendingSynopsisSave,
   subscribePendingSynopsisSaves,
   synopsisSaveKey,
@@ -255,19 +257,23 @@ const SynopsisField = forwardRef<
   const handleUseHeld = useCallback(
     async (held: HeldSynopsis) => {
       const owner = saveOwnerRef.current;
+      // 選ぶ間に打った分（保存できずに持つ、この欄の自分の入力）を先に保存する。
+      // 取り消しで、その文にできる。選んだ文で置き換えると、書かれずに消えるため。
+      resumeOwnHeldSynopsis(saveKey, owner, held);
       try {
-        // 選ぶ間に打った分を先に保存する。取り消しで、その文にできる。
         await flushPendingSynopsisSave(saveKey);
       } catch {
         if (hasQueuedSaveRef.current) return;
       }
       // 待つ間に欄を離れたか、打った分が同じ文なら、書かない。離れた時は持ったまま。
+      // 先の分が書けず、まだ持っているなら、選ばずに止める（持つ入力を消さない）。
       if (
         !mountedRef.current ||
         !isEditingRef.current ||
         saveOwnerRef.current !== owner ||
         saveKeyRef.current !== saveKey ||
-        !isSynopsisHeld(held)
+        !isSynopsisHeld(held) ||
+        hasOwnHeldSynopsis(saveKey, owner, held)
       )
         return;
       baseRef.current = synopsisRef.current;
