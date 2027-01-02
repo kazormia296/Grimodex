@@ -582,8 +582,13 @@ pub(super) fn begin_extended<T: LeaseEnd>(
     if !extended_open(state) || !lease.is_live(Instant::now()) {
         return Ok(absent());
     }
-    let Some(seed) = read()? else {
-        return Ok(absent());
+    // 取引の開始・終了で失敗した場合も、取消と切替だけは呼び手に返す。
+    let seed = match read() {
+        Ok(Some(seed)) => seed,
+        Err(error) if grimodex_db::narrative_extraction::is_validation_terminated(&error) => {
+            return Err(error);
+        }
+        Ok(None) | Err(_) => return Ok(absent()),
     };
     if !extended_open(state) || !lease.is_live(Instant::now()) {
         return Ok(absent());

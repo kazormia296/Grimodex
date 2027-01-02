@@ -934,6 +934,7 @@ pub fn requalify_graph_only_click(
     path: &GraphClickPath,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<GraphOnlyClick> {
+    let mut evaluator = Evaluator::new(&path.project_id, &path.query_scene_id);
     if let Some(expected) = &path.extended_pin {
         let seed = related_scenes_seed::select(
             conn,
@@ -942,13 +943,14 @@ pub fn requalify_graph_only_click(
             now() + related_scenes_seed::RECHECK,
             check,
         )?;
-        if !matches!(seed, Some((ref id, "pin")) if id == expected) {
+        let Some(seed) = seed.filter(|s| s.stage == "pin" && &s.entity_id == expected) else {
             return Ok(GraphOnlyClick::Refused(
                 super::GraphSceneRevalidationRefused,
             ));
-        }
+        };
+        evaluator.reads = Some(seed.reads);
     }
-    let evaluator = RefCell::new(Evaluator::new(&path.project_id, &path.query_scene_id));
+    let evaluator = RefCell::new(evaluator);
     let mut revalidator = ClickRevalidator {
         evaluator: &evaluator,
         path,
@@ -984,9 +986,14 @@ pub fn requalify_graph_for_related_scenes(
     }
 
     // Step 1: the seed rule and B's seal, as this snapshot reads them.
+    let mut evaluator = Evaluator::new(input.project_id, input.query_scene_id);
     let seed = if let Some(expected) = input.expected_seed {
         let deadline = now() + related_scenes_seed::RECHECK;
-        let Some((entity_id, stage)) = related_scenes_seed::select(
+        let Some(related_scenes_seed::SelectedSeed {
+            entity_id,
+            stage,
+            reads,
+        }) = related_scenes_seed::select(
             conn,
             input.project_id,
             input.query_scene_id,
@@ -999,12 +1006,17 @@ pub fn requalify_graph_for_related_scenes(
         if (entity_id.as_str(), stage) != expected || entity_id != projection.graph.seed_entity_id {
             return dropped(GraphRequalificationDrop::SeedChanged);
         }
-        let label = conn.query_row(
-            "SELECT name FROM codex_entries WHERE project_id=?1 AND id=?2",
-            [input.project_id, &entity_id],
+        evaluator.reads = Some(reads);
+        let label: Option<String> = conn.query_row(
+            "SELECT CASE WHEN octet_length(name)<=?3 THEN name END
+             FROM codex_entries WHERE project_id=?1 AND id=?2",
+            rusqlite::params![input.project_id, entity_id, i64::try_from(text_limit())?],
             |row| row.get(0),
         )?;
         check()?;
+        let Some(label) = label.filter(|name| evaluator.text.admit(name.len())) else {
+            return dropped(GraphRequalificationDrop::AttachmentLimit);
+        };
         if now() >= deadline {
             return dropped(GraphRequalificationDrop::SeedChanged);
         }
@@ -1026,7 +1038,7 @@ pub fn requalify_graph_for_related_scenes(
         return dropped(GraphRequalificationDrop::SealMismatch);
     }
 
-    let evaluator = RefCell::new(Evaluator::new(input.project_id, input.query_scene_id));
+    let evaluator = RefCell::new(evaluator);
 
     // Step 2: the path of every displayed Scene, all or nothing.
     let attachments = if input.list_only() {

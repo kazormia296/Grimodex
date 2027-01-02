@@ -638,10 +638,16 @@ mod related_scenes_seed_tests {
             .unwrap();
         assert_eq!(w.choose(), Some((SEED.into(), "pov")));
         assert!(read.swap(false, Ordering::SeqCst));
+        // 基本設定で除外すると視点の取得で止まるため、時期の設定だけで除外する。
+        w.execute(
+            "INSERT INTO codex_entry_phases(id,entry_id,anchor_node_id)
+            VALUES ('phase','nir1-alice','a3-source')",
+        );
         for mode in ["hidden", "suppress"] {
             w.execute(&format!(
-                "UPDATE codex_entries SET context_mode='{mode}' WHERE id='nir1-alice'"
+                "UPDATE codex_entry_phases SET context_mode_override='{mode}' WHERE id='phase'"
             ));
+            read.store(false, Ordering::SeqCst);
             assert_eq!(w.choose(), None);
             assert!(!read.load(Ordering::SeqCst), "{mode}");
         }

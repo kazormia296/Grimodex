@@ -25,7 +25,24 @@ impl GraphRequalificationInput<'_> {
         started: Instant,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<(String, &'static str)>> {
-        select(conn, project, scene, started + BEGIN, check)
+        // 開始時だけ、読み取れない候補を理由に通常の一覧を止めない。
+        let mut control = || {
+            check().map_err(|error| {
+                if error.is::<ValidationTerminated>() {
+                    error
+                } else {
+                    error.context(ValidationTerminated::new(
+                        ValidationTerminationReason::Cancelled,
+                        "RELATED_SCENES_INVALIDATED",
+                    ))
+                }
+            })
+        };
+        match select(conn, project, scene, started + BEGIN, &mut control) {
+            Ok(seed) => Ok(seed.map(|s| (s.entity_id, s.stage))),
+            Err(error) if error.is::<ValidationTerminated>() => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -133,13 +150,19 @@ impl SeedEvaluator<'_> {
     }
 }
 
+pub(super) struct SelectedSeed {
+    pub(super) entity_id: String,
+    pub(super) stage: &'static str,
+    pub(super) reads: Nir1ProjectReads,
+}
+
 pub(super) fn select(
     conn: &Connection,
     project: &str,
     scene: &str,
     deadline: Instant,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<(String, &'static str)>> {
+) -> Result<Option<SelectedSeed>> {
     let mut within_budget = || -> Result<bool> {
         check()?;
         Ok(now() < deadline)
@@ -159,7 +182,11 @@ pub(super) fn select(
         return Ok((!id.trim().is_empty()
             && seed_visibility::visible(conn, project, &id, &shared)?
             && within_budget()?)
-        .then_some((id, "pin")));
+        .then_some(SelectedSeed {
+            entity_id: id,
+            stage: "pin",
+            reads: shared,
+        }));
     }
     // The shared pin reader treats an empty first ID as NoPin, not a fallback.
     if conn.query_row(
@@ -222,7 +249,11 @@ pub(super) fn select(
             }
             candidates -= 1;
             if evaluator.has_edge(id, &mut within_budget)? && within_budget()? {
-                return Ok(Some((id.to_owned(), stage)));
+                return Ok(Some(SelectedSeed {
+                    entity_id: id.to_owned(),
+                    stage,
+                    reads: evaluator.shared,
+                }));
             }
             if candidates == 0 || evaluator.remaining == 0 {
                 return Ok(None);
