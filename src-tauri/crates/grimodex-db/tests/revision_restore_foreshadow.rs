@@ -186,6 +186,49 @@ fn reinserted_setup_keeps_its_old_mark() -> Result<()> {
 }
 
 #[test]
+fn setup_recreated_after_its_deletion_keeps_its_mark() -> Result<()> {
+    let (db, request) = fixture(marked())?;
+    resolve(&db, "delete", "a")?;
+    let version: i64 = read(&db, "SELECT version FROM foreshadows WHERE id='f'")?;
+    foreshadow::setup_create_ai(
+        &db,
+        from_value(json!({
+            "id":"a", "projectId":"default-project", "foreshadowId":"f", "baseVersion":version,
+            "sceneId":"s", "fromPos":1, "toPos":4, "kind":"designated_existing", "attribution":"ai",
+            "requestId":"redo", "sessionId":"session", "eventUid":"redo", "origin":"human"
+        }))?,
+    )?;
+    restore_scene_revision(&db, request.clone())?;
+    assert_eq!(body(&db)?, request.content);
+    Ok(())
+}
+
+#[test]
+fn discard_record_is_matched_by_foreshadow_and_escaped_setup_id() -> Result<()> {
+    let id = "x/~y";
+    let other = json!({"type":"foreshadowSetup","attrs":{"setupId":id,"foreshadowId":"g"}});
+    let (db, request) = fixture(json!([
+        text("a", json!([setup(id)])),
+        text("b", json!([other]))
+    ]))?;
+    db.with_conn(|conn| {
+        conn.execute("UPDATE foreshadow_setups SET id = ?1", [id])?;
+        conn.execute_batch(
+            "INSERT INTO foreshadows (id,project_id,title,created_at,updated_at)
+             VALUES ('g','default-project','別の伏線',1,1)",
+        )?;
+        Ok(())
+    })?;
+    resolve(&db, "discard", id)?;
+    restore_scene_revision(&db, request)?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body(&db)?)?,
+        doc(json!([{"type":"text","text":"a"}, text("b", json!([other]))]))
+    );
+    Ok(())
+}
+
+#[test]
 fn missing_setup_without_a_discard_record_keeps_its_mark() -> Result<()> {
     let (db, request) = fixture(json!([
         text("a", json!([setup("a")])),

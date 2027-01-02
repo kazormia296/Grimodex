@@ -84,13 +84,25 @@ const rubyDoc = (base: string, annotation: string) =>
   });
 const setContent = vi.fn();
 
-function open(sourceUri: string | null, selectedContent = doc("previous")) {
-  mocks.getNode.mockResolvedValue({
+function open(
+  sourceUri: string | null,
+  selectedContent = doc("previous"),
+  restoredContent = selectedContent,
+) {
+  const node = {
     id: "scene-b",
     projectId: "project-1",
     content: doc("current"),
     version: 3,
     sourceUri,
+  };
+  mocks.getNode.mockResolvedValue(node);
+  mocks.restore.mockImplementation(async () => {
+    mocks.getNode.mockResolvedValue({
+      ...node,
+      content: restoredContent,
+      version: 4,
+    });
   });
   useRevisionStore.setState({
     isOpen: true,
@@ -129,7 +141,6 @@ const storageOf = () => mocks.notify.mock.calls[0]?.[0].storage;
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.restore.mockResolvedValue(undefined);
   mocks.readFile.mockResolvedValue("on-disk");
   mocks.writeFile.mockResolvedValue(undefined);
   mocks.flushWriteBacks.mockResolvedValue(undefined);
@@ -268,6 +279,34 @@ describe("version restore", () => {
     );
     expect(mocks.restore.mock.invocationCallOrder[0]).toBeLessThan(
       mocks.writeFile.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("結び付けた file には、復元で DB に入った本文を書く", async () => {
+    open("external-root://root/a.md", doc("selected"), doc("stored"));
+    await restore();
+
+    expect(mocks.restore).toHaveBeenCalledWith(
+      expect.objectContaining({ content: doc("selected") }),
+    );
+    expect(mocks.writeFile.mock.calls).toEqual([
+      ["scene-b", "external-root://root/a.md", doc("stored"), "on-disk"],
+    ]);
+    expect(toast.success).toHaveBeenCalledWith(i18next.t("revision.restored"));
+  });
+
+  it("復元した本文を読めない時は、file に書かず、そう知らせる", async () => {
+    open("external-root://root/a.md");
+    mocks.restore.mockImplementation(async () => {
+      mocks.getNode.mockRejectedValue(new Error("unavailable"));
+    });
+    await restore();
+
+    expect(mocks.writeFile).not.toHaveBeenCalled();
+    expect(mocks.scheduleSceneIndex.mock.calls).toEqual([["scene-b"]]);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(
+      i18next.t("revision.restoredFileNotWritten"),
     );
   });
 
