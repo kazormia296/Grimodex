@@ -655,6 +655,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       secrets: { resolveApiKeyForRequest: () => "synthetic" },
       appVersion: "0.0.0-test",
       loadRuntime: () => import("./mastra/agentRuntime.js"),
+      loadReadBindings: () => import("./mastraTurnReadBindings.js"),
       // 単発の経路（断られた後の別の経路）も、同じ runtime の実体を読む（bundle の場所に依らない）。
       singleShotRoundTrip: (input) =>
         import("./mastra/agentRuntime.js").then((m) => m.runRoundTrip(input)),
@@ -823,6 +824,64 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       await native.saveAiSettings!(savedSettings);
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("調べ役を呼んだ実行から子をたどれ、親子の終端が監査に一つずつ記録される", async () => {
+    const sent: AgentWireArgs[] = [];
+    send = async (args) => {
+      sent.push(args as AgentWireArgs);
+      return JSON.stringify(
+        sent.length === 1
+          ? {
+              stopReason: "tool_use",
+              blocks: [
+                {
+                  type: "tool_use",
+                  id: "research",
+                  name: "run_research",
+                  input: { task: "lookup" },
+                },
+              ],
+            }
+          : {
+              stopReason: "end_turn",
+              blocks: [
+                { type: "text", content: sent.length === 2 ? "found" : "done" },
+              ],
+            },
+      );
+    };
+    const answer = await invoke(
+      startRequest({
+        projectId: sampleProjectId,
+        tools: ["run_research"],
+        loop: {
+          ...startRequest().loop,
+          research: { instructions: "read", limitMessage: "limit" },
+        },
+      }),
+    );
+    expect(answer.status).toBe("completed");
+    expect(sent).toHaveLength(3);
+    expect(sent[2]!.messages.at(-1)).toMatchObject({
+      role: "tool_result",
+      content: JSON.stringify({ findings: "found", toolCalls: 0 }),
+    });
+    const ids = sent.map(({ auditContext }) => auditContext.executionId);
+    expect(new Set(ids).size).toBe(3);
+    const rows = await ledger(native, workspacePath, sampleProjectId);
+    for (const [index, id] of ids.entries()) {
+      const events = rows.filter((row) => row.executionId === id);
+      expect(
+        events
+          .filter((row) => row.eventType.startsWith("execution."))
+          .map((row) => row.eventType),
+      ).toEqual(["execution.started", "execution.succeeded"]);
+      for (const row of events) {
+        expect(row.parentExecutionId).toBe(index === 1 ? ids[0] : null);
+        if (index === 1) expect(row.pathId).toBe("agent_research_subagent");
+      }
     }
   });
 

@@ -11,7 +11,11 @@ import {
   PLOT_REVIEW_RESPONSE_VERSION,
 } from "@/prompts/reviewPromptVersions";
 import type { WorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { D4_SEND_LIMITS, capLimitsFor } from "../d4SendLimits";
+import {
+  D4_SEND_LIMITS,
+  capLimitsFor,
+  estimatePlotReviewInput,
+} from "../d4SendLimits";
 import type { D4GateReason, D4SendPort } from "./d4SendContract";
 import { isWholeJsonText } from "./d4ReplyClosure";
 import { blockNarrativeAiTask } from "./narrativeAiTaskGuard";
@@ -96,27 +100,10 @@ export async function runPlotReviewExtractionCore(
   if (blockNarrativeAiTask()) return { ok: false, reason: "blocked" };
   if (!input.scenes.length) return { ok: false, reason: "no-scenes" };
 
-  const totalChars =
-    input.scenes.reduce((sum, scene) => sum + scene.bodyText.length, 0) +
-    input.codexEntries.reduce(
-      (sum, entry) =>
-        sum +
-        (entry.summaryUnreadable
-          ? input.unreadableMark.length
-          : (entry.summary?.length ?? 0)) +
-        entry.content.length +
-        entry.details.reduce(
-          (detailSum, detail) => detailSum + detail.value.length,
-          0,
-        ),
-      0,
-    ) +
-    input.existingThreadNames.reduce((sum, name) => sum + name.length, 0) +
-    input.customInstruction.length;
-  const estimate = { scenes: input.scenes.length, totalChars };
+  const estimate = estimatePlotReviewInput(input);
   if (
     estimate.scenes > D4_SEND_LIMITS.maxScenes ||
-    totalChars > D4_SEND_LIMITS.maxTotalChars
+    estimate.totalChars > D4_SEND_LIMITS.maxTotalChars
   )
     return { ok: false, reason: "over-estimate", estimate };
 

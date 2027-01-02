@@ -28,6 +28,7 @@ import { generateNKeysBetween } from "@/features/tree/fractionalIndex";
 import { scheduleCommittedSceneIndex } from "@/features/semantic-search/sceneIndexAfterSave";
 import { useChatStore } from "@/features/chat/chatStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { discardBeatEdits } from "@/features/editor/beat/unplacedBeatLoad";
 import {
   reloadLoadedEditorStickies,
   settleEditorStickyMutations,
@@ -37,6 +38,7 @@ import { useTabStore } from "@/features/editor/tabStore";
 import { getPersistedActiveSceneId } from "@/features/editor/tabPersistence";
 import {
   discardRegisteredDocumentDrafts,
+  draftsKeptByFileChoice,
   hasRetainedRecoveryDraftForDocument,
 } from "@/features/editor/editorSaveRegistry";
 import {
@@ -61,7 +63,7 @@ import {
   waitForQuiescenceMutationAdmission,
 } from "@/application/lifecycle/quiescenceLease";
 import {
-  discardAutoSavesForDocument,
+  discardOpenAutoSavesForDocument,
   flushAutoSavesForEntity,
   hasPendingOrFailedAutoSaveForDocument,
 } from "@/hooks/useAutoSave";
@@ -1887,23 +1889,41 @@ async function upsertSceneFromFile(
   scheduleCommittedSceneIndex(node.id);
 }
 
-/** DB に保存し終えていない入力がある。 */
-function hasUnsavedSceneEdit(nodeId: string): boolean {
-  const documentKey: DocumentKey = {
-    kind: "tree",
-    id: nodeId,
-    storage: "file",
-  };
+const fileDocumentKey = (nodeId: string): DocumentKey => ({
+  kind: "tree",
+  id: nodeId,
+  storage: "file",
+});
+
+/** DB に保存し終えていない入力がある。`except` の画面の下書きは数えない。 */
+function hasUnsavedSceneEdit(
+  nodeId: string,
+  except?: ReadonlySet<string>,
+): boolean {
+  const documentKey = fileDocumentKey(nodeId);
   return (
     useEditorSessionStore.getState().isDocumentDirty(documentKey) ||
-    hasPendingOrFailedAutoSaveForDocument(documentKey) ||
-    hasRetainedRecoveryDraftForDocument(documentKey)
+    hasPendingOrFailedAutoSaveForDocument(documentKey, false, except) ||
+    hasRetainedRecoveryDraftForDocument(documentKey, except)
   );
 }
 
 /** アプリに保存していない（または書き戻していない）入力がある。 */
 function hasLocalSceneDraft(nodeId: string): boolean {
   return hasUnsavedSceneEdit(nodeId) || hasPendingWriteBack(nodeId);
+}
+
+/**
+ * ファイルの変更を取り込む前に、どちらにするか選んでもらう入力がある。作者がファイルの
+ * 内容を選んだ時に持っていた下書きは数えない（次に開いた時に選べるように、持ったままにする）。
+ */
+function hasEditAgainstFile(nodeId: string): boolean {
+  return (
+    hasUnsavedSceneEdit(
+      nodeId,
+      draftsKeptByFileChoice(fileDocumentKey(nodeId)),
+    ) || hasPendingWriteBack(nodeId)
+  );
 }
 
 /**
@@ -1953,7 +1973,7 @@ function importUnlessLocalDraft(
       // signal that automatic IN must yield to a conflict.
       await awaitPendingSceneContentWrite(nodeId);
       assertMountAuthorityCurrent(isCurrent);
-      if (hasLocalSceneDraft(nodeId)) return false;
+      if (hasEditAgainstFile(nodeId)) return false;
       const incoming = await load();
       assertMountAuthorityCurrent(isCurrent);
       if (!incoming) return false;
@@ -1963,7 +1983,7 @@ function importUnlessLocalDraft(
         const persisted = await loadSceneContent(nodeId);
         assertMountAuthorityCurrent(isCurrent);
         if (
-          hasLocalSceneDraft(nodeId) ||
+          hasEditAgainstFile(nodeId) ||
           !isSameBody(persisted, incoming.content)
         ) {
           return false;
@@ -2040,7 +2060,7 @@ async function unarchiveSceneForFile(
   const persisted = knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
   if (!isSameBody(persisted, file.content)) {
-    if (hasReloadConflict(nodeId) || hasLocalSceneDraft(nodeId)) return false;
+    if (hasReloadConflict(nodeId) || hasEditAgainstFile(nodeId)) return false;
     if (persisted !== "{}") {
       const incoming = JSON.stringify(markdownToPmJson(file.content));
       if (!(await keepArchivedBody(nodeId, persisted, incoming, projectId)))
@@ -2058,7 +2078,7 @@ async function unarchiveSceneForFile(
     );
   }
   // 本文が同じ時も含めて、待っている間に出た入力や競合があれば保管のままにする。
-  if (hasReloadConflict(nodeId) || hasLocalSceneDraft(nodeId)) return false;
+  if (hasReloadConflict(nodeId) || hasEditAgainstFile(nodeId)) return false;
   await updateNode(nodeId, { archivedAt: null, sourceMtime: file.mtime });
   assertMountAuthorityCurrent(isCurrent);
   const replaced = pendingReplacements.get(nodeId) === uri;
@@ -2148,7 +2168,7 @@ async function syncFileCache(
     bodyChanged &&
     parsed &&
     !keepsDatabaseBody &&
-    !hasLocalSceneDraft(nodeId) &&
+    !hasEditAgainstFile(nodeId) &&
     canScheduleQuiescenceMutation()
   ) {
     const { rootId, relPath } = parsed;
@@ -2177,7 +2197,7 @@ async function syncFileCache(
     bodyChanged &&
     (keepsDatabaseBody ||
       hasDiscardedWriteBack(nodeId) ||
-      hasLocalSceneDraft(nodeId))
+      hasEditAgainstFile(nodeId))
   ) {
     if (!replaceBody && parsed) {
       assertMountAuthorityCurrent(isCurrent);
@@ -2535,7 +2555,7 @@ async function handleFileChanged(
   // watcher callback must not start a new import behind it.
   if (
     hasReloadConflict(node.id) ||
-    hasLocalSceneDraft(node.id) ||
+    hasEditAgainstFile(node.id) ||
     !canScheduleQuiescenceMutation({
       preexistingDraft: isQuiescenceMutationPermitted(),
     })
@@ -2987,6 +3007,12 @@ async function findNodeByUri(
 /** @internal Exported for unit tests. */
 export { applyExternalContent, confirmedAbsent };
 
+/** 開いている画面の入力を捨てる。閉じた画面の下書きは、次に開いた時に選べるように持つ。 */
+function discardOpenEdits(documentKey: DocumentKey): void {
+  const kept = discardRegisteredDocumentDrafts(documentKey);
+  discardOpenAutoSavesForDocument(documentKey, kept);
+}
+
 export async function resolveReloadConflict(
   choice: "keep-local" | "reload",
 ): Promise<void> {
@@ -3083,19 +3109,19 @@ export async function resolveReloadConflict(
             () => {
               databaseReplaced = true;
               markAuthoritativeMutation();
+              // file を選んだので、ビートの未保存の編集も本文と一緒に捨てる。
+              discardBeatEdits(sceneId);
             },
           );
         } catch (error) {
           if (databaseReplaced) {
-            discardAutoSavesForDocument(documentKey);
-            discardRegisteredDocumentDrafts(documentKey);
+            discardOpenEdits(documentKey);
           } else if (pendingContent !== undefined) {
             scheduleWriteBack(sceneId, uri, pendingContent);
           }
           throw error;
         }
-        discardAutoSavesForDocument(documentKey);
-        discardRegisteredDocumentDrafts(documentKey);
+        discardOpenEdits(documentKey);
       },
       { didMutate: () => false },
     );

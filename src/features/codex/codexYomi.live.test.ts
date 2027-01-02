@@ -20,11 +20,8 @@ vi.mock("@/features/chat/contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 
-import {
-  ensurePromptsForLanguage,
-  getPromptCatalog,
-  type PromptCatalog,
-} from "@/prompts/index";
+import { ensurePromptsForLanguage } from "@/prompts/index";
+import { ENTRIES, yomiPrompt } from "./codexRequests.testSupport";
 import {
   liveApiKey,
   liveModel,
@@ -35,17 +32,9 @@ import { hasKanji } from "./reading";
 
 const KEY = liveApiKey();
 const LIVE_TIMEOUT = 120_000;
-let cat: PromptCatalog;
 beforeAll(async () => {
   await ensurePromptsForLanguage("ja");
-  cat = getPromptCatalog("ja");
 });
-
-// 明白な読みの評価用フィクスチャ (人物名 / 地名)。
-const ENTRIES = [
-  { id: "e-setsuna", category: "人物", surfaces: ["刹那"] },
-  { id: "e-teito", category: "場所", surfaces: ["帝都"] },
-];
 
 const EXPECTED: Record<string, string> = {
   刹那: "せつな",
@@ -56,9 +45,7 @@ describe.skipIf(!KEY)(`codex yomi estimation live E2E (${liveModel()})`, () => {
   it(
     "本番プロンプト×実モデルで漢字表記のひらがな読みが得られる",
     async () => {
-      const prompt = cat.codexYomi.buildYomiEstimationPrompt({
-        entries: ENTRIES,
-      });
+      const prompt = yomiPrompt();
       const validSurfacesById = new Map(
         ENTRIES.map((e) => [e.id, new Set(e.surfaces)]),
       );

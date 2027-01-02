@@ -2,15 +2,10 @@ import {
   renderAgentConversationPayloads,
   renderAgentToolPayloads,
 } from "../../shared/agentPayloadRenderer.js";
-import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
+import { RESEARCH_SUBAGENT_TOOL_NAMES } from "../../shared/researchToolDefinitions.js";
 import { AgentToolGuidanceError } from "../../shared/agentToolFailure.js";
 import { AI_REQUEST_STOPPED_BY_USER } from "../../shared/aiRequestStop.js";
-import type { MastraAgentTurnUsage } from "../../shared/mastraAgentTurnWire.js";
-import {
-  GET_APP_HELP_INDEX_TOOL,
-  GET_APP_HELP_TOOL,
-  GET_UI_STATE_TOOL,
-} from "../../shared/mastraUiToolDefinitions.js";
+import type { MastraResearchUsage } from "../../shared/mastraAgentTurnWire.js";
 import type {
   MainAgentAuditHandle,
   MainAgentAuditSink,
@@ -44,12 +39,7 @@ import type {
   AgentWireToolDefinition,
 } from "./agentWire.js";
 
-export const RESEARCH_SUBAGENT_TOOL_NAMES = Object.freeze([
-  ...M4_READ_TOOL_NAMES,
-  GET_UI_STATE_TOOL,
-  GET_APP_HELP_INDEX_TOOL,
-  GET_APP_HELP_TOOL,
-]);
+export { RESEARCH_SUBAGENT_TOOL_NAMES };
 const declared: ReadonlySet<string> = new Set(RESEARCH_SUBAGENT_TOOL_NAMES);
 
 interface ResearchSubagentInput {
@@ -78,6 +68,7 @@ interface ResearchSubagentInput {
     begin: Promise<MainAgentAuditHandle>,
     sink: MainAgentAuditSink,
   ) => () => void;
+  readonly onToolResponse?: (names: readonly string[]) => void;
   readonly onProgress: (event: {
     phase: "started" | "tool" | "finished";
     totalCalls: number;
@@ -126,14 +117,7 @@ export async function runResearchSubagent(input: ResearchSubagentInput) {
   let parentExecutionId = input.parentExecutionId;
   let estimate = 0;
   let countResponse = false;
-  let usage: Omit<MastraAgentTurnUsage, "totalTokens"> & {
-    cacheReadTokens: number | null;
-    cacheWriteTokens: number | null;
-    estimatedInputTokens: number;
-    normalizedActualInputTokens: number | null;
-    deltaInputTokens: number | null;
-    requestCount: number;
-  } = {
+  let usage: Omit<MastraResearchUsage, "totalTokens"> = {
     tokensIn: null,
     tokensOut: null,
     cost: null,
@@ -186,7 +170,7 @@ export async function runResearchSubagent(input: ResearchSubagentInput) {
         countResponse = false;
         const sample = completion.usage;
         const actual = wireToAgentUsage(
-          assertSupportedAgentProvider(route.provider),
+          assertSupportedAgentProvider(route.provider, route),
           sample,
         ).inputTokens.total;
         const normalized =
@@ -295,7 +279,7 @@ export async function runResearchSubagent(input: ResearchSubagentInput) {
         }
         const tools = state.limitMessageInserted ? [] : request.tools;
         const payloadRoute = {
-          provider: assertSupportedAgentProvider(request.provider),
+          provider: assertSupportedAgentProvider(request.provider, request),
           apiVariant: request.apiVariant,
           toolProtocol: request.resolvedToolProtocol ?? "native",
         };
@@ -312,8 +296,14 @@ export async function runResearchSubagent(input: ResearchSubagentInput) {
           .map((block) => block.content)
           .join("\n");
         // 監査は完了済み。SDK に道具の実行を渡す前に最終応答で閉じる。
-        if (state.limitMessageInserted && response.stopReason === "tool_use")
-          throw limitReached;
+        if (response.stopReason === "tool_use") {
+          if (state.limitMessageInserted) throw limitReached;
+          input.onToolResponse?.(
+            response.blocks.flatMap((block) =>
+              block.type === "tool_use" ? [block.name] : [],
+            ),
+          );
+        }
       },
       onToolStart({ toolName }) {
         state = recordToolUsesForResponse(state, "tool_use", [toolName]);

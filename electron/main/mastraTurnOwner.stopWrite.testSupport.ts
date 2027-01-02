@@ -25,9 +25,13 @@ import {
   type MastraTurnOwnerOptions,
 } from "./mastraTurnOwner.js";
 
+const sentEvents = vi.hoisted(() =>
+  vi.fn<typeof import("./events.js").sendMainEventToWindow>(() => true),
+);
+export { sentEvents };
 vi.mock("./events.js", async (original) => ({
   ...(await original<typeof import("./events.js")>()),
-  sendMainEventToWindow: () => true,
+  sendMainEventToWindow: sentEvents,
 }));
 
 let guard: NetworkGuard;
@@ -82,6 +86,9 @@ export function fixture(
       MastraTurnOwnerOptions,
       | "memoryOwner"
       | "memoryRunRecorder"
+      | "runRecording"
+      | "loadReadBindings"
+      | "log"
       | "loadRuntime"
       | "loadReadBindings"
       | "approval"
@@ -235,7 +242,11 @@ export function fixture(
     ids: Partial<
       Pick<
         MastraAgentTurnStartRequest,
-        "turnId" | "chatSessionId" | "chatMessageId" | "userMessageId"
+        | "turnId"
+        | "chatSessionId"
+        | "chatMessageId"
+        | "userMessageId"
+        | "fullyInjectedIds"
       >
     > = {},
   ) {
@@ -278,6 +289,9 @@ export function fixture(
         requestMaxOutputTokens: 4096,
         language: "ja",
         fallbackSystem: "system",
+        ...(calls.flat().some(({ name }) => name === "run_research") && {
+          research: { instructions: "read only", limitMessage: "summarize" },
+        }),
         controlMessages: {
           callLimitMessage: "calls",
           tokenBudgetMessage: "tokens",

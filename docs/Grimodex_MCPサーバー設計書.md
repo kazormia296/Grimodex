@@ -418,6 +418,7 @@ Codex エントリの一覧を取得する。
 > `search_project` の Codex 検索、件数（`get_project_stats`・`list_codex_tags`）、作品全体の帰属集計、
 > `get_writing_context` が対象で、base の `context_mode` が `always`・`mentioned`・`suppress` でない項目と、
 > hidden でない不明な値の Phase 上書きを持つ項目を除く。
+> `list_codex_tags` は、除いた項目だけに付いたタグを返さない（どの項目にも付いていないタグは 0 件で返す）。
 > id 指定（`get_codex_entry` の `entry_id`、`update_codex_entry`）は base の `context_mode` だけで判定する。
 > hidden の `entry_id` を渡した応答は、存在しない id と同じ（汎用の internal error）。
 > 一覧と検索は、`suppress`・`mentioned`・`always` の項目を従来どおり返す。

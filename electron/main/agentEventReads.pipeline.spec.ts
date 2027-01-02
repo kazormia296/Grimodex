@@ -11,6 +11,7 @@ import {
   MASTRA_AGENT_WRITE_COMPLETED_EVENT,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
+import { fieldAuthorityRefusalText } from "../shared/agentFieldAuthorityRefusalText.js";
 import { HOLD_EVENT_STICKIES } from "../shared/mastraAgentTurnWire.js";
 
 const mocks = vi.hoisted(() => {
@@ -410,7 +411,14 @@ const mastra: Run = async (steps, tokenBudget = 1_000_000) => {
     systemCacheSegments: null,
     systemVolatileTail: null,
     fullyInjectedIds: [],
-    tools: TOOLS,
+    tools: [
+      ...new Set([
+        ...TOOLS,
+        ...steps.flatMap((step) =>
+          (Array.isArray(step) ? step : step.calls).map(({ name }) => name),
+        ),
+      ]),
+    ],
     loop: {
       tokenBudget,
       maxToolCalls: 20,
@@ -844,4 +852,107 @@ it("Mastra の回：作者の変更と重なって断られた書き込みの後
   const saved = await event(id);
   expect(saved).toMatchObject({ title: "作者の題" });
   expect(saved).not.toMatchObject({ note: "AI2" });
+});
+
+describe("作者の項目への書き込みを Native が断る", () => {
+  async function denied(call: Call, read: Call[] = []) {
+    const replies = await mastra([...(read.length ? [read] : []), [call]]);
+    const message = replies.at(-1) ?? "";
+    expect
+      .soft(
+        fieldAuthorityRefusalText(message, "ja"),
+        `${call.name}: ${message}`,
+      )
+      .toBe(
+        "AI からは変えられない項目があるため、この書き換えは反映していません。",
+      );
+  }
+
+  it("update_codex_entry", async () => {
+    const id = await codexEntry();
+    const api = await renderer("@/features/codex/api");
+    await api.updateCodexEntry(PROJECT, id, { name: "作者の人物" });
+    const before = await api.getCodexEntry(PROJECT, id);
+    await denied({ name: "update_codex_entry", input: { id, name: "AI" } });
+    expect(await api.getCodexEntry(PROJECT, id)).toEqual(before);
+  });
+
+  it("update_foreshadow", async () => {
+    const api = await renderer("@/features/foreshadow/api");
+    const { id } = await api.createForeshadow({
+      projectId: PROJECT,
+      title: "作者の伏線",
+    });
+    const before = await api.getForeshadow(id);
+    await denied({
+      name: "update_foreshadow",
+      input: { id, baseVersion: before.version, title: "AI" },
+    });
+    expect(await api.getForeshadow(id)).toEqual(before);
+  });
+
+  async function scene() {
+    const id = crypto.randomUUID();
+    const api = await renderer("@/features/tree/api");
+    await api.createNode({
+      id,
+      projectId: PROJECT,
+      nodeType: "scene",
+      title: "作者の場面",
+      sortOrder: `b${++serial}`,
+    });
+    return id;
+  }
+
+  it("apply_ai_tree_plan", async () => {
+    const nodeId = await scene();
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    await useTreeStore.getState().loadTree(PROJECT);
+    const { getNode } = await renderer("@/features/tree/api");
+    const before = await getNode(nodeId);
+    await denied({
+      name: "apply_ai_tree_plan",
+      input: {
+        kind: "reorganize",
+        ops: [{ op: "rename", nodeId, title: "AI" }],
+      },
+    });
+    expect(await getNode(nodeId)).toEqual(before);
+  });
+
+  it("出来事の題、参加者、場面との結び付き、因果関係を保つ", async () => {
+    const api = await chronicle();
+    const eventId = await aiEvent();
+    const effect = await aiEvent();
+    const other = await aiEvent();
+    const linked = await scene();
+    const unlinked = await scene();
+    await api.updateEvent(eventId, PROJECT, { title: "作者の題" });
+    await api.setEventParticipants(eventId, PROJECT, [await codexEntry()]);
+    await api.linkSceneToEvent(PROJECT, linked, eventId);
+    await api.addEventRelation(PROJECT, eventId, effect);
+    const snapshot = async () => ({
+      event: await event(eventId),
+      links: await api.listSceneEvents([eventId]),
+      relations: await api.listEventRelations(PROJECT),
+    });
+    const before = await snapshot();
+    for (const call of [
+      update(eventId, { title: "AI" }),
+      setParticipants(eventId),
+      { name: "stamp_scene_event", input: { eventId, sceneId: unlinked } },
+      { name: "unstamp_scene_event", input: { eventId, sceneId: linked } },
+      {
+        name: "add_event_relation",
+        input: { causeEventId: eventId, effectEventId: other },
+      },
+      {
+        name: "remove_event_relation",
+        input: { causeEventId: eventId, effectEventId: effect },
+      },
+    ]) {
+      await denied(call, [detail(eventId)]);
+      expect.soft(await snapshot(), call.name).toEqual(before);
+    }
+  });
 });

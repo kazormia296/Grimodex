@@ -94,6 +94,43 @@ it("検証先と経路 ID を AI_PATHS と照合する", () => {
   }
 });
 
+it("直接送信の各面に照合結果か対象外の理由がある", () => {
+  for (const row of AI_EVAL_ROUTES) {
+    if (row.route !== "direct-http" && row.route !== "rust-direct-http") {
+      expect(row.requestMatch).toBeUndefined();
+      continue;
+    }
+    const surfaces = Object.entries(row.requestMatch ?? {});
+    expect(surfaces.length, row.sourceRef).toBeGreaterThan(0);
+    if (row.pathIds.length) {
+      expect(new Set(surfaces.map(([name]) => name.split(":")[0]))).toEqual(
+        new Set(row.pathIds),
+      );
+    }
+    if (row.sourceRef.endsWith("/singleShot.live.test.ts")) {
+      expect(row.requestMatch?.["map_branch:vs-judge"]).toMatchObject({
+        status: "照合の対象外",
+      });
+      expect(row.requestMatch?.chat_stream_non_agent).toMatchObject({
+        status: "照合の対象外",
+      });
+    }
+    if (row.sourceRef.endsWith("/impactReview.live.test.ts"))
+      expect(row.requestMatch?.post_effect_impact_review).toMatchObject({
+        status: "照合の対象外（未）",
+      });
+    for (const [name, match] of surfaces) {
+      if (typeof match === "string") {
+        expect(row.route).toBe("direct-http");
+        expect(match).toBe("直接（製品の依頼と同じ事を照合済み）");
+      } else {
+        expect(["照合の対象外", "照合の対象外（未）"]).toContain(match.status);
+        expect(match.note.trim(), `${row.sourceRef}: ${name}`).toBeTruthy();
+      }
+    }
+  }
+});
+
 it("製品から試験専用の経路表を読み込まない", () => {
   const product = [
     "src",

@@ -87,8 +87,10 @@ import {
   useUnplacedBeatsStore,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
+import { discardBeatEditsOnClose } from "@/features/editor/beat/discardBeatEdits";
+import { retainedDraftForLoad } from "@/features/editor/beat/retainedDraftForLoad";
 import {
-  isUnplacedBeatReadStale,
+  prepareBeatCollation,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
@@ -1118,7 +1120,9 @@ function MountedSceneBlock({
 
   useEffect(() => {
     const instanceId = editorInstanceIdRef.current;
+    let discarded = false;
     const discard = () => {
+      discarded = true;
       cancel();
       isDirtyRef.current = false;
       useEditorSessionStore
@@ -1127,7 +1131,12 @@ function MountedSceneBlock({
       useExternalWriteStore.getState().shiftConflict(documentKey);
     };
     registerDiscardHandler(documentKey, instanceId, discard);
-    return () => unregisterDiscardHandler(documentKey, instanceId, discard);
+    return () => {
+      unregisterDiscardHandler(documentKey, instanceId, discard);
+      // 捨てた後も画面が開いたまま（切り替えの失敗）なら、列は画面の本文と組で持つ。外れる時に列の編集も捨てる。
+      if (discarded && !isDirtyRef.current)
+        discardBeatEditsOnClose(documentKey, instanceId);
+    };
   }, [cancel, documentKey]);
 
   // unmount 時に dirty を確実に解除する (EditorPane の cleanup と同じ)。
@@ -1364,14 +1373,23 @@ function MountedSceneBlock({
               }
             : null;
         const content = full.content;
-        if (
-          isUnplacedBeatReadStale(sceneId, beatReadStart, full.unplacedBeatsDoc)
-        ) {
-          // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
-          // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持つ。本文と版はこの読込みのまま。
+        const collate = prepareBeatCollation(
+          documentKey,
+          beatReadStart,
+          full.unplacedBeatsDoc,
+          retainedDraftForLoad(documentKey, draftScope(currentProjectId)),
+          () => JSON.parse(content || "{}"),
+        );
+        if (collate) {
+          // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、
+          // 書込みが終わってから列と基点だけを読み直して照合する（W10r-1）。読み直すまで読込みの保留を持つ。本文と版はこの読込みのまま。
           beatLoad?.reread();
-          void rereadUnplacedBeatList(sceneId, abandoned.signal, () =>
-            loadSceneFull(sceneId),
+          void rereadUnplacedBeatList(
+            sceneId,
+            abandoned.signal,
+            () => loadSceneFull(sceneId),
+            undefined,
+            collate,
           )
             .catch((error: unknown) => {
               debugLog.error(

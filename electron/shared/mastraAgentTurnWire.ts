@@ -30,6 +30,10 @@ import {
 } from "./mastraUiToolDefinitions.js";
 import { AGENT_SETTING_KEYS } from "./agentSettingCatalog.js";
 import {
+  RESEARCH_SUBAGENT_TOOL,
+  RESEARCH_SUBAGENT_TOOL_NAMES,
+} from "./researchToolDefinitions.js";
+import {
   CHAT_FIGURE_FIXES,
   CHAT_FIGURE_LIMITS,
   parseStoredChatFigure,
@@ -161,7 +165,7 @@ export const MASTRA_AGENT_TURN_ROUTE_JSON_DEPTH_MAX = 6;
 export const MASTRA_AGENT_TURN_ROUTE_JSON_NODES_MAX = 512;
 
 /**
- * Tool names: 21 M4, seven shared UI and 13 main-owned write tools. Legacy bounds: 25 calls
+ * Tool names: shared reads, UI, writes and research. Legacy bounds: 25 calls
  * (`modelLimits.ts:1121-1124`), 8 default questions with an unbounded
  * override (`agentLoop.ts:32,66-77,156-158`),
  * `ja`/`en` (`chronicleReadContext.ts:27-33`), positive u32 output tokens
@@ -170,10 +174,14 @@ export const MASTRA_AGENT_TURN_ROUTE_JSON_NODES_MAX = 512;
  * result/text sizes have no hard cap in the inspected legacy sources, so the
  * text and result traversal caps below reuse this wire's existing total.
  */
+const MASTRA_AGENT_TURN_START_TOOL_NAMES: readonly string[] = [
+  ...M4_READ_TOOL_NAMES,
+  ...MASTRA_UI_TOOL_NAMES,
+  ...MASTRA_AGENT_WRITE_TOOL_NAMES,
+  RESEARCH_SUBAGENT_TOOL,
+];
 export const MASTRA_AGENT_TURN_TOOLS_MAX =
-  M4_READ_TOOL_NAMES.length +
-  MASTRA_UI_TOOL_NAMES.length +
-  MASTRA_AGENT_WRITE_TOOL_NAMES.length;
+  MASTRA_AGENT_TURN_START_TOOL_NAMES.length;
 export const MASTRA_AGENT_TURN_FULLY_INJECTED_IDS_MAX = 65_536;
 export const MASTRA_AGENT_TURN_LOOP_NUMBER_MAX = 1_000_000_000;
 export const MASTRA_AGENT_TURN_CONTEXT_NUMBER_MAX = Number.MAX_SAFE_INTEGER;
@@ -219,11 +227,6 @@ export const MASTRA_AGENT_TURN_ANSWER_TEXT_UTF16_MAX = 4_000;
 export const MASTRA_AGENT_TURN_ANSWER_TOKENS_MAX =
   MASTRA_AGENT_TURN_ANSWER_CONTENT_UTF16_MAX;
 
-const MASTRA_AGENT_TURN_START_TOOL_NAMES: readonly string[] = [
-  ...M4_READ_TOOL_NAMES,
-  ...MASTRA_UI_TOOL_NAMES,
-  ...MASTRA_AGENT_WRITE_TOOL_NAMES,
-];
 const PAGE_JSON_LIMITS = {
   text:
     MASTRA_AGENT_TURN_QUESTION_ARGS_UTF16_MAX + CHAT_PAGE_LIMITS.htmlChars * 2,
@@ -288,6 +291,10 @@ export interface MastraAgentTurnLoopOptions {
   readonly requestMaxOutputTokens: number;
   readonly language: MastraAgentTurnLanguage;
   readonly controlMessages: MastraAgentTurnControlMessages;
+  readonly research?: {
+    readonly instructions: string;
+    readonly limitMessage: string;
+  };
   readonly fallbackSystem: string;
 }
 
@@ -390,6 +397,7 @@ export interface MastraAgentTurnStartRequest {
   /** The renderer sends only names; Main owns and resolves the definitions. */
   readonly tools: readonly (
     | M4ReadToolName
+    | typeof RESEARCH_SUBAGENT_TOOL
     | MastraUiToolName
     | MastraAgentWriteToolName
   )[];
@@ -893,7 +901,7 @@ function parseLoop(value: unknown): MastraAgentTurnParse<{
 }> {
   const entries = plainEntries(value);
   if (entries === null) return fail("loop");
-  const issue = keyIssue(entries, LOOP_KEYS, []);
+  const issue = keyIssue(entries, LOOP_KEYS, ["research"]);
   if (issue !== null) return fail(issue === "missing-key" ? "loop" : issue);
   for (const [key, maximum] of [
     ["tokenBudget", MASTRA_AGENT_TURN_CONTEXT_NUMBER_MAX],
@@ -933,9 +941,15 @@ function parseLoop(value: unknown): MastraAgentTurnParse<{
   if (controlIssue !== null) {
     return fail(controlIssue === "missing-key" ? "loop" : controlIssue);
   }
+  const messages = [...controlMessages.values()];
+  if (entries.has("research")) {
+    const research = plainEntries(entries.get("research"));
+    if (!research || !sameKeys(research, ["instructions", "limitMessage"]))
+      return fail("loop");
+    messages.push(...research.values());
+  }
   let textLength = 0;
-  for (const key of CONTROL_MESSAGE_KEYS) {
-    const message = controlMessages.get(key);
+  for (const message of messages) {
     if (
       typeof message !== "string" ||
       message.length > MASTRA_AGENT_TURN_CONTROL_MESSAGE_UTF16_MAX
@@ -1135,6 +1149,11 @@ export function parseMastraAgentTurnStartRequest(
     }
     toolNames.add(tool);
   }
+  if (
+    toolNames.has(RESEARCH_SUBAGENT_TOOL) !==
+    (loop.value.value.research !== undefined)
+  )
+    return fail("tools");
   if (currentSceneId === "") {
     return {
       ok: true,
@@ -2111,7 +2130,30 @@ export interface MastraAgentTurnProgressUsage {
 
 const MASTRA_MEMORY_DEGRADATION_SOURCES = ["history"] as const;
 
+export interface MastraResearchUsage extends MastraAgentTurnUsage {
+  readonly cacheReadTokens: number | null;
+  readonly cacheWriteTokens: number | null;
+  readonly estimatedInputTokens: number;
+  readonly normalizedActualInputTokens: number | null;
+  readonly deltaInputTokens: number | null;
+  readonly requestCount: number;
+}
+
+export type MastraResearchProgress = {
+  readonly kind: "research";
+  readonly totalCalls: number;
+  readonly maxCalls: number;
+} & (
+  | { readonly phase: "started" }
+  | {
+      readonly phase: "tool";
+      readonly toolName: (typeof RESEARCH_SUBAGENT_TOOL_NAMES)[number];
+    }
+  | { readonly phase: "finished"; readonly usage: MastraResearchUsage }
+);
+
 export type MastraAgentTurnProgressEvent =
+  | MastraResearchProgress
   | {
       /** Reply text to append: one provider response. */
       readonly kind: "response-text";
@@ -2205,12 +2247,65 @@ function parseProgressUsage(
   return value as MastraAgentTurnProgressUsage;
 }
 
+function validResearchUsage(value: unknown): boolean {
+  const usage = plainEntries(value);
+  const nullable = [
+    "tokensIn",
+    "tokensOut",
+    "cacheReadTokens",
+    "cacheWriteTokens",
+    "normalizedActualInputTokens",
+  ];
+  const required = ["estimatedInputTokens", "totalTokens", "requestCount"];
+  if (
+    !usage ||
+    !sameKeys(usage, [...nullable, ...required, "cost", "deltaInputTokens"])
+  )
+    return false;
+  const cost = usage.get("cost");
+  const delta = usage.get("deltaInputTokens");
+  return (
+    required.every((key) => isNonNegativeSafeInteger(usage.get(key))) &&
+    nullable.every(
+      (key) =>
+        usage.get(key) === null || isNonNegativeSafeInteger(usage.get(key)),
+    ) &&
+    (cost === null || isNonNegativeFiniteNumber(cost)) &&
+    (delta === null || Number.isSafeInteger(delta))
+  );
+}
+
 function parseProgressEvent(
   value: unknown,
 ): MastraAgentTurnProgressEvent | null {
   const entries = plainEntries(value);
   if (entries === null) return null;
   const kind = entries.get("kind");
+  if (kind === "research") {
+    const keys = ["kind", "phase", "totalCalls", "maxCalls"];
+    const total = entries.get("totalCalls");
+    const max = entries.get("maxCalls");
+    if (
+      !isNonNegativeSafeInteger(total) ||
+      !isNonNegativeSafeInteger(max) ||
+      max === 0 ||
+      max > MASTRA_AGENT_TURN_LOOP_MAX_TOOL_CALLS
+    )
+      return null;
+    const phase = entries.get("phase");
+    const valid =
+      (phase === "started" && total === 0 && sameKeys(entries, keys)) ||
+      (phase === "tool" &&
+        total > 0 &&
+        sameKeys(entries, [...keys, "toolName"]) &&
+        RESEARCH_SUBAGENT_TOOL_NAMES.some(
+          (name) => name === entries.get("toolName"),
+        )) ||
+      (phase === "finished" &&
+        sameKeys(entries, [...keys, "usage"]) &&
+        validResearchUsage(entries.get("usage")));
+    return valid ? (value as MastraResearchProgress) : null;
+  }
   if (kind === "send-accepted") {
     if (
       keyIssue(
