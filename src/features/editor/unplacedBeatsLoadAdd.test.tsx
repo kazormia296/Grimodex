@@ -723,6 +723,16 @@ describe.each(modes)("%s: 読めない未配置列", (mode) => {
         />,
       );
       view.rerender(pane(mode));
+      await waitFor(() => {
+        // 通しは下書きの帯を出す（タブ・中央と同じ）。「戻す」が出る時は戻し、読めない列の下書きは「保存済み」を選ぶ。
+        if (mode === "linear") {
+          const band =
+            screen.queryByText(i18next.t("sceneLoad.restoreDraft")) ??
+            screen.queryByText(i18next.t("sceneLoad.openSavedBody"));
+          if (band) fireEvent.click(band);
+        }
+        expect(editorIn(view.container).isEditable).toBe(true);
+      });
       await ready(view.container);
     }
     expect(dirty()).toBe(true);
@@ -733,7 +743,14 @@ describe.each(modes)("%s: 読めない未配置列", (mode) => {
     expect(db.bodyWrites()).toEqual([]);
     act(() => store().removeBeat(ID, saved.id));
     append(editorIn(view.container), "x");
-    await flush();
+    if (mode === "linear") {
+      // 通しは、再表示の時に残っていた下書きを帯で受け、「保存済みを開く」で下書きを止めて残す。
+      // その後の書き直しは一時停止で拒まれる（保存済みを開いた時と同じ）。本文の字は書かれ、列は下書きが持つ。
+      // 中央はこの試験の再表示（別の画面）で下書きを持たないため、書き直しは成功する。
+      await expect(flush()).rejects.toThrow("AutoSave is paused");
+    } else {
+      await flush();
+    }
     expect(docText(db.row.content)).toBe("old bodyx");
     expect(db.row.unplacedBeatsDoc).toBe(raw);
     expect(dirty()).toBe(false);
@@ -2079,8 +2096,18 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     );
   const typeBeat = (text: string, id = saved.id) =>
     act(() => store().updateBeat(ID, id, { content: row(text).content }));
+  // 通しも、下書きが残っていれば帯を出す（タブ・中央と同じ）。帯が出たら「保存済みを開く」を選ぶ。下書きは残る。
+  // 通しの画面（入力の権限が linear）にだけ答える。中央の試験は、自分で「戻す」と「保存済み」を選ぶ。
+  const answerLinearBand = (root: HTMLElement) => {
+    if (!root.querySelector('[data-editor-input-authority="linear"]')) return;
+    const button = screen.queryByText(i18next.t("sceneLoad.openSavedBody"));
+    if (button) fireEvent.click(button);
+  };
   const editable = (root: HTMLElement) =>
-    waitFor(() => expect(editorIn(root).isEditable).toBe(true));
+    waitFor(() => {
+      answerLinearBand(root);
+      expect(editorIn(root).isEditable).toBe(true);
+    });
   const loaded = () =>
     waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(false));
 
@@ -2118,10 +2145,9 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     release();
     await read.held();
     await read.release();
-    if (mode === "central")
-      fireEvent.click(
-        await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
-      );
+    fireEvent.click(
+      await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
+    );
     await editable(view.container);
     await loaded();
     return view;
@@ -2265,10 +2291,9 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     await read.held();
     whileReading?.();
     await read.release();
-    if (mode === "central")
-      fireEvent.click(
-        await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
-      );
+    fireEvent.click(
+      await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
+    );
     await editable(view.container);
     await loaded();
     return view;
@@ -2328,7 +2353,8 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
   );
 
   it.each(
-    mode === "linear" ? ["書き終わった", "書けなかった"] : ["書けなかった"],
+    // 中央では、読みの途中の Grid の書込みは版の不一致で拒まれるため、比べられるのは「書けなかった」の側だけ。
+    ["書けなかった"],
   )(
     "読みの途中の Grid の追加が%s後も、手元の列を本文と組にし、帯を出さない",
     async (result) => {
@@ -2349,9 +2375,8 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
       );
       await waitFor(() => expect(current()).toHaveLength(3));
       const view = render(pane(mode));
-      // 中央は、列の読み直しが終わってから、どちらの本文を使うかを選ばせる。
-      if (mode === "linear") await editable(view.container);
-      else await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(true));
+      // 中央と通しは、列の読み直しが終わってから、どちらの本文を使うかを下書きの帯で選ばせる（読んでいる間は編集できない）。
+      await waitFor(() => expect(isUnplacedBeatLoading(ID)).toBe(true));
       release();
       await act(async () => {
         expect(await adding).toBe(result);
@@ -2440,6 +2465,154 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     db.beforeBodySave.mockReturnValueOnce("save failed");
     view.unmount();
     expect(current().map((beat: UnplacedBeat) => textOf(beat))).toContain(
+      "typed",
+    );
+  });
+
+  /** 字と本文を打って、保存を失敗させたまま画面を外す（読込みの後に打つ）。 */
+  async function leaveUnsavedTyped() {
+    const view = render(pane(mode));
+    await editable(view.container);
+    await loaded();
+    typeBeat("typed");
+    act(() => void append(editorIn(view.container), " mine"));
+    db.beforeBodySave.mockReturnValueOnce("save failed");
+    view.unmount();
+    await waitFor(() => expect(hasRetiringSave(key)).toBe(false));
+  }
+
+  /** 下書きの帯を開き、選んで読み切る。中央は読込みを押さえてから選ぶ画面を押す。 */
+  async function openAndChoose(
+    label: "sceneLoad.restoreDraft" | "sceneLoad.openSavedBody",
+  ) {
+    const read = holdSelect();
+    const view = render(pane(mode));
+    await read.held();
+    await read.release();
+    fireEvent.click(
+      await screen.findByText(i18next.t(label), undefined, { timeout: 8000 }),
+    );
+    await editable(view.container);
+    await loaded();
+    return view;
+  }
+
+  async function switchSucceeds() {
+    // 作品を開いている時と同じく、本文から外した字をゴミ箱が受け取れる状態で切り替える。
+    onTestFinished(_resetQuiescenceLeasesForTests);
+    useTrashBinStore.setState({ activeProjectId: projectId });
+    onTestFinished(() =>
+      useTrashBinStore.setState(useTrashBinStore.getInitialState(), true),
+    );
+    await flushStrictQuiescence();
+  }
+
+  async function unsavedDraftBeats() {
+    const registry = await import("@/features/editor/editorSaveRegistry");
+    const draft = registry.retainedDraftFor(
+      key,
+      registry.draftScope(projectId),
+    );
+    return draft?.unplacedBeats ?? [];
+  }
+
+  it.skipIf(mode !== "linear")(
+    "版が進んだ下書きは、戻しても DB に書かず、競合の帯で選ばせる",
+    async () => {
+      await leaveUnsavedTyped();
+      db.outsideWrite({ content: doc("outside") });
+      const view = render(pane(mode));
+      fireEvent.click(
+        await screen.findByText(
+          i18next.t("sceneLoad.restoreDraft"),
+          undefined,
+          {
+            timeout: 8000,
+          },
+        ),
+      );
+      await editable(view.container);
+      await loaded();
+      await flush().catch(() => undefined);
+      expect(docText(db.row.content)).toBe("outside");
+      expect(useExternalWriteStore.getState().conflicts.length).toBeGreaterThan(
+        0,
+      );
+    },
+  );
+
+  it.skipIf(mode !== "linear")(
+    "戻すの後、帰属の読みの途中で画面を外しても、下書きは残る",
+    async () => {
+      await leaveUnsavedTyped();
+      const attribution = await import("@/features/attribution/api");
+      const { wait, release } = gate();
+      vi.spyOn(attribution, "loadAuthorshipSpans").mockImplementationOnce(
+        async () => {
+          await wait;
+          return [] as never;
+        },
+      );
+      const view = render(pane(mode));
+      fireEvent.click(
+        await screen.findByText(
+          i18next.t("sceneLoad.restoreDraft"),
+          undefined,
+          {
+            timeout: 8000,
+          },
+        ),
+      );
+      await waitFor(() =>
+        expect(attribution.loadAuthorshipSpans).toHaveBeenCalled(),
+      );
+      view.unmount();
+      release();
+      await waitFor(async () => {
+        const registry = await import("@/features/editor/editorSaveRegistry");
+        const draft = registry.retainedDraftFor(
+          key,
+          registry.draftScope(projectId),
+        );
+        expect(draft?.plainText).toContain("mine");
+      });
+    },
+  );
+
+  it("保存できなかった本文を戻すと、作品の切替が通り、字と本文が保存される", async () => {
+    await leaveUnsavedTyped();
+    const view = await openAndChoose("sceneLoad.restoreDraft");
+    view.unmount();
+    await switchSucceeds();
+    expect(beatsInDb().map((beat: UnplacedBeat) => textOf(beat))).toContain(
+      "typed",
+    );
+    expect(JSON.stringify(db.row.content)).toContain("mine");
+  });
+
+  it("戻すを選ばない間は、打った字が下書きに残り、DB には入らない", async () => {
+    await leaveUnsavedTyped();
+    const view = render(pane(mode));
+    await screen.findByText(i18next.t("sceneLoad.retainedDraft"), undefined, {
+      timeout: 8000,
+    });
+    view.unmount();
+    expect((await unsavedDraftBeats()).map((beat) => textOf(beat))).toContain(
+      "typed",
+    );
+    expect(beatsInDb().map((beat: UnplacedBeat) => textOf(beat))).not.toContain(
+      "typed",
+    );
+  });
+
+  it("保存済みを開いた後も、次に開いた時に戻すを選び直せ、切替が通る", async () => {
+    await leaveUnsavedTyped();
+    const first = await openAndChoose("sceneLoad.openSavedBody");
+    first.unmount();
+    const second = await openAndChoose("sceneLoad.restoreDraft");
+    second.unmount();
+    await switchSucceeds();
+    expect(beatsInDb().map((beat: UnplacedBeat) => textOf(beat))).toContain(
       "typed",
     );
   });
@@ -3097,6 +3270,12 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     view.unmount();
     await waitFor(() => expect(hasRetiringSave(key)).toBe(false));
     const linear = render(pane("linear"));
+    // 下書きの帯で「戻す」を選ぶと、本文の下書きを今の版で保存し直す。
+    fireEvent.click(
+      await screen.findByText(i18next.t("sceneLoad.restoreDraft"), undefined, {
+        timeout: 8000,
+      }),
+    );
     await editable(linear.container);
     await loaded();
     await flush();
@@ -3129,6 +3308,16 @@ describe.each(modes)(
 
     async function open(target: Mode = mode) {
       const view = render(pane(target));
+      // 通しは下書きの帯を出す。この試験は下書きを残して DB の列を出す「保存済みを開く」を選ぶ。
+      await waitFor(() => {
+        if (
+          view.container.querySelector('[data-editor-input-authority="linear"]')
+        ) {
+          const band = screen.queryByText(i18next.t("sceneLoad.openSavedBody"));
+          if (band) fireEvent.click(band);
+        }
+        expect(editorIn(view.container).isEditable).toBe(true);
+      });
       await ready(view.container);
       return view;
     }

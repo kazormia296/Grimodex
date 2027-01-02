@@ -8,9 +8,10 @@ import {
   memo,
   lazy,
   Suspense,
+  type ReactNode,
 } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
-import type { Editor } from "@tiptap/core";
+import type { Editor, JSONContent } from "@tiptap/core";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { blankIfEmptyDoc } from "@/features/editor/document/blankIfEmptyDoc";
@@ -40,6 +41,7 @@ import {
   type SceneBodyBaseline,
 } from "./sceneBodySaveRetry";
 import {
+  carryRemovedForeshadowMarks,
   forgetRemovedForeshadowMarks,
   recordShownForeshadowMarks,
   removedForeshadowMarks,
@@ -59,6 +61,8 @@ import {
   registerRecoveryDraftProvider,
   registerSaveHandler,
   draftScope,
+  retainedDraftFor,
+  type RetainedDraft,
   retainEditorRecoveryDraft,
   clearRetainedEditorRecoveryDraft,
   unregisterDiscardHandler,
@@ -80,16 +84,19 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { holdConflict } from "@/features/concurrency/keepConflictHold";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import {
   allowBeatDiscard,
   revokeBeatDiscard,
   useUnplacedBeatsStore,
+  type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import { discardBeatEditsOnClose } from "@/features/editor/beat/discardBeatEdits";
 import { retainedDraftForLoad } from "@/features/editor/beat/retainedDraftForLoad";
 import {
+  beatsBeforeTyping,
   prepareBeatCollation,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
@@ -99,10 +106,13 @@ import {
 } from "./beat/unplacedBeatLoad";
 import {
   beatsForBodySave,
+  getUnplacedBeatBasis,
   getUnreadableBeatBasis,
   retainedBeatsOf,
 } from "./beat/unplacedBeatBasis";
 import {
+  hasRetiringSave,
+  resolveRetiringEditorSave,
   useAutoSave,
   type AutoSave,
   type AutoSaveSaveOptions,
@@ -181,6 +191,7 @@ import { getTreeIndex } from "@/features/tree/treeIndex";
 import {
   createDocumentSaveSession,
   hasPendingCoordinatedDocumentMutation,
+  awaitExclusiveDocumentLeaseReleased,
   isExclusiveDocumentLeaseActive,
   runCoordinatedDocumentSave,
   type DocumentSaveContext,
@@ -360,6 +371,10 @@ function MountedSceneBlock({
   // useAutoSave の cleanup flush が走る。pending が arm されていた場合、
   // false 始まりだと空 doc がそのまま DB に書き込まれる。
   const loadFailedRef = useRef(true);
+  // 読込みが成功した文書の鍵。同じ文書の読み直しでは、選ぶ帯を出さない（タブと同じ）。
+  const loadedDocumentKeyRef = useRef<string | null>(null);
+  // 戻しの時点の版（帯の間に他の面の保存で進めば、その版）。戻した下書きの版と違えば競合の帯を出す。
+  const restoreVersionRef = useRef<number | null>(null);
   // 編集世代カウンタ (EditorPane と同じ Fix)。onUpdate で dirty を立てるたび
   // ++ し、coreSave は「save 開始時と同世代のときのみ」dirty を解除する。
   // 無条件解除だと保存 (await) 中に入った編集の dirty=true をクロバーし、
@@ -392,6 +407,8 @@ function MountedSceneBlock({
   // Project store can advance before React rerenders this block during a
   // workspace switch, so fence admission must not derive it from props/store.
   const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
+  // 保存できなかった本文があるときの「戻す／保存済みを開く」の帯（タブ・中央と同じ選択）。
+  const [draftChoice, setDraftChoice] = useState<ReactNode>(null);
   const [loadedInputProjectionKey, setLoadedInputProjectionKey] = useState("");
   const loadReadyRef = useRef(false);
   const inputProjectionReadyRef = useRef(false);
@@ -625,6 +642,9 @@ function MountedSceneBlock({
     detachedOwner: () => editorInstanceIdRef.current,
   });
   const { schedule, cancel, pause, resume } = autoSave;
+  // 読込みの処理（効果）から保存を予約する。schedule は描画のたびに作り直されるので、ref で持つ。
+  const scheduleRef = useRef(schedule);
+  scheduleRef.current = schedule;
   const { prepare, captureReservation, status } = autoSave;
   const prepareSave = useCallback(
     (canSave?: () => boolean) => {
@@ -1059,7 +1079,13 @@ function MountedSceneBlock({
       context?: PersistedPeerContext,
     ) => {
       if (binding.kind !== "tree" || binding.id !== sceneId) return;
-      if (isDirtyRef.current) return;
+      if (isDirtyRef.current || restoreVersionRef.current !== null) {
+        // 戻した本文を入れてから保存の予約が入るまでは、本文を替えず、他の面が保存した版だけを覚える。
+        const restoring = restoreVersionRef.current;
+        if (restoring !== null && binding.loadedVersion > restoring)
+          restoreVersionRef.current = binding.loadedVersion;
+        return;
+      }
       if (binding.loadedVersion < sceneVersionRef.current) return;
       // 本文の無い通知でも、context があれば本文を書いた保存。古い本文のまま版だけ進めると
       // 次の保存が相手の保存済みの文を消すので、版を進めない（次の保存は拒まれて知らせる）。
@@ -1330,6 +1356,12 @@ function MountedSceneBlock({
     async function load() {
       cancel();
       const loadProjectId = currentProjectId;
+      // 読込みが成功した同じ文書の読み直しか（読込み中の読み直しも含む）。
+      // 開いている本文の読み直しには、選ぶ帯を出さない。違う文書へ移った時と、読込みが失敗した時は外す。
+      const reloadingLoadedDocument =
+        loadedDocumentKeyRef.current === encodeDocumentKey(documentKey);
+      if (!reloadingLoadedDocument) loadedDocumentKeyRef.current = null;
+      restoreVersionRef.current = null;
       // 再走 (reloadNonce bump) 中の in-flight 窓でも保存を禁止する。
       // 初回 mount は初期値 true なので no-op。ロード成功時のみ false に戻る。
       // 「未ロード/再ロード窓の保存禁止」は本文消失の最終防衛線 (59ab7c94)。
@@ -1349,6 +1381,12 @@ function MountedSceneBlock({
       editor.setEditable(false, false);
       let finishExternalUpdate = () => {};
       let heldBeforeRead: ReturnType<typeof holdConflict> | undefined;
+      // 残っていた下書きを、選んで戻した時だけ入る（本文の読込みの後の処理でも見る）。
+      let restoredDraft: RetainedDraft | undefined;
+      // 戻した下書きの列（本文が入った後に置く）。
+      let restoredBeats: UnplacedBeat[] | undefined;
+      // 選んでいる間に読み直した版（戻す時の比べ先）。
+      let choiceVersion: number | undefined;
       try {
         // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
         const previous = isFileBacked
@@ -1380,25 +1418,36 @@ function MountedSceneBlock({
               }
             : null;
         const content = full.content;
+        const retainedDraft = retainedDraftForLoad(
+          documentKey,
+          draftScope(currentProjectId),
+        );
         const collate = prepareBeatCollation(
           documentKey,
           beatReadStart,
           full.unplacedBeatsDoc,
-          retainedDraftForLoad(documentKey, draftScope(currentProjectId)),
+          retainedDraft,
           () => JSON.parse(content || "{}"),
         );
+        let pendingBeatReread: Promise<unknown> | null = null;
+        // 列が採られなかった（読み直しの失敗・競合の帯・読めない列）時は、「戻す」を出さない（タブと同じ）。
+        let beatListUnread = false;
         if (collate) {
           // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、
           // 書込みが終わってから列と基点だけを読み直して照合する（W10r-1）。読み直すまで読込みの保留を持つ。本文と版はこの読込みのまま。
           beatLoad?.reread();
-          void rereadUnplacedBeatList(
+          pendingBeatReread = rereadUnplacedBeatList(
             sceneId,
             abandoned.signal,
             () => loadSceneFull(sceneId),
             undefined,
             collate,
           )
+            .then((adopted) => {
+              if (!adopted) beatListUnread = true;
+            })
             .catch((error: unknown) => {
+              beatListUnread = true;
               debugLog.error(
                 "LinearSceneBlock",
                 `reread beats failed ${sceneId.slice(0, 8)}`,
@@ -1407,11 +1456,93 @@ function MountedSceneBlock({
             })
             .finally(() => beatLoad?.settle());
         } else {
-          loadUnplacedBeatDoc(sceneId, full.version, full.unplacedBeatsDoc);
+          beatListUnread = !loadUnplacedBeatDoc(
+            sceneId,
+            full.version,
+            full.unplacedBeatsDoc,
+          );
         }
-        const parsed = blankIfEmptyDoc(
-          content && content !== "{}" ? JSON.parse(content) : "",
-        );
+        // 保存できなかった本文（下書き）が残っていれば、選ぶ帯を出す（タブ・中央と同じ）。
+        // 選ぶまで本文は入れない。「戻す」は下書きの本文と、その後に変わった列を今の版で残す。
+        // 「保存済みを開く」は下書きを止めたまま残す（次に開いた時も選べる）。
+        if (retainedDraft && !reloadingLoadedDocument) {
+          if (pendingBeatReread) {
+            await pendingBeatReread;
+            if (cancelled) return;
+          }
+          const { chooseDraft, mergeRestoredBeats } =
+            await import("@/features/editor/retainedEditorDraft");
+          if (cancelled || abandoned.signal.aborted) return;
+          const restorable = () =>
+            !beatLoad ||
+            (!beatListUnread &&
+              retainedDraft.base.beats != null &&
+              getUnplacedBeatBasis(sceneId)?.doc ===
+                retainedDraft.base.beats.readDoc);
+          const shownBeats = beatsBeforeTyping(sceneId);
+          const restore = await chooseDraft(
+            abandoned.signal,
+            (choice) => setDraftChoice(choice),
+            restorable(),
+          );
+          setDraftChoice(null);
+          if (cancelled || abandoned.signal.aborted) return;
+          if (
+            hasRetiringSave(documentKey) ||
+            retainedDraftFor(documentKey, draftScope(currentProjectId)) !==
+              retainedDraft
+          )
+            return retryLoad();
+          if (restore && !restorable()) return retryLoad();
+          // 取り込みの書込みの間は、下書きを戻さない（タブと同じ）。書込みが終わってから選び直させる。
+          if (
+            restore &&
+            isExclusiveDocumentLeaseActive({
+              kind: "tree",
+              id: sceneId,
+              storage: "file",
+            })
+          ) {
+            await awaitExclusiveDocumentLeaseReleased(
+              { kind: "tree", id: sceneId, storage: "file" },
+              abandoned.signal,
+            );
+            if (cancelled || abandoned.signal.aborted) return;
+            return retryLoad();
+          }
+          // 選んでいる間に、他の面が版を進めていないか（通知の無い書込みも含め、今の版を読み直して確かめる）。
+          // 保存済みを開くは、読んだ本文のままでは古いので読み直す。戻すは、今の版を下書きの版と比べる。
+          const currentVersion = (await loadSceneFull(sceneId)).version ?? 0;
+          if (cancelled || abandoned.signal.aborted) return;
+          if (!restore && currentVersion !== (full.version ?? 0))
+            return retryLoad();
+          if (restore) {
+            choiceVersion = currentVersion;
+            const draftBeats = retainedDraft.base.beats;
+            if (draftBeats) {
+              // 列は本文が入った後に置く（本文が入らなければ、列だけ替わらないように）。
+              restoredBeats = mergeRestoredBeats(
+                draftBeats.list,
+                draftBeats.readDoc,
+                shownBeats,
+                useUnplacedBeatsStore.getState().getBeats(sceneId),
+              );
+            }
+            // 下書きと止めた保存は、保存の予約が入った後に外す（途中で外れても下書きが残るように）。
+            restoredDraft = retainedDraft;
+          } else {
+            resolveRetiringEditorSave(
+              documentKey,
+              retainedDraft.instanceId,
+              true,
+            );
+          }
+        }
+        const parsed: JSONContent = restoredDraft
+          ? (restoredDraft.prosemirror as JSONContent)
+          : blankIfEmptyDoc(
+              content && content !== "{}" ? JSON.parse(content) : "",
+            );
         // errorOnInvalidContent: スキーマ未知ノードを TipTap の silent
         // fallback (console.warn + 空 doc) に流さず throw させる。silent に
         // 流すと次の autosave が空 doc を DB に書き戻して本文が消える。
@@ -1419,7 +1550,23 @@ function MountedSceneBlock({
           emitUpdate: false,
           errorOnInvalidContent: true,
         });
+        if (restoredDraft) {
+          // 戻した本文を入れてから保存の予約が入るまでは、本文を替える外からの保存を受けない（下の受け口）。
+          restoreVersionRef.current = choiceVersion ?? sceneVersionRef.current;
+          sceneVersionRef.current = restoredDraft.base.version;
+          if (restoredBeats) {
+            useUnplacedBeatsStore
+              .getState()
+              .setBeats(sceneId, restoredBeats, "load");
+          }
+        }
         recordShownForeshadowMarks(editor!);
+        // 戻した下書きで、保存の前に消した印は次の保存で伝える（タブの戻しと同じ）。
+        if (restoredDraft?.base.removedForeshadowMarks)
+          carryRemovedForeshadowMarks(
+            editor!,
+            restoredDraft.base.removedForeshadowMarks,
+          );
         fillPlacedBeatPreview(sceneId, parsed);
         debugLog.info(
           "LinearSceneBlock",
@@ -1432,6 +1579,7 @@ function MountedSceneBlock({
         );
       } catch (e) {
         if (!cancelled) {
+          loadedDocumentKeyRef.current = null;
           loadFailedRef.current = true;
           sceneBodyBaselineRef.current = null;
           publishLoadReady(false);
@@ -1459,7 +1607,10 @@ function MountedSceneBlock({
       try {
         const spans = await loadAuthorshipSpans(sceneId);
         const applyAuthorship =
-          !cancelled && prepareAuthorshipFallback(editor!.state.doc, spans);
+          !cancelled &&
+          // 戻した下書きには、保存済み本文の帰属の位置を当てない（下書きの字は、下書きのまま）。
+          !restoredDraft &&
+          prepareAuthorshipFallback(editor!.state.doc, spans);
         if (applyAuthorship) {
           const finishExternalUpdate = beginApplyingExternalUpdate();
           try {
@@ -1491,7 +1642,8 @@ function MountedSceneBlock({
         if (unreadable && sceneBodyBaselineRef.current) {
           sceneBodyBaselineRef.current.shownDoc = editor!.state.doc;
         }
-        isDirtyRef.current = hasUnsavedUnreadableBeats(sceneId);
+        isDirtyRef.current =
+          !!restoredDraft || hasUnsavedUnreadableBeats(sceneId);
         useEditorSessionStore
           .getState()
           .setDocumentDirty(
@@ -1499,12 +1651,36 @@ function MountedSceneBlock({
             isDirtyRef.current,
             editorInstanceIdRef.current,
           );
-        heldBeforeRead?.release();
+        if (restoredDraft) {
+          // 戻した本文は、保存されるまで未保存のまま。保存の予約が入った時だけ、下書きと止めた保存を外す。
+          if (scheduleRef.current()) {
+            clearRetainedEditorRecoveryDraft(
+              documentKey,
+              restoredDraft.instanceId,
+            );
+            resolveRetiringEditorSave(documentKey, restoredDraft.instanceId);
+          }
+          // 読んだ版が下書きの版と違えば、戻した本文は保存できない。タブと同じく、競合の帯で選ばせる。
+          const liveVersion = restoreVersionRef.current;
+          restoreVersionRef.current = null;
+          if (
+            liveVersion !== null &&
+            restoredDraft.base.version !== liveVersion
+          ) {
+            notifySameRendererDocumentWrite(documentKey, {
+              domain: documentKey.kind,
+              opType: `${documentKey.kind}.update`,
+            });
+          }
+        } else {
+          heldBeforeRead?.release();
+        }
         // Re-enable input only after authorship application and history/dirty
         // reset. Earlier publication creates a window where user edits are
         // later cleared as if they belonged to document hydration.
         retainScopeRef.current = draftScope(currentProjectId);
         loadFailedRef.current = false;
+        loadedDocumentKeyRef.current = encodeDocumentKey(documentKey);
         loadedTimelapseDescriptorRef.current = createLoadedTimelapseDescriptor(
           loadProjectId,
           {
@@ -1608,6 +1784,7 @@ function MountedSceneBlock({
       }
       data-editor-input-foreground={isActive ? "true" : "false"}
     >
+      {draftChoice}
       {/* 外部 write conflict の解決 UI (タブモードは EditorPane が表示)。
           conflict が無ければ null を返すだけ。Reload は reloadNonce 経由で
           上の load effect に届く。 */}
