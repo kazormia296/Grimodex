@@ -52,7 +52,7 @@ pub async fn send(
     api_key: &str,
     body: String,
     cancel: impl Future<Output = ()>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, serde_json::Value)> {
     let url = destination(settings)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -72,17 +72,30 @@ pub async fn send(
             .header("X-Title", "Grimodex"),
         _ => request.bearer_auth(api_key),
     };
-    let value = send_json(request.body(body).send(), Some(&url), cancel).await?;
+    let error_url = (route != PostEffectRequestRoute::Responses).then_some(url.as_str());
+    let value = send_json(request.body(body).send(), error_url, cancel).await?;
+    parse_reply(route, &value)
+}
+
+fn parse_reply(
+    route: PostEffectRequestRoute,
+    value: &serde_json::Value,
+) -> anyhow::Result<(String, serde_json::Value)> {
+    let raw = match route {
+        PostEffectRequestRoute::AnthropicMessages => extract_first_text_block_anthropic(value)?,
+        PostEffectRequestRoute::Responses => ai_responses::extract_first_output_text(value)?,
+        PostEffectRequestRoute::ChatCompletions => extract_first_text_block_openai(value)?,
+    };
     let result = match route {
-        PostEffectRequestRoute::AnthropicMessages => parse_anthropic_response(&value)?,
+        PostEffectRequestRoute::AnthropicMessages => parse_anthropic_response(value)?,
         PostEffectRequestRoute::Responses => ai_responses::parse_output(
-            &value,
+            value,
             &ai_responses::ParseResponsesOptions {
                 block_mutating_on_native: true,
             },
         )?,
         PostEffectRequestRoute::ChatCompletions => parse_openai_response(
-            &value,
+            value,
             &ParseOpenAIOptions {
                 resolved_protocol: ResolvedToolProtocol::Native,
                 allowed_tool_names: Vec::new(),
@@ -90,7 +103,45 @@ pub async fn send(
             },
         )?,
     };
-    Ok(serde_json::to_string(&result)?)
+    Ok((raw, serde_json::to_value(result)?))
+}
+
+#[test]
+fn first_text_is_separate_from_chat_blocks() -> anyhow::Result<()> {
+    use serde_json::json;
+    use PostEffectRequestRoute::*;
+    for (route, value) in [
+        (
+            AnthropicMessages,
+            json!({"content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}),
+        ),
+        (
+            Responses,
+            json!({"output":[{"type":"message","content":[{"type":"output_text","text":"one"},{"type":"output_text","text":"two"}]}]}),
+        ),
+        (
+            ChatCompletions,
+            json!({"choices":[{"message":{"content":"one"}},{"message":{"content":"two"}}]}),
+        ),
+    ] {
+        let (raw, response) = parse_reply(route, &value)?;
+        assert_eq!(raw, "one");
+        assert_eq!(response["blocks"][0]["content"], "one");
+        if route != ChatCompletions {
+            assert_eq!(response["blocks"][1]["content"], "two");
+        }
+        let missing = json!({});
+        let expected = match route {
+            AnthropicMessages => extract_first_text_block_anthropic(&missing),
+            Responses => ai_responses::extract_first_output_text(&missing),
+            ChatCompletions => extract_first_text_block_openai(&missing),
+        };
+        assert_eq!(
+            parse_reply(route, &missing).unwrap_err().to_string(),
+            expected.unwrap_err().to_string()
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -143,10 +194,9 @@ async fn exact_bytes_without_retry_or_redirect() -> anyhow::Result<()> {
         .await?;
         served?;
         if status == "200 OK" {
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&result?)?["blocks"][0]["content"],
-                "ok"
-            );
+            let (raw, response) = result?;
+            assert_eq!(raw, "ok");
+            assert_eq!(response["blocks"][0]["content"], "ok");
         } else {
             assert!(result.unwrap_err().to_string().contains(&status[..3]));
         }

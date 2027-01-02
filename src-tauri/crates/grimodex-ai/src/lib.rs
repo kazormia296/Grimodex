@@ -6494,7 +6494,9 @@ mod tests {
                 let send = async {
                     if wire {
                         let body = prepared.body.to_string();
-                        post_effect_wire::send(&settings, route, "", body, cancel).await
+                        post_effect_wire::send(&settings, route, "", body, cancel)
+                            .await
+                            .map(|(raw, _)| raw)
                     } else {
                         call_post_effect_api_prepared(&settings, "", &prepared, cancel).await
                     }
@@ -6548,7 +6550,8 @@ mod tests {
             tokio::try_join!(send, server)
         })
         .await??;
-        let response: serde_json::Value = serde_json::from_str(&result)?;
+        let (raw, response) = result;
+        assert_eq!(raw, "ok");
         assert_eq!(response["blocks"][0]["content"], "ok");
         Ok(())
     }

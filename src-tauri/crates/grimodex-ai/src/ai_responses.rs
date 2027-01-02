@@ -501,7 +501,7 @@ pub fn parse_output(result: &Value, opts: &ParseResponsesOptions) -> anyhow::Res
 /// 非ストリーミング/単発の最初の出力テキストを取り出す(校閲 post-effect 用)。
 /// `output_text`(集約フィールド、互換 gateway では欠落しうる) → `output[].message.
 /// output_text` の順で探す。
-fn extract_first_output_text(result: &Value) -> anyhow::Result<String> {
+pub(crate) fn extract_first_output_text(result: &Value) -> anyhow::Result<String> {
     if let Some(s) = result["output_text"].as_str() {
         if !s.is_empty() {
             return Ok(s.to_string());
