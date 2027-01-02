@@ -1212,6 +1212,7 @@ pub use state_history::STATE_HISTORY_MAX_CURSOR_BYTES;
 #[cfg_attr(not(test), allow(dead_code))]
 mod authorship_feed;
 pub mod structure_health;
+pub mod sync_install;
 pub mod sync_snapshot;
 pub mod timelapse;
 pub mod trash_bin;

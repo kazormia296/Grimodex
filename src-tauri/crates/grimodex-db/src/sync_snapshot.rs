@@ -171,6 +171,11 @@ fn content_state(conn: &Connection) -> anyhow::Result<SyncContentState> {
     })
 }
 
+/// 誰も開いていない DB ファイルの状態を読む。
+pub(crate) fn read_content_state_at(path: &Path) -> anyhow::Result<SyncContentState> {
+    content_state(&Connection::open(path)?)
+}
+
 impl Database {
     /// 今の連番とハッシュを読む。DB の鎖は写しを取る間だけ持ち、計算の間は持たない。
     pub fn sync_content_state(&self) -> anyhow::Result<SyncContentState> {

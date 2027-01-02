@@ -577,11 +577,13 @@ const FUTURE_TOLERANCE_MS: i64 = 5 * 60 * 1000;
 /// を対象にする。日時は秒（15 桁）かミリ秒（18 桁）で、書き方が一つに決まるものだけ。
 /// 日時の取り出せない名前（手で置いた物、内容のアドレス付きの復元用の物）は対象外。
 fn dated_backup_key(name: &str) -> Option<i64> {
+    dated_key(name, RESTORE_COPY_PREFIX).or_else(|| dated_key(name, "grimodex-"))
+}
+
+/// `{prefix}{日時}.db[.gz]` の日時（ミリ秒の時刻）。
+fn dated_key(name: &str, prefix: &str) -> Option<i64> {
     let name = name.strip_suffix(".gz").unwrap_or(name);
-    let stamp = name
-        .strip_prefix(RESTORE_COPY_PREFIX)
-        .or_else(|| name.strip_prefix("grimodex-"))?
-        .strip_suffix(".db")?;
+    let stamp = name.strip_prefix(prefix)?.strip_suffix(".db")?;
     let format = match stamp.len() {
         15 => "%Y%m%d-%H%M%S", // 秒の精度（旧形式）
         18 => AUTO_BACKUP_TIMESTAMP,
@@ -598,27 +600,45 @@ const LAST_NAMED_DAY_MS: i64 = 253_402_214_400_000;
 /// 復元前の退避の名前に入れる日時（ミリ秒の時刻）。今と、既にある退避のいちばん新しい日時の次の、
 /// 遅い方にする。時計がずれていても作った順と名前の順が一致するので、掃除は名前だけで直近の復元の
 /// 分を選べる。日時を読めない名前と、次の日時を書けない日の名前は見ない。フォルダを読めない時は今を使う。
-pub(crate) fn next_restore_copy_time(dir: &Path) -> i64 {
+pub(crate) fn next_restore_copy_time(dir: &Path, prefix: &str) -> i64 {
     let names = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned());
-    restore_copy_time_after(names, chrono::Utc::now().timestamp_millis())
+    restore_copy_time_after(names, prefix, chrono::Utc::now().timestamp_millis())
 }
 
-fn restore_copy_time_after(names: impl IntoIterator<Item = String>, now_ms: i64) -> i64 {
+fn restore_copy_time_after(
+    names: impl IntoIterator<Item = String>,
+    prefix: &str,
+    now_ms: i64,
+) -> i64 {
     names
         .into_iter()
-        .filter(|name| name.starts_with(RESTORE_COPY_PREFIX))
         .filter_map(|name| match name.strip_suffix(".forensic") {
             // 壊れた DB の退避はフォルダ。掃除の対象ではないが、同じ日時を使わないように数える。
-            Some(stem) => dated_backup_key(&format!("{stem}.db")),
-            None => dated_backup_key(&name),
+            Some(stem) => dated_key(&format!("{stem}.db"), prefix),
+            None => dated_key(&name, prefix),
         })
         .filter(|key| *key < LAST_NAMED_DAY_MS)
         .max()
         .map_or(now_ms, |newest| now_ms.max(newest + 1))
+}
+
+/// `prefix` の付いた退避のうち、名前の日時が新しい `keep` 本を除いた名前。
+pub(crate) fn older_copies(
+    names: impl IntoIterator<Item = String>,
+    prefix: &str,
+    keep: usize,
+) -> Vec<String> {
+    let mut dated: Vec<_> = names
+        .into_iter()
+        .filter_map(|name| Some((dated_key(&name, prefix)?, name)))
+        .collect();
+    dated.sort_unstable();
+    dated.truncate(dated.len().saturating_sub(keep));
+    dated.into_iter().map(|(_, name)| name).collect()
 }
 
 /// 名前に入れる日時の書き方。桁に収まらない時刻は `None`。
@@ -1760,6 +1780,7 @@ mod tests {
         let stamp = |names: &[&str]| {
             restore_copy_stamp(restore_copy_time_after(
                 names.iter().map(|name| name.to_string()),
+                RESTORE_COPY_PREFIX,
                 now,
             ))
             .expect("stamp")
@@ -1814,7 +1835,11 @@ mod tests {
                     .collect();
                 for hours in restores {
                     for suffix in [".db.gz", ".db"] {
-                        let time = restore_copy_time_after(names.clone(), base + hours * HOUR);
+                        let time = restore_copy_time_after(
+                            names.clone(),
+                            RESTORE_COPY_PREFIX,
+                            base + hours * HOUR,
+                        );
                         let stamp = restore_copy_stamp(time).expect("stamp");
                         names.push(format!("{RESTORE_COPY_PREFIX}{stamp}{suffix}"));
                     }
