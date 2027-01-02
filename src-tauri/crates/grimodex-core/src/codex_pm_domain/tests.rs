@@ -201,6 +201,33 @@ fn heading_and_list_attributes_require_saved_integer_ranges_and_string_types() {
 }
 
 #[test]
+fn attributes_of_other_blocks_hold_the_document() {
+    let paragraph = json!([{"type":"paragraph"}]);
+    let item = json!([{"type":"listItem","content":paragraph}]);
+    for (name, attrs, content) in [
+        ("horizontalRule", json!({"level":1}), json!([])),
+        ("horizontalRule", json!({"lintDisabled":null}), json!([])),
+        ("bulletList", json!({"start":1}), item.clone()),
+        ("bulletList", json!({"type":null}), item.clone()),
+        ("orderedList", json!({"level":1}), item.clone()),
+        ("orderedList", json!({"lintDisabled":null}), item),
+        ("blockquote", json!({"level":1}), paragraph.clone()),
+        ("blockquote", json!({"tight":true}), paragraph),
+        ("paragraph", json!({"level":1}), json!([])),
+        ("heading", json!({"start":1}), json!([])),
+    ] {
+        let mut doc = json!({"type":"doc","content":[{"type":name,"content":content}]});
+        for field in [Field::Body, Field::Basic] {
+            assert_eq!(inspect(field, &doc), Ok(vec![]), "{doc}");
+        }
+        doc["content"][0]["attrs"] = attrs;
+        for field in [Field::Body, Field::Basic] {
+            assert_eq!(inspect(field, &doc), Err(Held::Unsupported), "{doc}");
+        }
+    }
+}
+
+#[test]
 fn does_not_accept_silently_discarded_data_or_invent_a_source() {
     for node in [
         json!({"type":"text","text":"X","content":[{"type":"text","text":"Y"}]}),
