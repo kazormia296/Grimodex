@@ -1,9 +1,5 @@
 import { unreadableSummaryMark } from "@/../electron/shared/summaryReadSafety";
-import type {
-  ContextDecision,
-  ContextItem,
-  ContextPlan,
-} from "@/features/ai-context/types";
+import type { ContextItem, ContextPlan } from "@/features/ai-context/types";
 import type {
   BuildSystemPromptInput,
   CodexContext,
@@ -30,22 +26,6 @@ export function trimActiveTabMark(
 ): string {
   if (!tab?.summaryUnreadable || text.endsWith(tab.content)) return text;
   return text.slice(0, text.lastIndexOf("\n") + 1);
-}
-
-/** 窓に収めるために、場面の前を切った事の記録。送る文には入れない。 */
-export function trimmedSceneDecision(
-  scene: { id: string; title: string },
-  before: string,
-  after: string,
-  countTokens: (text: string) => number,
-): ContextDecision {
-  return {
-    key: `scene:${scene.title.trim() || scene.id}`,
-    status: "trimmed",
-    reason: "budget-priority",
-    tokensBefore: countTokens(before),
-    tokensAfter: countTokens(after),
-  };
 }
 
 export type ChatContextPayload =

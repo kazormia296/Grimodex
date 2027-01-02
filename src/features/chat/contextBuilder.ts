@@ -32,7 +32,6 @@ import type {
 import {
   codexContextSummary,
   trimActiveTabMark,
-  trimmedSceneDecision,
   type ChatContextItem,
   type ChatContextPlan,
   type ChatContextPayload,
@@ -1257,9 +1256,10 @@ function buildSystemPromptWithActiveTokenMode(
       ? ` [${input.sceneLabels.join(", ")}]`
       : "";
   // 現在シーンが実在するときのみ「## 現在のシーン」見出し + タイトル + 派生情報を注入。
-  // codex/snippet スコープは scene={id:"",title:"",content:""} を渡すため、ガードしないと
-  // 空の <current_scene> ブロックを毎回出力してしまう。folder/project スコープの集約
-  // 擬似シーンは非空の id+title を持つので、このガードを通過する。
+  // codex/snippet スコープは scene={id:"",title:"",content:""} を渡すため、ここを
+  // ガードしないと wrapDataLayer が非空白の見出し文字列を検出し、空の
+  // <current_scene> ブロックを毎回出力してしまう。folder/project スコープの集約
+  // 擬似シーンは非空の id+title を持つのでこのガードを通過し従来どおり保持される。
   const hasRealScene = Boolean(
     input.scene.id || input.scene.title.trim() || input.scene.content,
   );
@@ -1828,7 +1828,7 @@ function buildSystemPromptWithActiveTokenMode(
   };
 
   let trimmedLayers: string[] | undefined;
-  const contextDecisions = [...(input.contextDecisions ?? [])];
+  let sceneDecisions: ContextDecision[] = [];
 
   if (
     input.contextWindow !== undefined &&
@@ -1891,7 +1891,8 @@ function buildSystemPromptWithActiveTokenMode(
       episodicText: effectiveEpisodic,
       focusText: effectiveFocusText,
     };
-    // 言語別 trim マーカーを渡す: en の L1/L3 のヘッダは、ja 既定の regex に一致しない。
+    // 言語別 trim マーカーを渡す: en では L1/L3 のヘッダが英語になるため、
+    // ja 既定の regex では一致せず trim が効かない (s = lang の chatSystem)。
     const result = trimToFit(trimInput, budget, s.trimMarkers, {
       l4Trimmer: trimTypedL4,
       focusTrimmer: (text, targetTokens) =>
@@ -1910,13 +1911,12 @@ function buildSystemPromptWithActiveTokenMode(
               1,
           )
         : undefined;
-    bodies.capture?.(
-      l3Text,
-      l3Text.length - sectionEnd,
-      result.trimmedTexts.l3Text,
-      threadEnd,
-    );
-    effectiveL3 = trimActiveTabMark(result.trimmedTexts.l3Text, tab);
+    const keptL3 = result.trimmedTexts.l3Text;
+    const tabLength = l3Text.length - sectionEnd;
+    bodies.capture?.(l3Text, tabLength, keptL3, threadEnd);
+    sceneDecisions =
+      bodies.trimmed?.(effectiveL3, tabLength, keptL3, countTokens) ?? [];
+    effectiveL3 = trimActiveTabMark(keptL3, tab);
     effectiveL5 = result.trimmedTexts.l5Text;
     effectiveL6 = result.trimmedTexts.l6Text;
     effectiveRag = result.trimmedTexts.ragText ?? "";
@@ -1925,10 +1925,6 @@ function buildSystemPromptWithActiveTokenMode(
     effectiveEpisodic = result.trimmedTexts.episodicText ?? "";
     effectiveAuthorPolicyText = result.trimmedTexts.authorPolicyText ?? "";
     if (result.trimmedLayers.length > 0) trimmedLayers = result.trimmedLayers;
-    if (hasRealScene && trimmedLayers?.includes("L3"))
-      contextDecisions.push(
-        trimmedSceneDecision(input.scene, l3Text, effectiveL3, countTokens),
-      );
   }
 
   /** Materialize the exact provider-facing representation for one selected L4
@@ -2129,7 +2125,11 @@ function buildSystemPromptWithActiveTokenMode(
   const contextPlan = createContextPlan({
     requestId: input.contextRequestId ?? "context-builder:l4",
     items: selectedL4Items,
-    decisions: [...contextDecisions, ...l4Decisions],
+    decisions: [
+      ...(input.contextDecisions ?? []),
+      ...sceneDecisions,
+      ...l4Decisions,
+    ],
     usage: l4PlanUsage,
   });
 
