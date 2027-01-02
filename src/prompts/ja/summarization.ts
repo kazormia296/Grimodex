@@ -5,6 +5,10 @@ export interface SummarizationPromptOptions {
   generation: number;
 }
 
+/** 長い返答の間を、要約を頼む側が省いた所に置く印。 */
+export const SUMMARIZATION_OMITTED_JA =
+  "（返答が長いため、ここにあった部分は、この要約の依頼から省いています。前後の文はつながっていません）";
+
 export function buildSummarizationPromptJa(
   messages: ChatMessage[],
   opts?: SummarizationPromptOptions,
