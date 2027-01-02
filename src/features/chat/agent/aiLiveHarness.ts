@@ -52,14 +52,47 @@ export const OPENROUTER_REASONING_EFFORTS = [
 export type OpenRouterReasoningEffort =
   (typeof OPENROUTER_REASONING_EFFORTS)[number];
 
-/**
- * 既定の出力トークン上限。推論モデル(gpt-5 / o-series 等)は hidden reasoning も
- * この上限に課金されるため、小さすぎると reasoning だけで使い切って `content` が
- * 空(finish_reason:length)になる。旧既定 1024 では gpt-5 が空応答に退化し、
- * 下流の parseCards が "アイデア N" プレースホルダで埋めて偽の計測値を出していた。
- * reasoning + 回答に十分な余裕を持たせる(本番 Rust の OpenRouter reasoning 予算と整合)。
- */
+/** 道具のループ専用。単発の上限は Rust の送信直前の body と照合する。 */
 export const DEFAULT_LIVE_MAX_TOKENS = 8192;
+
+function singleShotLimit(model: string): number {
+  const name = model.slice(model.lastIndexOf("/") + 1);
+  const gpt = /^gpt-(\d+)/u.exec(name);
+  const reasoning = gpt
+    ? Number(gpt[1]) >= 5 &&
+      Number(gpt[1]) <= 0xffff_ffff &&
+      !name.startsWith("-chat", gpt[0].length)
+    : /^(?:o[134]|deepseek-r1)/u.test(name);
+  return reasoning ? 32_000 : 4096;
+}
+
+/** Chat Completions の apply_reasoning_to_body に対応する。 */
+export function openRouterReasoning(
+  enabled?: boolean | null,
+  effort?: string | null,
+): OpenRouterSendOptions["reasoning"] {
+  if (enabled == null) return undefined;
+  if (!enabled) return { effort: "none" };
+  if (effort === "max") return { effort: "xhigh" };
+  if (effort == null || effort === "medium") return { effort: "medium" };
+  if (effort === "high" || effort === "low" || effort === "minimal")
+    return { effort };
+  throw new Error(`未対応の推論指定: ${effort}`);
+}
+
+/** 本文やヘッダーを結果の送信条件に含めない。 */
+export function liveRequestConditions(
+  request: Readonly<Record<string, unknown>>,
+) {
+  if (typeof request.max_tokens !== "number")
+    throw new Error("max_tokens がありません");
+  return {
+    route: "direct-http" as const,
+    temperature:
+      typeof request.temperature === "number" ? request.temperature : null,
+    maxTokens: request.max_tokens,
+  };
+}
 
 /** 使用モデルを解決（env `OPENROUTER_MODEL` 優先）。 */
 export function liveModel(): string {
@@ -187,7 +220,7 @@ export interface OpenRouterSendOptions {
   endpoint?: string;
   /** OpenRouter reasoning controls used by supported models. */
   reasoning?: {
-    effort: OpenRouterReasoningEffort;
+    effort: OpenRouterReasoningEffort | "none" | "xhigh";
   };
   /** Deterministic seed when the selected provider/model supports it. */
   seed?: number;
@@ -223,6 +256,7 @@ export interface OpenRouterSendOptions {
  */
 export function createOpenRouterSendToLLM(
   opts: OpenRouterSendOptions = {},
+  mode: "agent" | "single-shot" = "agent",
 ): AgentLoopOptions["sendToLLM"] {
   const key = opts.apiKey ?? liveApiKey();
   const model = opts.model ?? liveModel();
@@ -248,12 +282,18 @@ export function createOpenRouterSendToLLM(
       ...(tools.length > 0
         ? { tools: toOpenAITools(tools), tool_choice: toolChoice }
         : {}),
-      temperature: opts.temperature ?? 0,
-      max_tokens: opts.maxTokens ?? DEFAULT_LIVE_MAX_TOKENS,
+      ...(mode === "agent" || opts.temperature !== undefined
+        ? { temperature: opts.temperature ?? 0 }
+        : {}),
+      max_tokens:
+        opts.maxTokens ??
+        (mode === "agent" ? DEFAULT_LIVE_MAX_TOKENS : singleShotLimit(model)),
       ...(reasoning ? { reasoning } : {}),
       ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
       ...(opts.responseFormat ? { response_format: opts.responseFormat } : {}),
     } satisfies Record<string, unknown>;
+    if (mode === "single-shot")
+      console.log("[live]", liveRequestConditions(request));
     const startedAt = performance.now();
     const res = await fetch(endpoint, {
       method: "POST",
@@ -874,7 +914,7 @@ export async function runLiveSingleShot(
   user: string,
   opts: { system?: string; send?: OpenRouterSendOptions } = {},
 ): Promise<LiveSingleShotResult> {
-  const sendToLLM = createOpenRouterSendToLLM(opts.send);
+  const sendToLLM = createOpenRouterSendToLLM(opts.send, "single-shot");
   const messages: AgentMessagePayload[] = [];
   if (opts.system) messages.push({ role: "system", content: opts.system });
   messages.push({ role: "user", content: user });
