@@ -61,6 +61,7 @@ import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   beatDocOfList,
   getUnplacedBeatBasis,
+  retainedBeatsOf,
 } from "@/features/editor/beat/unplacedBeatBasis";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
@@ -70,13 +71,12 @@ import {
 import {
   allowBeatDiscard,
   revokeBeatDiscard,
-  unplacedBeatListMark,
   isUnplacedBeatListReplacedSince,
   unplacedBeatEditRevision,
-  takeRetainedBeats,
+  unplacedBeatListMark,
   useUnplacedBeatsStore,
 } from "@/features/editor/beat/unplacedBeatsStore";
-import { allowBeatDiscardOnClose } from "@/features/editor/beat/discardBeatEdits";
+import { discardBeatEditsOnClose } from "@/features/editor/beat/discardBeatEdits";
 import {
   announcePersistedBinding,
   registerLoadingSurface,
@@ -1347,7 +1347,10 @@ export function useEditorPaneSave({
             }),
             beats:
               activeLoadedDocumentKey.kind === "tree"
-                ? takeRetainedBeats(binding.id)
+                ? retainedBeatsOf(
+                    binding.id,
+                    useUnplacedBeatsStore.getState().getBeats(binding.id),
+                  )
                 : undefined,
           },
         );
@@ -1410,7 +1413,11 @@ export function useEditorPaneSave({
   useEffect(() => {
     if (!activeLoadedDocumentKey) return;
     const instanceId = editorInstanceIdRef.current;
+    let discarded = false;
+    // 外れる時点の未保存を見る。捨てた後に打った字は、下書きが列と一緒に持つ。
+    const editedSince = () => isDirtyRef.current;
     const discard = () => {
+      discarded = true;
       discardCountRef.current += 1;
       cancel();
       setIsDirtyRef.current(false);
@@ -1418,7 +1425,6 @@ export function useEditorPaneSave({
         .getState()
         .setDocumentDirty(activeLoadedDocumentKey, false, instanceId);
       useExternalWriteStore.getState().shiftConflict(activeLoadedDocumentKey);
-      allowBeatDiscardOnClose(activeLoadedDocumentKey);
     };
     registerDiscardHandler(
       activeLoadedDocumentKey,
@@ -1426,13 +1432,18 @@ export function useEditorPaneSave({
       discard,
       groupIndex,
     );
-    return () =>
+    return () => {
       unregisterDiscardHandler(activeLoadedDocumentKey, instanceId, discard);
+      // 捨てた後も画面が開いたまま（切り替えの失敗）なら、列は画面の本文と組で持つ。外れる時に列の編集も捨てる。
+      if (discarded && !editedSince())
+        discardBeatEditsOnClose(activeLoadedDocumentKey);
+    };
   }, [
     activeLoadedDocumentKey,
     cancel,
     editorInstanceIdRef,
     groupIndex,
+    isDirtyRef,
     setIsDirtyRef,
   ]);
 

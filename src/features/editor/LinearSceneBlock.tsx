@@ -84,12 +84,11 @@ import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConfli
 import {
   allowBeatDiscard,
   revokeBeatDiscard,
-  takeRetainedBeats,
   useUnplacedBeatsStore,
 } from "@/features/editor/beat/unplacedBeatsStore";
 import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
-import { allowBeatDiscardOnClose } from "@/features/editor/beat/discardBeatEdits";
-import { retainedBeatsForLoad } from "@/features/editor/beat/retainedBeatsForLoad";
+import { discardBeatEditsOnClose } from "@/features/editor/beat/discardBeatEdits";
+import { retainedDraftForLoad } from "@/features/editor/beat/retainedDraftForLoad";
 import {
   prepareBeatCollation,
   hasUnsavedUnreadableBeats,
@@ -101,6 +100,7 @@ import {
 import {
   beatsForBodySave,
   getUnreadableBeatBasis,
+  retainedBeatsOf,
 } from "./beat/unplacedBeatBasis";
 import {
   useAutoSave,
@@ -1026,7 +1026,10 @@ function MountedSceneBlock({
             ? {
                 scope: retainScopeRef.current,
                 version: sceneVersionRef.current,
-                beats: takeRetainedBeats(sceneId),
+                beats: retainedBeatsOf(
+                  sceneId,
+                  useUnplacedBeatsStore.getState().getBeats(sceneId),
+                ),
               }
             : undefined;
         retainEditorRecoveryDraft(documentKey, instanceId, draft, base);
@@ -1117,17 +1120,23 @@ function MountedSceneBlock({
 
   useEffect(() => {
     const instanceId = editorInstanceIdRef.current;
+    let discarded = false;
     const discard = () => {
+      discarded = true;
       cancel();
       isDirtyRef.current = false;
       useEditorSessionStore
         .getState()
         .setDocumentDirty(documentKey, false, instanceId);
       useExternalWriteStore.getState().shiftConflict(documentKey);
-      allowBeatDiscardOnClose(documentKey);
     };
     registerDiscardHandler(documentKey, instanceId, discard);
-    return () => unregisterDiscardHandler(documentKey, instanceId, discard);
+    return () => {
+      unregisterDiscardHandler(documentKey, instanceId, discard);
+      // 捨てた後も画面が開いたまま（切り替えの失敗）なら、列は画面の本文と組で持つ。外れる時に列の編集も捨てる。
+      if (discarded && !isDirtyRef.current)
+        discardBeatEditsOnClose(documentKey);
+    };
   }, [cancel, documentKey]);
 
   // unmount 時に dirty を確実に解除する (EditorPane の cleanup と同じ)。
@@ -1364,20 +1373,23 @@ function MountedSceneBlock({
               }
             : null;
         const content = full.content;
-        if (
-          prepareBeatCollation(
-            sceneId,
-            beatReadStart,
-            full.unplacedBeatsDoc,
-            retainedBeatsForLoad(documentKey, draftScope(currentProjectId)),
-            () => JSON.parse(content || "{}"),
-          )
-        ) {
+        const collate = prepareBeatCollation(
+          documentKey,
+          beatReadStart,
+          full.unplacedBeatsDoc,
+          retainedDraftForLoad(documentKey, draftScope(currentProjectId)),
+          () => JSON.parse(content || "{}"),
+        );
+        if (collate) {
           // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、
           // 書込みが終わってから列と基点だけを読み直して照合する（W10r-1）。読み直すまで読込みの保留を持つ。本文と版はこの読込みのまま。
           beatLoad?.reread();
-          void rereadUnplacedBeatList(sceneId, abandoned.signal, () =>
-            loadSceneFull(sceneId),
+          void rereadUnplacedBeatList(
+            sceneId,
+            abandoned.signal,
+            () => loadSceneFull(sceneId),
+            undefined,
+            collate,
           )
             .catch((error: unknown) => {
               debugLog.error(

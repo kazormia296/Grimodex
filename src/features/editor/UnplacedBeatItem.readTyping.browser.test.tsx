@@ -511,6 +511,7 @@ describe("保存できなかった画面を開き直し、本文から外した�
       await frame();
     });
     await act(() => userEvent.keyboard("12"));
+    // 人が打った字には、書いた人の印が付かない。
     const before = list()[1];
     expect(before).toMatchObject(moved);
     expect(
@@ -521,7 +522,7 @@ describe("保存できなかった画面を開き直し、本文から外した�
       ]),
     ).toEqual([
       ["moved", "ai"],
-      ["12", "human"],
+      ["12", undefined],
     ]);
     await releaseRead();
     const typed = list()[1];
