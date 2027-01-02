@@ -58,6 +58,10 @@ import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { rememberDiskContent } from "@/features/external-mount/diskContentBaseline";
 import { useExternalRootStore } from "@/features/external-mount/externalRootStore";
+import {
+  handleFileEvent,
+  resolveReloadConflict,
+} from "@/features/external-mount/mountManager";
 import { buildSourceUri } from "@/features/external-mount/sourceUri";
 import {
   _resetWriteBackTimers,
@@ -100,6 +104,10 @@ let release: () => void;
 let failDraft: boolean;
 let file: string;
 let fileWrites: string[];
+/** 立てると、ファイルの本文を場面に入れた後の、場面の読みを `finishRead` まで止める。 */
+let holdRead: boolean;
+let reading: Promise<void> | undefined;
+let finishRead: () => void;
 function delaySave() {
   gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -135,6 +143,8 @@ beforeEach(async () => {
   failDraft = false;
   file = original;
   fileWrites = [];
+  holdRead = false;
+  reading = undefined;
   for (const table of [
     changeEvents,
     codexEntries,
@@ -217,6 +227,7 @@ beforeEach(async () => {
         } = {},
       ) => {
         if (command === "db_execute") {
+          if (reading && args.sql!.includes("tree_nodes")) await reading;
           try {
             const [result] = db.exec(args.sql!, args.params ?? []);
             const rows = result?.values ?? [];
@@ -332,6 +343,19 @@ beforeEach(async () => {
           file = args.content!;
           fileWrites.push(file);
           return success("mtime");
+        }
+        const replaced = (
+          args.payload?.patch as { content?: string } | undefined
+        )?.content;
+        if (command === "tree_node_patch" && replaced) {
+          db.run(
+            "UPDATE tree_nodes SET content = ?, version = version + 1 WHERE id = ?",
+            [replaced, sceneId],
+          );
+          if (holdRead)
+            reading = new Promise<void>((resolve) => {
+              finishRead = resolve;
+            });
         }
         if (command === "tree_node_patch")
           return success({
@@ -842,6 +866,165 @@ it("external scene asks before replacing a file changed outside", async () => {
   });
   expect(file).toBe("changed outside");
   expect(fileWrites).toEqual([]);
+});
+
+/** ファイルがほかで変わり、「ファイルから再読み込み」を選ぶ。 */
+function reloadChangedFile() {
+  file = "changed outside";
+  useExternalRootStore.getState().enqueueConflict({
+    sceneId,
+    rootId: "root-1",
+    relPath: "scene.md",
+    incomingContent: file,
+    incomingMtime: "mtime",
+  });
+  return resolveReloadConflict("reload");
+}
+
+it("choosing the file version replaces the open edit and keeps the closed draft", async () => {
+  await leaveExternalDraft("failure");
+  await reopen("frame");
+  await choice();
+  await click(screen.getByRole("button", { name: openSavedLabel }));
+  await until(() => wide("tree")?.isEditable, "saved body is editable");
+  await input(wide("tree")!, "open edit");
+  await act(reloadChangedFile);
+  fileWrites = [];
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed outside");
+  await expectDraftKept(persisted);
+  await leave("frame");
+  await reopen("frame");
+  await choice();
+});
+
+it("choosing the file version keeps no draft of an open edit whose screen closes while reloading", async () => {
+  linkScene(sourceUri);
+  rememberDiskContent(sceneId, sourceUri, file);
+  const editor = await setup("frame", "tree");
+  failDraft = true;
+  await input(editor, draft);
+  holdRead = true;
+  const reloading = reloadChangedFile();
+  await until(() => reading !== undefined, "file body stored");
+  // 場面の読みは finishRead まで止まる。その間に画面を閉じる。
+  await leave("frame");
+  await act(async () => {
+    finishRead();
+    await reloading;
+  });
+  expect(recovery()).toEqual([]);
+  await expect(flushAllAutoSaves()).resolves.toBeUndefined();
+  expect(stored(sceneId).text).toBe("changed outside");
+});
+
+it("choosing the file version keeps the closed draft and offers it on each open", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed outside");
+  expect(useExternalRootStore.getState().conflicts).toEqual([]);
+  failDraft = false;
+  fileWrites = [];
+  for (let opened = 0; opened < 2; opened++) {
+    await reopen("frame");
+    await choice();
+    await click(screen.getByRole("button", { name: openSavedLabel }));
+    await expectDraftKept(persisted);
+    await leave("frame");
+  }
+  await reopen("frame");
+  await choice();
+  await click(screen.getByRole("button", { name: restoreLabel }));
+  await center("tree").findByTestId("external-edit-conflict");
+  expect(wide("tree")?.getText()).toBe(draft);
+  expect(stored(sceneId)).toEqual(persisted);
+  expect(file).toBe("changed outside");
+  await click(center("tree").getByTestId("external-edit-keep"));
+  await until(
+    () => stored(sceneId).text === draft && recovery().length === 0,
+    "chosen draft saved",
+  );
+  await until(() => fileWrites.length > 0, "file written after the save");
+  expect(file.trim()).toBe(draft);
+});
+
+/** ほかのアプリがファイルを変えた通知が届く。 */
+async function changeFile(text: string) {
+  file = text;
+  useExternalRootStore.setState({
+    roots: [{ id: "root-1", path: "/mount", label: "Mount" }],
+    mutedWrites: [],
+  });
+  await act(() =>
+    handleFileEvent({ rootId: "root-1", relPath: "scene.md", kind: "changed" }),
+  );
+}
+const fileConflicts = () =>
+  useExternalRootStore
+    .getState()
+    .conflicts.map(({ incomingContent }) => incomingContent);
+
+it("after choosing the file version, later file changes come in and the kept draft asks before replacing them", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  await changeFile("changed again");
+  expect(fileConflicts()).toEqual([]);
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed again");
+  expect(recovery()).toEqual([draft]);
+
+  failDraft = false;
+  fileWrites = [];
+  await reopen("frame");
+  await choice();
+  file = "changed before its notice";
+  await click(screen.getByRole("button", { name: restoreLabel }));
+  await center("tree").findByTestId("external-edit-conflict");
+  expect(wide("tree")?.getText()).toBe(draft);
+  expect(stored(sceneId)).toEqual(persisted);
+  await click(center("tree").getByTestId("external-edit-keep"));
+  await until(
+    () => stored(sceneId).text === draft && recovery().length === 0,
+    "chosen draft saved",
+  );
+  await until(() => fileConflicts().length === 1, "file conflict offered");
+  expect(fileConflicts()).toEqual(["changed before its notice"]);
+  expect(file).toBe("changed before its notice");
+  expect(fileWrites).toEqual([]);
+});
+
+it("after choosing the file version, a later file change asks while the scene has unsaved input", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  await reopen("frame");
+  await choice();
+  await click(screen.getByRole("button", { name: openSavedLabel }));
+  await until(() => wide("tree")?.isEditable, "saved body is editable");
+  const persisted = stored(sceneId);
+  delaySave();
+  await input(wide("tree")!, draft);
+  await changeFile("changed again");
+  expect(fileConflicts()).toEqual(["changed again"]);
+  expect(stored(sceneId)).toEqual(persisted);
+  expect(wide("tree")?.getText()).toBe(draft);
+});
+
+it("offers the kept draft again when its file changes before the choice", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
+  await reopen("frame");
+  const first = await choice();
+  await changeFile("changed again");
+  await until(() => !first.isConnected, "scene is read again");
+  await choice();
+  await expectInputBlocked("tree");
+  await click(screen.getByRole("button", { name: openSavedLabel }));
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed again");
+  fileWrites = [];
+  failDraft = false;
+  await expectDraftKept(persisted);
 });
 
 it.each([true, false])(
