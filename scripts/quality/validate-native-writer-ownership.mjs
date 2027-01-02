@@ -447,6 +447,7 @@ const TABLE_EXACT_WRITERS = {
   // ゴミ箱の復元（codex-entry）が、項目と同じ transaction でフェーズとフェーズごとの値を戻す（DR-M2R-19）。
   // `phases.rs` は同名の file に広がらないよう、WRITER_TO_MODULES ではなくここに完全一致の path で登録する。
   codex_entry_phases: [
+    "src-tauri/crates/grimodex-db/src/authorship_feed/phase.rs",
     "src-tauri/crates/grimodex-db/src/trash_bin/phases.rs",
     // サンプル作成の normalize_seed_phase_summaries が Phase 概要を保存形式にそろえる。
     "src-tauri/crates/grimodex-db/src/sample_seed.rs",
