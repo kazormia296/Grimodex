@@ -350,6 +350,21 @@ it("最後の文だけを返し、使用量と道具の直前の進捗を数え�
   );
 });
 
+it("親が native を明示した経路で調べ役も送信と使用量の計算をする", async () => {
+  const f = fixture();
+  const result = await f.run({
+    route: { ...route, provider: "ollama", resolvedToolProtocol: "native" },
+  });
+  expect(result).toMatchObject({
+    status: "completed",
+    usage: { requestCount: 1, normalizedActualInputTokens: 10 },
+  });
+  expect(f.send.mock.calls[0]![0]).toMatchObject({
+    provider: "ollama",
+    resolvedToolProtocol: "native",
+  });
+});
+
 it("親ではなく調べ役の予算で道具の結果を切る", async () => {
   const f = fixture();
   f.execute.mockResolvedValue({
@@ -856,7 +871,7 @@ it("4 回目は走り、次は回数を増やさずに断る", async () => {
   expect(f.sink.begin).toHaveBeenCalledTimes(1);
 });
 
-// 親だけの試験用 Agent。製品の allowlist を通す runtime には調べ役を登録しない。
+// 調べ役の結果を親へ返す adapter を単独で確かめる。
 async function parentTurn(
   execute: MastraAgentToolBinding["execute"],
   realAdapter = false,
