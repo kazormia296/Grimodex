@@ -40,6 +40,7 @@ import { markRangeIn } from "@/features/editor/anchorLoads";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
 import { prosemirrorToSceneText, prosemirrorToText } from "@/lib/prosemirror";
+import { withoutSceneBeats } from "@/lib/withoutSceneBeats";
 import {
   findQuotedRange,
   insertForeshadowText,
@@ -1462,7 +1463,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       const scenes = sceneNodes.map((scene, orderIndex) => ({
         sceneId: scene.id,
         title: scene.title,
-        bodyText: prosemirrorToSceneText(sceneContents.get(scene.id) ?? ""),
+        // 監査は読者の読む本文だけを見る。ビートの構成メモは外す。
+        bodyText: prosemirrorToSceneText(
+          withoutSceneBeats(sceneContents.get(scene.id) ?? ""),
+        ),
         orderIndex,
       }));
 
