@@ -643,9 +643,9 @@ const msg2: ChatMessage = {
 /** 要約の無い保存先にする。DB と同じく、保存した要約を次の読取りで返す。 */
 function resetSavedSummaries() {
   const savedSummaries: ChatSummary[] = [];
-  vi.mocked(chatApi.listSummaries).mockImplementation(async () => [
-    ...savedSummaries,
-  ]);
+  vi.mocked(chatApi.listSummaries).mockImplementation(async (sessionId) =>
+    savedSummaries.filter((row) => row.sessionId === sessionId),
+  );
   vi.mocked(chatApi.addSummary).mockImplementation(
     async (sessionId, summary, sourceMessageIds, options) => {
       const row: ChatSummary = {
@@ -11590,6 +11590,8 @@ describe("useChatStore", () => {
         expect(
           contents.some((text) => text.includes("SUMMARY-MARKER-TEXT")),
         ).toBe(true);
+        // 要約に入れた返答は、原文では送らない。
+        expect(contents).not.toContain("past-assistant-0");
         expect(contents).not.toContain("途中の本文");
         expect(
           passed.filter(
