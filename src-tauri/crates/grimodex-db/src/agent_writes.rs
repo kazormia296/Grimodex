@@ -8584,6 +8584,9 @@ type SceneEventIncarnations = std::collections::BTreeMap<String, String>;
 
 type SceneEventLinks = std::collections::BTreeMap<String, (String, String)>;
 
+/// 作り直した紐づけ。場面の id → (前の識別子, 新しい識別子)。
+pub(crate) type SceneLinkTokens = std::collections::BTreeMap<String, (String, String)>;
+
 fn collect_event_scene_links(
     conn: &rusqlite::Connection,
     event_id: &str,
@@ -9315,110 +9318,108 @@ fn set_scene_event_snapshot_incarnations(
     Ok(())
 }
 
-fn rewrite_scene_event_snapshot_incarnation(
+fn rebind_link_token(token: Option<&mut Value>, scene_id: &str, tokens: &SceneLinkTokens) -> bool {
+    match (token, tokens.get(scene_id)) {
+        (Some(token), Some((previous, next))) if token.as_str() == Some(previous) => {
+            *token = Value::from(next.as_str());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 出来事の写しの `sceneLinks` が持つ識別子を付け替え、変えたかを返す。
+pub(crate) fn rebind_snapshot_scene_links(snap: &mut Value, tokens: &SceneLinkTokens) -> bool {
+    let mut changed = false;
+    for link in snap
+        .get_mut("sceneLinks")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let Some(scene_id) = link["sceneId"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        changed |= rebind_link_token(link.get_mut("incarnationToken"), &scene_id, tokens);
+    }
+    changed
+}
+
+fn rewrite_scene_event_snapshot_incarnations(
     raw: &str,
     event_id: &str,
-    scene_id: &str,
-    previous_token: &str,
-    replay_token: &str,
-) -> anyhow::Result<Option<String>> {
-    let mut snap: Value = serde_json::from_str(raw)?;
-    if snap["eventId"].as_str() != Some(event_id) || snap["linked"].as_bool() != Some(true) {
-        return Ok(None);
-    }
-    let changed = if is_scene_event_link_batch_snapshot(&snap) {
-        let includes_scene = snap["sceneIds"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(scene_id)));
-        if !includes_scene {
-            false
-        } else if snap["incarnationTokens"][scene_id].as_str() == Some(previous_token) {
-            snap["incarnationTokens"][scene_id] = Value::from(replay_token);
-            true
-        } else {
-            false
+    tokens: &SceneLinkTokens,
+) -> Option<String> {
+    let mut snap: Value = serde_json::from_str(raw).ok()?;
+    let changed = if snap["eventData"]["id"].as_str() == Some(event_id) {
+        rebind_snapshot_scene_links(&mut snap, tokens)
+    } else if snap["eventId"].as_str() != Some(event_id) || snap["linked"].as_bool() != Some(true) {
+        false
+    } else if is_scene_event_link_batch_snapshot(&snap) {
+        let mut changed = false;
+        for (scene_id, token) in snap
+            .get_mut("incarnationTokens")
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flatten()
+        {
+            changed |= rebind_link_token(Some(token), scene_id, tokens);
         }
-    } else if snap["sceneId"].as_str() == Some(scene_id)
-        && snap["incarnationToken"].as_str() == Some(previous_token)
-    {
-        snap["incarnationToken"] = Value::from(replay_token);
-        true
+        changed
+    } else if let Some(scene_id) = snap["sceneId"].as_str().map(str::to_owned) {
+        rebind_link_token(snap.get_mut("incarnationToken"), &scene_id, tokens)
     } else {
         false
     };
-    Ok(changed.then(|| snap.to_string()))
+    changed.then(|| snap.to_string())
 }
 
+/// 作り直した紐づけの識別子へ、出来事のほかの履歴（作成・更新・削除・一括編集）を付け替える。
+/// 前の識別子と一致する所だけを変える。読めない行は、その行の取り消しがもともとできないので飛ばす。
 fn rewrite_scene_event_journal_incarnation_chain(
     conn: &rusqlite::Connection,
     project_id: &str,
     event_id: &str,
     excluded_journal_id: &str,
-    scene_id: &str,
-    previous_token: &str,
-    replay_token: &str,
+    tokens: &SceneLinkTokens,
 ) -> anyhow::Result<()> {
-    if previous_token.is_empty() {
+    if tokens.is_empty() {
         return Ok(());
     }
-    let rows = {
-        let mut statement = conn.prepare(
+    let rows = conn
+        .prepare(
             "SELECT id, before_json, after_json FROM undo_journal
               WHERE project_id = ?1 AND entity_kind = 'event'
-                AND entity_id = ?2 AND op_kind = 'update' AND id <> ?3",
-        )?;
-        let rows = statement
-            .query_map(
-                rusqlite::params![project_id, event_id, excluded_journal_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-    for (journal_id, before_json, after_json) in rows {
-        let rewritten_before = before_json
-            .as_deref()
-            .map(|raw| {
-                rewrite_scene_event_snapshot_incarnation(
-                    raw,
-                    event_id,
-                    scene_id,
-                    previous_token,
-                    replay_token,
-                )
-            })
-            .transpose()?
-            .flatten();
-        let rewritten_after = after_json
-            .as_deref()
-            .map(|raw| {
-                rewrite_scene_event_snapshot_incarnation(
-                    raw,
-                    event_id,
-                    scene_id,
-                    previous_token,
-                    replay_token,
-                )
-            })
-            .transpose()?
-            .flatten();
-        if rewritten_before.is_some() || rewritten_after.is_some() {
+                AND entity_id = ?2 AND id <> ?3",
+        )?
+        .query_map(
+            rusqlite::params![project_id, event_id, excluded_journal_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    [row.get_ref(1)?, row.get_ref(2)?].map(|value| {
+                        rewrite_scene_event_snapshot_incarnations(
+                            value.as_str().ok()?,
+                            event_id,
+                            tokens,
+                        )
+                    }),
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (journal_id, [before_json, after_json]) in rows {
+        if before_json.is_some() || after_json.is_some() {
             conn.execute(
                 "UPDATE undo_journal
                     SET before_json = COALESCE(?1, before_json),
                         after_json = COALESCE(?2, after_json)
                   WHERE id = ?3 AND project_id = ?4",
-                rusqlite::params![rewritten_before, rewritten_after, journal_id, project_id],
+                rusqlite::params![before_json, after_json, journal_id, project_id],
             )?;
         }
     }
-    Ok(())
+    crate::chronicle_bulk::rebind_bulk_scene_links(conn, project_id, event_id, tokens)
 }
 
 fn replay_event_scene_association_snapshot(
@@ -9521,6 +9522,7 @@ fn replay_event_scene_association_snapshot(
             updated == 1,
             "scene-event journal disappeared during replay"
         );
+        let mut tokens = SceneLinkTokens::new();
         for scene_id in &target.scene_ids {
             let previous = target
                 .incarnations
@@ -9529,16 +9531,17 @@ fn replay_event_scene_association_snapshot(
             let replay = fresh
                 .get(scene_id)
                 .ok_or_else(|| anyhow::anyhow!("fresh incarnation token is missing"))?;
-            rewrite_scene_event_journal_incarnation_chain(
-                conn,
-                project_id,
-                &target.event_id,
-                &row.id,
-                scene_id,
-                previous,
-                replay,
-            )?;
+            if !previous.is_empty() {
+                tokens.insert(scene_id.clone(), (previous.clone(), replay.clone()));
+            }
         }
+        rewrite_scene_event_journal_incarnation_chain(
+            conn,
+            project_id,
+            &target.event_id,
+            &row.id,
+            &tokens,
+        )?;
     }
     Ok(())
 }
@@ -9739,12 +9742,14 @@ fn rebind_event_history(
     )
 }
 
-/// まとめ操作の再生で版を進めた出来事の、単独の編集と一括編集の履歴を新しい版へ付け替える。
-/// `versions` は出来事の id → (戻した状態が持っていた版, 書いた版)。指す履歴が無くてもよい。
-pub(crate) fn rebind_replayed_event_histories(
+/// まとめ操作の再生で進めた出来事の版と場面の更新時刻へ、単独の編集と一括編集の履歴を付け替える。
+/// `versions` は出来事の id → (戻した状態が持っていた版, 書いた版)。`scene_times` は場面の更新時刻で同じ形。
+/// 指す履歴が無くてもよい。
+pub(crate) fn rebind_replayed_histories(
     conn: &rusqlite::Connection,
     project_id: &str,
     versions: &std::collections::BTreeMap<String, (i64, i64)>,
+    scene_times: &std::collections::BTreeMap<String, (String, String)>,
 ) -> anyhow::Result<()> {
     for (event_id, &(previous_version, replay_version)) in versions {
         rebind_event_journal_state_token(
@@ -9755,7 +9760,7 @@ pub(crate) fn rebind_replayed_event_histories(
             replay_version,
         )?;
     }
-    crate::chronicle_bulk::rebind_bulk_event_versions(conn, project_id, versions)
+    crate::chronicle_bulk::rebind_bulk_states(conn, project_id, versions, scene_times)
 }
 
 /// 参加者を変える時の版の照合。版が違えば何も書かず 0 を返す。

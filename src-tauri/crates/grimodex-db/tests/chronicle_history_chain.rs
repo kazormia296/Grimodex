@@ -498,13 +498,18 @@ fn f_external_change_after_bulk_delete_undo_is_rejected() -> Result<()> {
 /// この後に製品の書込みが続くので、別の変更も製品の書き手で作る（直接の UPDATE は change feed が
 /// 不連続になり、次の書込みが拒まれる）。その履歴の行を消して、取り消しの連鎖の外の変更にする。
 fn external_before_product_write(db: &Database) -> Result<()> {
-    let outside = title(db, "e", 2, "external")?;
-    db.with_conn(|c| {
+    forget(db, &title(db, "e", 2, "external")?)
+}
+
+/// 書き込みの履歴の行を消し、取り消しの連鎖の外の変更にする。
+fn forget(db: &Database, outside: &Value) -> Result<()> {
+    let removed = db.with_conn(|c| {
         Ok(c.execute(
             "DELETE FROM undo_journal WHERE id = ?1",
             [outside["undoJournalId"].as_str()],
         )?)
     })?;
+    assert_eq!(removed, 1);
     Ok(())
 }
 
@@ -563,5 +568,317 @@ fn j_external_change_after_title_undo_blocks_the_bulk_undo() -> Result<()> {
     external(&db);
     assert_rejected(&db, &date, "undo", 1);
     assert_eq!(state(&db, "e"), row("external", Some(30), 0, 5));
+    Ok(())
+}
+
+// ここから、場面の日付・視点のまとめ操作と、場面との紐づけをまたぐ往復。
+
+fn with_scenes() -> Result<Database> {
+    let db = seeded()?;
+    db.with_conn(|c| {
+        Ok(c.execute_batch(
+            "INSERT INTO tree_nodes(id,project_id,node_type) VALUES
+               ('s','default-project','scene'),('t','default-project','scene');",
+        )?)
+    })?;
+    Ok(db)
+}
+
+fn scene_day(db: &Database, id: &str) -> Option<i64> {
+    db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT chronicle_start_time FROM tree_nodes WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
+fn scene_op(db: &Database, id: &str, rest: Value) -> Result<Value> {
+    let base: String = db.with_conn(|c| {
+        Ok(c.query_row(
+            "SELECT updated_at FROM tree_nodes WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?)
+    })?;
+    let mut op = rest;
+    op["sceneId"] = json!(id);
+    op["baseUpdatedAt"] = json!(base);
+    Ok(op)
+}
+
+fn scene_date(db: &Database, id: &str, day: i64) -> Result<Value> {
+    scene_op(
+        db,
+        id,
+        json!({"kind":"sceneSetDate","startTime":day,"startMinute":null,"startGranularity":"day",
+          "endTime":null,"endMinute":null,"endGranularity":"none"}),
+    )
+}
+
+#[test]
+fn two_bulk_scene_dates_round_trip() -> Result<()> {
+    let db = with_scenes()?;
+    let first = bulk(
+        &db,
+        "scene-10",
+        json!([scene_date(&db, "s", 10)?, scene_date(&db, "t", 11)?]),
+    )?;
+    let second = bulk(&db, "scene-20", json!([scene_date(&db, "s", 20)?]))?;
+    for attempt in 1..=2 {
+        undo_n(&db, &second, attempt, "undo second")?;
+        assert_eq!(scene_day(&db, "s"), Some(10));
+        undo_n(&db, &first, attempt, "undo first")?;
+        assert_eq!((scene_day(&db, "s"), scene_day(&db, "t")), (None, None));
+        redo_n(&db, &first, attempt, "redo first")?;
+        assert_eq!(
+            (scene_day(&db, "s"), scene_day(&db, "t")),
+            (Some(10), Some(11))
+        );
+        redo_n(&db, &second, attempt, "redo second")?;
+        assert_eq!(scene_day(&db, "s"), Some(20));
+    }
+    Ok(())
+}
+
+#[test]
+fn bulk_scene_date_and_its_clear_round_trip_with_an_event_date() -> Result<()> {
+    let db = with_scenes()?;
+    let date = bulk(
+        &db,
+        "scene-date",
+        json!([scene_date(&db, "s", 10)?, date_op("e", 1, 30)]),
+    )?;
+    let clear = bulk(
+        &db,
+        "scene-clear",
+        json!([scene_op(&db, "s", json!({"kind":"sceneClearDate"}))?]),
+    )?;
+    for attempt in 1..=2 {
+        undo_n(&db, &clear, attempt, "undo clear")?;
+        assert_eq!(scene_day(&db, "s"), Some(10));
+        undo_n(&db, &date, attempt, "undo date")?;
+        assert_eq!(scene_day(&db, "s"), None);
+        redo_n(&db, &date, attempt, "redo date")?;
+        assert_eq!(scene_day(&db, "s"), Some(10));
+        redo_n(&db, &clear, attempt, "redo clear")?;
+        assert_eq!(scene_day(&db, "s"), None);
+    }
+    Ok(())
+}
+
+fn external_scene(db: &Database) -> Result<()> {
+    let operations = json!([scene_date(db, "s", 15)?]);
+    forget(db, &bulk(db, "external-scene", operations)?)
+}
+
+fn assert_scene_undo_rejected(db: &Database, journal: &Value, day: Option<i64>) {
+    let error = replay(db, journal, "undo", 1).expect_err("別の変更の後の再生は拒む");
+    assert!(format!("{error:#}").contains("conflict"), "{error:#}");
+    assert_eq!(scene_day(db, "s"), day);
+}
+
+#[test]
+fn external_scene_change_between_bulk_dates_blocks_the_first_undo() -> Result<()> {
+    let db = with_scenes()?;
+    let first = bulk(&db, "scene-10", json!([scene_date(&db, "s", 10)?]))?;
+    external_scene(&db)?;
+    let second = bulk(&db, "scene-20", json!([scene_date(&db, "s", 20)?]))?;
+    undo_n(&db, &second, 1, "undo second")?;
+    assert_scene_undo_rejected(&db, &first, Some(15));
+    Ok(())
+}
+
+#[test]
+fn external_scene_change_after_a_bulk_undo_blocks_the_next_undo() -> Result<()> {
+    let db = with_scenes()?;
+    let first = bulk(&db, "scene-10", json!([scene_date(&db, "s", 10)?]))?;
+    let second = bulk(&db, "scene-20", json!([scene_date(&db, "s", 20)?]))?;
+    undo_n(&db, &second, 1, "undo second")?;
+    external_scene(&db)?;
+    assert_scene_undo_rejected(&db, &first, Some(15));
+    Ok(())
+}
+
+fn links(db: &Database) -> i64 {
+    num(db, "SELECT count(*) FROM scene_events WHERE event_id='e'")
+}
+
+fn link(db: &Database, request: &str, linked: bool) -> Result<Value> {
+    agent::agent_scene_event_mutate_impl(
+        db,
+        de(
+            json!({"requestId":request,"projectId":P,"sessionId":"session","surface":"manual",
+          "sceneId":"s","eventId":"e"}),
+        )?,
+        linked,
+    )
+}
+
+fn link_then_delete_round_trips(
+    db: &Database,
+    linked: &Value,
+    delete: &Value,
+    count: i64,
+) -> Result<()> {
+    for attempt in 1..=2 {
+        undo_n(db, delete, attempt, "undo delete")?;
+        assert_eq!(links(db), count);
+        undo_n(db, linked, attempt, "undo link")?;
+        assert_eq!(links(db), 0);
+        redo_n(db, linked, attempt, "redo link")?;
+        assert_eq!(links(db), count);
+        redo_n(db, delete, attempt, "redo delete")?;
+        assert_eq!(state(db, "e"), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_event_round_trips_with_its_single_delete() -> Result<()> {
+    let db = with_scenes()?;
+    let linked = link(&db, "link", true)?;
+    let delete = delete_one(&db, 1)?;
+    link_then_delete_round_trips(&db, &linked, &delete, 1)
+}
+
+#[test]
+fn linked_event_round_trips_with_its_bulk_delete() -> Result<()> {
+    let db = with_scenes()?;
+    let linked = link(&db, "link", true)?;
+    let delete = bulk(
+        &db,
+        "bulk-delete",
+        json!([{"kind":"eventDelete","eventId":"e","baseVersion":1},
+          {"kind":"eventDelete","eventId":"other","baseVersion":1}]),
+    )?;
+    link_then_delete_round_trips(&db, &linked, &delete, 1)
+}
+
+#[test]
+fn batch_linked_event_round_trips_with_its_delete() -> Result<()> {
+    let db = with_scenes()?;
+    let linked = agent::agent_scene_event_link_batch_impl(
+        &db,
+        de(
+            json!({"requestId":"batch","projectId":P,"sessionId":"session","surface":"manual",
+          "eventId":"e","sceneIds":["s","t"]}),
+        )?,
+    )?;
+    let delete = delete_one(&db, 1)?;
+    link_then_delete_round_trips(&db, &linked, &delete, 2)
+}
+
+fn create_with_scene(db: &Database) -> Result<Value> {
+    db.with_conn(|c| Ok(c.execute("DELETE FROM events WHERE id='e'", [])?))?;
+    let payload = json!({"requestId":"create","projectId":P,"sessionId":"session",
+      "surface":"manual","eventId":"e","title":"E","sceneIds":["s"]});
+    agent::agent_event_create_impl(db, de(payload)?)
+}
+
+#[test]
+fn created_event_with_a_scene_round_trips_with_its_unlink() -> Result<()> {
+    let db = with_scenes()?;
+    let created = create_with_scene(&db)?;
+    let unlinked = link(&db, "unlink", false)?;
+    for attempt in 1..=2 {
+        undo_n(&db, &unlinked, attempt, "undo unlink")?;
+        assert_eq!(links(&db), 1);
+        undo_n(&db, &created, attempt, "undo create")?;
+        assert_eq!(state(&db, "e"), None);
+        redo_n(&db, &created, attempt, "redo create")?;
+        assert_eq!(links(&db), 1);
+        redo_n(&db, &unlinked, attempt, "redo unlink")?;
+        assert_eq!(links(&db), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn link_kind_round_trips_with_the_delete_after_it() -> Result<()> {
+    let db = with_scenes()?;
+    let linked = link(&db, "link", true)?;
+    let mut kind = human("kind");
+    kind["caller"] = json!("manual-wrapper");
+    kind["sceneId"] = json!("s");
+    kind["eventId"] = json!("e");
+    kind["kind"] = json!("draw");
+    let drawn = agent::agent_scene_event_set_kind_impl(&db, de(kind.clone())?, de(kind)?)?;
+    let delete = delete_one(&db, 1)?;
+    let drawn_links = "SELECT count(*) FROM scene_events WHERE event_id='e' AND kind='draw'";
+    for attempt in 1..=2 {
+        undo_n(&db, &delete, attempt, "undo delete")?;
+        assert_eq!(num(&db, drawn_links), 1);
+        undo_n(&db, &drawn, attempt, "undo kind")?;
+        assert_eq!((links(&db), num(&db, drawn_links)), (1, 0));
+        undo_n(&db, &linked, attempt, "undo link")?;
+        assert_eq!(links(&db), 0);
+        redo_n(&db, &linked, attempt, "redo link")?;
+        redo_n(&db, &drawn, attempt, "redo kind")?;
+        assert_eq!(num(&db, drawn_links), 1);
+        redo_n(&db, &delete, attempt, "redo delete")?;
+        assert_eq!(state(&db, "e"), None);
+    }
+    Ok(())
+}
+
+/// 取り消しの連鎖の外で、紐づけを外して付け直す。
+fn external_link(db: &Database) -> Result<()> {
+    forget(db, &link(db, "external-unlink", false)?)?;
+    forget(db, &link(db, "external-link", true)?)
+}
+
+fn assert_link_rejected(db: &Database, journal: &Value, direction: &str) {
+    let error = replay(db, journal, direction, 1).expect_err("別の紐づけの再生は拒む");
+    assert!(format!("{error:#}").contains("conflict"), "{error:#}");
+    assert_eq!(links(db), 1);
+}
+
+#[test]
+fn link_replaced_before_the_delete_stays_protected() -> Result<()> {
+    let db = with_scenes()?;
+    let linked = link(&db, "link", true)?;
+    external_link(&db)?;
+    let delete = delete_one(&db, 1)?;
+    undo_n(&db, &delete, 1, "undo delete")?;
+    assert_link_rejected(&db, &linked, "undo");
+    Ok(())
+}
+
+#[test]
+fn link_replaced_after_the_delete_undo_stays_protected() -> Result<()> {
+    let db = with_scenes()?;
+    let linked = link(&db, "link", true)?;
+    let delete = delete_one(&db, 1)?;
+    undo_n(&db, &delete, 1, "undo delete")?;
+    external_link(&db)?;
+    assert_link_rejected(&db, &linked, "undo");
+    Ok(())
+}
+
+/// 付け直した紐づけの識別子へ、別の紐づけを指す前の履歴を付け替えないこと。
+#[test]
+fn relink_does_not_rebind_the_history_of_another_link() -> Result<()> {
+    let db = with_scenes()?;
+    let linked = link(&db, "link", true)?;
+    external_link(&db)?;
+    let unlinked = link(&db, "unlink", false)?;
+    undo_n(&db, &unlinked, 1, "undo unlink")?;
+    assert_link_rejected(&db, &linked, "undo");
+    Ok(())
+}
+
+#[test]
+fn relink_does_not_rebind_the_creation_with_another_link() -> Result<()> {
+    let db = with_scenes()?;
+    let created = create_with_scene(&db)?;
+    external_link(&db)?;
+    let unlinked = link(&db, "unlink", false)?;
+    undo_n(&db, &unlinked, 1, "undo unlink")?;
+    undo_n(&db, &created, 1, "undo create")?;
+    redo_n(&db, &created, 1, "redo create")?;
+    assert_link_rejected(&db, &unlinked, "redo");
     Ok(())
 }
