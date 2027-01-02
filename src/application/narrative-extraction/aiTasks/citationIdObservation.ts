@@ -154,6 +154,7 @@ export async function prepareCitationPresentation(
   binding: EvidenceSpanCatalogBinding,
   sendText: MentionSendText,
   resolve: EvidenceSpanCatalogSelectionResolver,
+  stageExecutionId?: string,
 ): Promise<CitationPresentation> {
   const segments: Segment[] = [];
   const parts = binding.windows.flatMap((window) => {
@@ -177,7 +178,7 @@ export async function prepareCitationPresentation(
       return part;
     });
   });
-  const values = await sendText(parts);
+  const values = await sendText(parts, stageExecutionId);
   const texts = new Map<Segment, string>();
   const omitted = new Set<string>();
   segments.forEach((segment, index) => {

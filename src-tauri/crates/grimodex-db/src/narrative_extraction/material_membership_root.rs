@@ -21,7 +21,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::repository::load_verified_chronicle_snapshot_for_apply;
+use super::repository::{load_verified_chronicle_snapshot_for_apply, SENT_MENTIONS};
+use super::sent_mentions::SentMentions;
 use super::stage_provenance::{
     load_v2_context_artifact, load_verified_stage_receipts_for_hydration,
 };
@@ -147,6 +148,7 @@ fn run_key(project_id: &str, run_id: &str) -> RunKey {
 /// it, exactly as an inline `return`); everything gathered before it is still
 /// reported.
 struct ArtifactScan {
+    sent: Rc<SentMentions>,
     artifacts: Vec<VerifiedArtifact>,
     /// How many `source.snapshot@1` rows the Run has, and the few facts the
     /// Root read checks on the first of them. The payload itself is not kept:
@@ -185,6 +187,7 @@ impl SnapshotFacts {
 
 fn scan_run_artifacts(conn: &Connection, run_id: &str) -> Result<ArtifactScan> {
     let mut scan = ArtifactScan {
+        sent: Rc::default(),
         artifacts: vec![],
         snapshot_count: 0,
         snapshot: None,
@@ -249,6 +252,23 @@ fn scan_run_artifacts(conn: &Connection, run_id: &str) -> Result<ArtifactScan> {
             digest,
         });
     }
+    if scan
+        .artifacts
+        .iter()
+        .any(|a| a.artifact_kind == SENT_MENTIONS)
+    {
+        match SentMentions::load(conn, run_id) {
+            Ok(sent) => scan.sent = Rc::new(sent),
+            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+            Err(_) => {
+                scan.abort = Some((
+                    RosterStatus::Inconsistent,
+                    "recipe-input-binding-invalid",
+                    "artifact/sent-mentions",
+                ))
+            }
+        }
+    }
     Ok(scan)
 }
 
@@ -310,13 +330,20 @@ impl RunProofMemo {
     }
 
     /// The Root-independent replay cache of one Run.
-    fn replay_cache(&mut self, project_id: &str, run_id: &str) -> Rc<RefCell<replay::RunReplay>> {
+    fn replay_cache(
+        &mut self,
+        project_id: &str,
+        run_id: &str,
+        sent: &Rc<SentMentions>,
+    ) -> Rc<RefCell<replay::RunReplay>> {
         Rc::clone(
             self.runs
                 .entry(run_key(project_id, run_id))
                 .or_default()
                 .replay
-                .get_or_insert_with(Default::default),
+                .get_or_insert_with(|| {
+                    Rc::new(RefCell::new(replay::RunReplay::new(Rc::clone(sent))))
+                }),
         )
     }
 
@@ -641,7 +668,7 @@ pub(in crate::narrative_extraction) fn read_root_material_with_memo(
     if !report.issues.is_empty() {
         return Ok(report);
     }
-    let replay_cache = memo.replay_cache(project_id, &run_id);
+    let replay_cache = memo.replay_cache(project_id, &run_id, &scan.sent);
     let resolved = replay::resolve_cached(
         &mut replay_cache.borrow_mut(),
         &mut |task, kind| memo.accepted_artifact(conn, &run_id, task, kind),

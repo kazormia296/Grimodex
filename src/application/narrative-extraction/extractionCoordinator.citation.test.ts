@@ -10,7 +10,11 @@ import type {
   GetRunReviewBundleResult,
   ReviewBundleArtifact,
 } from "./nativeApi";
-import { resetNarrativeArtifactIndexForTests } from "./artifactRepository";
+import {
+  listInlineJsonArtifacts,
+  resetNarrativeArtifactIndexForTests,
+} from "./artifactRepository";
+import cases from "./sentMentionCases.json";
 import { resetNarrativeExtractionRunIndexForTests } from "./runRepository";
 import {
   getEvidenceSpanCatalogBuildExpectedEntriesCountForTests,
@@ -32,8 +36,9 @@ vi.mock("@/features/chat/chatApi", async (original) => ({
   ...(await original<Record<string, unknown>>()),
   sendChatMessageWithThinking: send,
 }));
+const blockAi = vi.hoisted(() => vi.fn(() => false));
 vi.mock("./aiTasks/narrativeAiTaskGuard", () => ({
-  blockNarrativeAiTask: () => false,
+  blockNarrativeAiTask: blockAi,
 }));
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
   recordAiUsage: vi.fn(),
@@ -46,10 +51,7 @@ vi.mock("@/features/tree/api", async (original) => ({
   ...(await original<typeof import("@/features/tree/api")>()),
   loadProjectNarrativeSourceRows: readScenes,
 }));
-vi.mock("@/features/codex/api", async (original) => ({
-  ...(await original<typeof import("@/features/codex/api")>()),
-  listCodexEntriesForContextByIds: readEntries,
-}));
+vi.mock("./mentionNames", () => ({ readMentionNames: readEntries }));
 
 const visible = vi.hoisted(() => vi.fn());
 const skip = vi.hoisted(() => vi.fn());
@@ -943,6 +945,108 @@ describe("runChronicleExtractionCoordinator citation-ID lane", () => {
         expect(prompt).not.toMatch(/楓|item-maple/u);
       }
     }
+    const sentKind = "chronicle.sent-mentions@1";
+    function sentRecords() {
+      return finishPayloads().flatMap((task) =>
+        (task.artifacts ?? [])
+          .filter((a) => a.artifactKind === sentKind)
+          .map(({ payloadJson }) => payloadJson),
+      );
+    }
+    it("段の完了時に依頼ごとの送信文字だけを記録し、画面用の控えには残さない", async () => {
+      readEntries.mockImplementation(async () => [
+        { id: "item-maple", name: ["梓", "榊", "桂"][send.mock.calls.length] },
+      ]);
+      const snapshot = await sceneSnapshot(body);
+      await extract(snapshot);
+      const tasks = finishPayloads().filter((task) =>
+        task.artifacts?.some((a) => a.artifactKind === sentKind),
+      );
+      expect(tasks).toHaveLength(2);
+      const entry = (stageExecutionId: string, text: string) => ({
+        stageExecutionId,
+        documentRef: snapshot.documents[0]!.ref,
+        start: 0,
+        end: 2,
+        text,
+      });
+      const receipts = tasks[0]!.chronicleStageReceipts!;
+      const root = receipts.find(
+        (r) => !r.stageExecution.parentStageExecutionId,
+      )!;
+      const repair = receipts.find(
+        (r) => r.stageExecution.parentStageExecutionId,
+      )!;
+      const synthesis = tasks[1]!.chronicleStageReceipts![0]!;
+      expect(sentRecords()).toEqual([
+        {
+          mentions: [
+            entry(root.stageExecution.stageExecutionId, "@梓"),
+            entry(repair.stageExecution.stageExecutionId, "@榊"),
+          ],
+        },
+        { mentions: [entry(synthesis.stageExecution.stageExecutionId, "@桂")] },
+      ]);
+      expect(
+        listInlineJsonArtifacts("run-bell", authority()).map(
+          (a) => a.artifactKind,
+        ),
+      ).not.toContain(sentKind);
+      expect(readEntries).toHaveBeenCalledTimes(5);
+      expect(
+        JSON.stringify([
+          send.mock.calls,
+          begin.mock.calls,
+          tasks.map((task) => task.chronicleStageReceipts),
+        ]),
+      ).not.toContain(sentKind);
+    });
+    it.each([true, false])(
+      "送信を停止したときは記録しない（表示可: %s）",
+      async (allowed) => {
+        if (!allowed) visible.mockResolvedValue({ ids: [] });
+        blockAi.mockReturnValueOnce(true);
+        await extract(await sceneSnapshot(body));
+        expect(send).not.toHaveBeenCalled();
+        expect(sentRecords()).toEqual([]);
+      },
+    );
+    it("同じ文字なら記録を作らない", async () => {
+      readEntries.mockResolvedValue([{ id: "item-maple", name: "楓" }]);
+      await extract(await sceneSnapshot(body));
+      expect(sentRecords()).toEqual([]);
+    });
+    it("同じ名前で文の切れ目だけが変わるときは空の並びを記録する", async () => {
+      readEntries.mockResolvedValue([{ id: "item-maple", name: "楓。葉" }]);
+      await extract(
+        await sceneSnapshot(sceneBody([mention("楓。葉"), "の鐘が鳴る。"])),
+      );
+      expect(sentRecords()).toEqual([{ mentions: [] }, { mentions: [] }]);
+    });
+    it("名前の符号位置数・制御文字・単独サロゲートで送信文字を決める", async () => {
+      const snapshot = await sceneSnapshot(body);
+      const document = snapshot.documents[0]!;
+      const view = await buildNarrativeSourceView({
+        ref: "S0001",
+        document,
+        documentRange: { start: 0, end: document.canonical.text.length },
+      });
+      const prepare = await createMentionSendText("project-a", snapshot, [
+        view,
+      ]);
+      for (const { name, valid } of [
+        ...cases.names,
+        ...cases.invalidUtf16.map((units) => ({
+          name: String.fromCharCode(...units),
+          valid: false,
+        })),
+      ]) {
+        readEntries.mockResolvedValue([{ id: "item-maple", name }]);
+        expect(
+          await prepare!([{ sourceRef: view.ref, text: view.text, offset: 0 }]),
+        ).toEqual([`${valid ? `@${name}` : ""}の鐘が鳴る。`]);
+      }
+    });
     it("名前を引けない言及は空文字で送る", async () => {
       visible.mockResolvedValue({ ids: [] });
       await extract(await sceneSnapshot(body));
@@ -1110,6 +1214,19 @@ describe("runChronicleExtractionCoordinator citation-ID lane", () => {
           ),
         );
         expect(send).toHaveBeenCalledTimes(more ? 3 : 0);
+        expect(sentRecords()).toEqual([
+          {
+            mentions: [
+              {
+                stageExecutionId: expect.any(String),
+                documentRef: expect.any(String),
+                start: 0,
+                end: 2,
+                text: "",
+              },
+            ],
+          },
+        ]);
         expect(result.proposals).toHaveLength(more ? 1 : 0);
         expect(skip).toHaveBeenCalledWith(
           expect.anything(),

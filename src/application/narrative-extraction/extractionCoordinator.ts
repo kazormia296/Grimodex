@@ -4,7 +4,7 @@ import {
   type MutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import { resolveEvidenceReference } from "@/features/narrative-extraction/evidence/resolveEvidence";
-import { createMentionSendText } from "./mentionSendText";
+import { createMentionSendText, type SentMention } from "./mentionSendText";
 import type { ResolvedEvidenceAnchor } from "@/features/narrative-extraction/evidence/types";
 import type { EventHypothesis } from "@/features/narrative-extraction/ir/inferences/eventHypothesis";
 import type { RawChronicleEventObservation } from "@/features/narrative-extraction/ir/observations/eventOccurrence";
@@ -1269,6 +1269,26 @@ async function executeTask(
   artifacts: ReturnType<typeof buildInlineJsonArtifact>[];
   chronicleStageBundle?: ChronicleStageC1ExecutionBinding;
 }> {
+  const presentations = new Map<string, SentMention[]>();
+  const emptyWindows = new Set<string>();
+  const record = (id: string, changes: SentMention[]) =>
+    presentations.set(id, changes);
+  const sentArtifacts = () => {
+    // 未送信の実行では、観測の空窓を再現する分だけを残す。
+    for (const { stageExecution, terminalStatus } of stageReceipts) {
+      const id = stageExecution.stageExecutionId;
+      if (terminalStatus === "skipped" && !emptyWindows.has(id))
+        presentations.delete(id);
+    }
+    return presentations.size
+      ? [
+          buildInlineJsonArtifact(
+            CHRONICLE_EXTRACT_ARTIFACT_KINDS.sentMentions,
+            { mentions: [...presentations.values()].flat() },
+          ),
+        ]
+      : [];
+  };
   switch (taskKind) {
     case CHRONICLE_EXTRACT_TASK_KINDS.snapshot: {
       throw new Error(
@@ -1401,6 +1421,7 @@ async function executeTask(
           request.projectId,
           snapshotPayload.snapshot,
           snapshotPayload.sourceViews,
+          record,
         );
         for (const window of windowPayload.windows) {
           const view = sourceByRef.get(window.sourceRef);
@@ -1436,6 +1457,7 @@ async function executeTask(
           }
           const batch = await observe({
             mentionSendText,
+            onEmptyWindow: (id) => emptyWindows.add(id),
             windows: [
               {
                 windowId: window.windowId,
@@ -1482,7 +1504,7 @@ async function executeTask(
       );
       return {
         outputJson: { observationCount: observations.length },
-        artifacts: [draft],
+        artifacts: [draft, ...sentArtifacts()],
       };
     }
     case CHRONICLE_EXTRACT_TASK_KINDS.resolveEvidence: {
@@ -1605,6 +1627,7 @@ async function executeTask(
           source.snapshot,
           source.evidence?.catalog?.entries.map((entry) => entry.sourceView) ??
             source.sourceViews,
+          record,
         );
         const observationById = new Map(
           mergedPayload.observations.map(
@@ -1737,7 +1760,7 @@ async function executeTask(
         });
         return {
           outputJson: { hypothesisCount: hypotheses.length },
-          artifacts: [draft, companion],
+          artifacts: [draft, companion, ...sentArtifacts()],
           chronicleStageBundle,
         };
       }
@@ -2698,6 +2721,10 @@ export async function runChronicleExtractionCoordinator(
         savedProposals = saved.proposals;
       }
       for (const draft of artifacts) {
+        if (
+          draft.artifactKind === CHRONICLE_EXTRACT_ARTIFACT_KINDS.sentMentions
+        )
+          continue;
         rememberInlineJsonArtifact({
           runId,
           taskId: claim.task.taskId,

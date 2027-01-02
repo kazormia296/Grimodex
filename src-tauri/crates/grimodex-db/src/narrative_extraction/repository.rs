@@ -80,6 +80,7 @@ const CHRONICLE_RUN_SPEC_KIND: &str = "chronicle.extract.run-spec@2";
 pub(super) const CHRONICLE_RUN_SPEC_V3_KIND: &str = "chronicle.extract.run-spec@3";
 pub(super) const RESOLVE_PARTICIPANTS: &str = "chronicle.resolve-participants@1";
 pub(super) const CODEX_CONTEXT_RECORD: &str = "codex.context-record@1";
+pub(super) const SENT_MENTIONS: &str = "chronicle.sent-mentions@1";
 const CHRONICLE_EXISTING_EVENTS_CATALOG_KIND: &str = "chronicle.existing-events-catalog@1";
 
 #[derive(Default)]
@@ -779,7 +780,7 @@ fn current_chronicle_execution_mode_for_run(
 /// Load the only artifact from a completed predecessor's current Attempt and
 /// re-CAS its inline JSON.  The zero-work mode exception below relies on this
 /// durable predecessor, never on a caller-supplied output count.
-fn load_current_completed_chronicle_artifact_payload(
+pub(super) fn load_current_completed_chronicle_artifact_payload(
     conn: &Connection,
     run_id: &str,
     task_kind: &str,
@@ -4692,6 +4693,14 @@ pub fn finish_task_with_control(
                 &payload.artifacts,
             )?;
 
+            if payload
+                .artifacts
+                .iter()
+                .any(|a| a.artifact_kind == SENT_MENTIONS)
+            {
+                super::sent_mentions::SentMentions::load(conn, &payload.run_id)?;
+            }
+
             // The terminal review ledger belongs to this exact current
             // Task/Attempt.  Keep it inside the same immediate transaction as
             // artifact persistence and completion so neither a process crash
@@ -4897,11 +4906,11 @@ pub fn get_run_review_bundle(
             "SELECT id, run_id, task_id, attempt_id, artifact_kind,
                     payload_storage, payload_json, payload_ref, payload_digest, created_at
                FROM narrative_extraction_artifacts
-              WHERE run_id = ?1 AND artifact_kind <> 'codex.context-record@1'
+              WHERE run_id = ?1 AND artifact_kind NOT IN (?2, ?3)
               ORDER BY created_at ASC, id ASC",
         )?;
         let artifacts: Vec<Value> = artifact_stmt
-            .query_map(params![run_id], row_to_artifact_value)?
+            .query_map(params![run_id, CODEX_CONTEXT_RECORD, SENT_MENTIONS], row_to_artifact_value)?
             .collect::<Result<_, _>>()?;
         // A Chronicle restart must never hydrate a superseded artifact merely
         // because it was written later than the current Attempt.  The
@@ -5452,6 +5461,8 @@ fn validate_chronicle_resume_artifacts(
     if surface_path_id != "chronicle.extract" {
         return Ok(None);
     }
+
+    super::sent_mentions::SentMentions::load(conn, run_id)?;
 
     const TASK_ARTIFACTS: [(&str, &str); 10] = [
         ("source.snapshot@1", "source.snapshot@1"),
@@ -9960,6 +9971,55 @@ mod unit_tests {
         let error = list_task_resume_candidates(&db, "project-1")
             .expect_err("partial current spec fails discovery closed");
         assert!(error.to_string().contains("NEX_CHRONICLE_RUN_SPEC_INVALID"));
+    }
+
+    #[test]
+    fn sent_mentions_are_optional_private_and_bound_to_one_completed_attempt() {
+        let db = current_schema_full_db();
+        let run = "resume-mentions";
+        seed_ready_observation_candidate(&db, run, &test_existing_events_catalog("Existing event"));
+        complete_candidate_task_with_artifact(
+            &db,
+            run,
+            "chronicle.observe-events@1",
+            "chronicle.raw-observations@1",
+            json!({"observations":[]}),
+            json!({}),
+        );
+        let read = || get_run_review_bundle(&db, run.into(), "project-1".into());
+        let baseline = read().expect("任意の記録なし");
+        let kind = "chronicle.sent-mentions@1";
+        let add = |id: &str, task: &str, valid: bool| {
+            db.with_conn(|conn| {
+                let (task_id, attempt): (String, String) = conn.query_row(
+                    "SELECT t.id, a.id FROM narrative_extraction_tasks t JOIN narrative_extraction_attempts a ON a.task_id=t.id WHERE t.run_id=?1 AND t.task_kind=?2",
+                    params![run, task], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let payload = json!({"mentions":[]});
+                insert_artifacts_for_attempt(conn, run, &task_id, &attempt, &[ArtifactInput {
+                    artifact_id: Some(id.into()), artifact_kind: kind.into(), payload_storage: None,
+                    payload_ref: None, payload_digest: Some(if valid {canonical_json_digest(&payload)?} else {"incorrect".into()}), payload_json: Some(payload),
+                }])
+            }).expect("試験用の記録");
+        };
+        for (task, valid) in [
+            ("source.window-plan@1", true),
+            ("chronicle.observe-events@1", false),
+        ] {
+            add("invalid", task, valid);
+            assert!(read().is_err());
+            db.with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM narrative_extraction_artifacts WHERE id='invalid'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("試験用の記録を戻す");
+        }
+        add("first", "chronicle.observe-events@1", true);
+        assert_eq!(read().expect("画面の読み取り"), baseline);
+        add("second", "chronicle.observe-events@1", true);
+        assert!(read().is_err());
     }
 
     #[test]

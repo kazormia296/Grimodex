@@ -46,15 +46,22 @@ fn main() -> Result<()> {
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
             let revision: String = row.get(0)?;
-            let (status, codes) = match read_revision_material_membership(conn, project, &revision)?
-            {
-                MaterialMembershipRead::Complete(_) => ("complete".to_owned(), vec![]),
-                MaterialMembershipRead::Unavailable { status, issues } => (
-                    format!("{status:?}"),
-                    issues.iter().map(|issue| issue.code).collect(),
-                ),
-            };
-            events.push(json!({"revision": revision, "status": status, "codes": codes}));
+            let (status, codes, has_sent_mentions) =
+                match read_revision_material_membership(conn, project, &revision)? {
+                    MaterialMembershipRead::Complete(m) => {
+                        ("complete".to_owned(), vec![], m.has_sent_mentions())
+                    }
+                    MaterialMembershipRead::Unavailable { status, issues } => (
+                        format!("{status:?}"),
+                        issues.iter().map(|issue| issue.code).collect(),
+                        false,
+                    ),
+                };
+            let mut event = json!({"revision": revision, "status": status, "codes": codes});
+            if has_sent_mentions {
+                event["hasSentMentions"] = json!(true);
+            }
+            events.push(event);
         }
         Ok(json!({"documentCount": count, "events": events}))
     })?;

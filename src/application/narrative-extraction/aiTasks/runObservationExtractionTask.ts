@@ -93,6 +93,7 @@ export type ObservationExtractionSend = (
 
 export interface RunObservationExtractionTaskInput {
   readonly mentionSendText?: MentionSendText;
+  readonly onEmptyWindow?: (stageExecutionId: string) => void;
   readonly windows: readonly ObservationExtractionWindowInput[];
   /**
    * The quote protocol remains the compatibility default for direct callers.
@@ -412,20 +413,22 @@ export async function runObservationExtractionTask(
   )
     return [];
 
-  const prepare = () =>
+  const prepare = (executionId?: string) =>
     capturedCitationBinding && input.mentionSendText && resolve
       ? prepareCitationPresentation(
           capturedCitationBinding,
           input.mentionSendText,
           resolve,
+          executionId,
         )
       : undefined;
-  const presentation = await prepare();
+  const presentation = await prepare(input.stageExecution?.stageExecutionId);
   const citationSelectionResolver = presentation?.resolve ?? resolve;
   const legacyTexts =
     !isCitationId && input.mentionSendText
       ? await input.mentionSendText(
           input.windows.map((w) => ({ ...w, offset: 0 })),
+          input.stageExecution?.stageExecutionId,
         )
       : undefined;
   const promptArtifact = capturedCitationBinding
@@ -460,6 +463,8 @@ export async function runObservationExtractionTask(
           : "narrative-observation-preflight-empty",
         onReceipt: input.onStageReceipt,
       });
+      if (!blocked)
+        input.onEmptyWindow?.(input.stageExecution.stageExecutionId);
     }
     return [];
   }
@@ -729,7 +734,9 @@ export async function runObservationExtractionTask(
     await input.onStageReceipt?.(receipt);
   };
 
-  const repairPresentation = await prepare();
+  const repairPresentation = await prepare(
+    repairStageExecution?.stageExecutionId,
+  );
   const repairResolver = repairPresentation?.resolve ?? resolve;
   const repaired = await runStructuredRepairTask({
     citationPresentation: repairPresentation,

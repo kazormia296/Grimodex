@@ -1,4 +1,4 @@
-import { listCodexEntriesForContextByIds } from "@/features/codex/api";
+import { readMentionNames } from "./mentionNames";
 import { visibleMentionNames } from "@/features/codex/context/codexMentionAi";
 import {
   codexMentionText,
@@ -20,13 +20,24 @@ interface Part {
 
 export type MentionSendText = (
   parts: readonly Part[],
+  stageExecutionId?: string,
 ) => Promise<readonly string[]>;
 
-interface Mention {
+export interface SentMention {
+  stageExecutionId: string;
+  documentRef: string;
   start: number;
   end: number;
+  text: string;
+}
+
+interface Mention {
+  documentRef: string;
+  start: number;
+  end: number;
+  original: string;
   id?: string;
-  sceneText?: string;
+  scene: boolean;
 }
 
 async function namesFor(
@@ -36,7 +47,7 @@ async function namesFor(
 ) {
   if (!ids.size) return new Map<string, string>();
   try {
-    const entries = await listCodexEntriesForContextByIds(projectId, [...ids]);
+    const entries = await readMentionNames(projectId, [...ids]);
     return await visibleMentionNames([...ids], entries, projectId, [...scenes]);
   } catch {
     return new Map<string, string>();
@@ -47,14 +58,14 @@ function render(
   text: string,
   start: number,
   mentions: Mention[],
-  names: ReadonlyMap<string, string>,
+  sentText: (mention: Mention) => string,
 ) {
   let cursor = 0;
   let result = "";
   for (const m of mentions) {
     if (m.start >= start) {
       result += text.slice(cursor, m.start - start);
-      result += m.sceneText ?? codexMentionText(m.id ?? "", names);
+      result += sentText(m);
     }
     cursor = m.end - start;
   }
@@ -66,6 +77,7 @@ export async function createMentionSendText(
   projectId: string,
   snapshot: NarrativeCorpusSnapshot,
   views: readonly NarrativeSourceView[],
+  record?: (executionId: string, changes: SentMention[]) => void,
 ): Promise<MentionSendText | undefined> {
   const scenes = new Set(snapshot.documents.map((d) => d.origin.nodeId));
   const documents = snapshot.documents.filter((d) =>
@@ -99,10 +111,14 @@ export async function createMentionSendText(
     for (const s of canonical.projection.segments) {
       if (s.kind === "synthetic-boundary" || s.nodeType !== "mention") continue;
       const attrs = attrsByPos?.get(s.source.fromPos);
-      const m: Mention = { start: s.canonicalStart, end: s.canonicalEnd };
-      if (attrs?.kind === "scene")
-        m.sceneText = canonical.text.slice(m.start, m.end);
-      else if (attrs?.id != null && isCodexMentionAttrs(attrs)) {
+      const m: Mention = {
+        documentRef: ref,
+        start: s.canonicalStart,
+        end: s.canonicalEnd,
+        original: canonical.text.slice(s.canonicalStart, s.canonicalEnd),
+        scene: attrs?.kind === "scene",
+      };
+      if (attrs?.id != null && isCodexMentionAttrs(attrs)) {
         m.id = String(attrs.id);
         ids.add(m.id);
       }
@@ -115,7 +131,7 @@ export async function createMentionSendText(
     snapshot.documents.map((d) => [d.ref, d.origin.nodeId]),
   );
   const bySource = new Map(views.map((v) => [v.ref, v]));
-  return async (parts) => {
+  return async (parts, stageExecutionId) => {
     const requestIds = new Set<string>();
     const requestScenes = new Set<string>();
     const ranges = parts.map(({ sourceRef, text, offset }) => {
@@ -142,15 +158,42 @@ export async function createMentionSendText(
     });
     const names = await namesFor(projectId, requestIds, requestScenes);
     for (const id of names.keys()) if (!stageNames.has(id)) names.delete(id);
-    return ranges.map((range) => {
+    const changes = new Map<Mention, string>();
+    const values = ranges.map((range) => {
       if (typeof range === "string") return range;
+      const candidates = new Map<Mention, string>();
       let result: string | undefined;
       for (const { start, mentions } of range.matches) {
-        const value = render(range.text, start, mentions, names);
+        const value = render(range.text, start, mentions, (m) => {
+          const label = m.scene
+            ? m.original
+            : codexMentionText(m.id ?? "", names);
+          const text =
+            /[\p{Cc}\p{Cs}]/u.test(label) || [...label.slice(1)].length > 256
+              ? ""
+              : label;
+          if (m.original !== text) candidates.set(m, text);
+          return text;
+        });
         if (result !== undefined && result !== value) return "";
         result = value;
       }
+      // 曖昧な引用で使わなかった候補は記録に入れない。
+      for (const [mention, text] of candidates) changes.set(mention, text);
       return result ?? "";
     });
+    if (stageExecutionId && values.some((v, i) => v !== parts[i]!.text)) {
+      record?.(
+        stageExecutionId,
+        Array.from(changes, ([{ documentRef, start, end }, text]) => ({
+          stageExecutionId,
+          documentRef,
+          start,
+          end,
+          text,
+        })),
+      );
+    }
+    return values;
   };
 }

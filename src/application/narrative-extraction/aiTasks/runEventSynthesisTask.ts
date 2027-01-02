@@ -461,6 +461,7 @@ export async function runEventSynthesisTask(
     input.observations.flatMap((o) =>
       o.evidence.map(({ sourceRef, quote }) => ({ sourceRef, text: quote })),
     ),
+    input.stageExecution?.stageExecutionId,
   );
   const promptArtifact = buildSynthesisPromptArtifact(input, quotes);
   const blocked = blockNarrativeAiTask();
