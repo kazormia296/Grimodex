@@ -440,8 +440,7 @@ fn a_new_workspace_takes_over_the_id_and_only_an_empty_folder_is_used() {
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_failure_at_any_step_leaves_the_current_database_in_use() {
-    use grimodex_db::backup_restore::RestoreFailpoint;
-    use grimodex_db::sync_install::install_sync_image_with_failpoint;
+    use grimodex_db::backup_restore::{install_sync_image_with_failpoint, RestoreFailpoint};
 
     for failpoint in [
         RestoreFailpoint::BeforeRestoreEpochMint,
