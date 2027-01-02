@@ -2,7 +2,10 @@ import { BookOpen, CalendarDays, Files } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { FileBackedSceneBanner } from "@/features/external-mount/components/FileBackedSceneBanner";
 import { NoteContextControls } from "@/features/editor/NoteContextControls";
-import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
+import {
+  ExternalEditConflictBanner,
+  type KeepEdit,
+} from "@/features/editor/ExternalEditConflictBanner";
 import { LicenseRestrictionBanner } from "@/features/license/LicenseRestrictionBanner";
 import { useCursorSettingsStore } from "@/features/editor/cursorSettingsStore";
 import type {
@@ -32,7 +35,7 @@ interface EditorPaneRibbonProps {
   chronicleEventTitle: string;
   documentKey: DocumentKey | null;
   editorInstanceId: EditorInstanceId;
-  onKeepExternalEdit?: () => void | Promise<void | false>;
+  onKeepExternalEdit?: KeepEdit;
   onReloadExternalEdit?: () => void | Promise<void>;
   /** 同じ本文のもう片側が AI の差分を出していて、この画面は読むだけ。 */
   isLockedByPeerDiff?: boolean;
@@ -60,6 +63,8 @@ export function EditorPaneRibbon({
   const { t } = useTranslation();
   const zenMode = useCursorSettingsStore((state) => state.zenMode);
   const isScene = documentKey?.kind === "tree" && !isNote;
+  const mergeScene =
+    isScene && documentKey.storage === "database" && !isFileBacked;
 
   // 打っても入らない理由が分かるよう、Zen でも出す。
   const peerDiffNotice = isLockedByPeerDiff ? (
@@ -81,6 +86,7 @@ export function EditorPaneRibbon({
           documentKey={documentKey}
           editorInstanceId={editorInstanceId}
           isScene={isScene}
+          mergeScene={mergeScene}
           onKeepMine={onKeepExternalEdit}
           onReload={onReloadExternalEdit}
         />
@@ -98,6 +104,7 @@ export function EditorPaneRibbon({
         documentKey={documentKey}
         editorInstanceId={editorInstanceId}
         isScene={isScene}
+        mergeScene={mergeScene}
         onKeepMine={onKeepExternalEdit}
         onReload={onReloadExternalEdit}
       />

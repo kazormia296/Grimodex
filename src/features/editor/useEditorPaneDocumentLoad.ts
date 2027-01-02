@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { and, eq } from "drizzle-orm";
+import { db } from "@/db/client";
+import { treeNodes } from "@/db/schema";
+import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
+import { observeTreeNodeMutationTimestamp } from "@/lib/treeNodeMutationRegistry";
 import {
   canScheduleQuiescenceMutation,
   isQuiescenceLeaseActive,
@@ -28,7 +33,10 @@ import {
 import type { UnplacedBeatsAccess } from "./retainedEditorDraft";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { holdConflict } from "@/features/concurrency/keepConflictHold";
+import {
+  holdConflict,
+  KeepInterruptedError,
+} from "@/features/concurrency/keepConflictHold";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
@@ -120,6 +128,36 @@ import {
 } from "./useCenterBodyPaneClaims";
 
 import type { PreparedStagedProseReload } from "./inlineAi/applyStagedProse";
+
+/** 読み直しと違い、表示や下書きを入れ替えず、保持を押した版の組だけを読む。 */
+export async function readSceneForKeep(
+  id: string,
+  projectId: string,
+  version: number,
+) {
+  const [row] = await db
+    .select({
+      version: treeNodes.version,
+      content: treeNodes.content,
+      unplacedBeatsDoc: treeNodes.unplacedBeatsDoc,
+      sourceUri: treeNodes.sourceUri,
+      updatedAt: treeNodes.updatedAt,
+    })
+    .from(treeNodes)
+    .where(and(eq(treeNodes.id, id), eq(treeNodes.projectId, projectId)))
+    .limit(1);
+  if (!row || row.version !== version || isFileBackedNode(row.sourceUri)) {
+    throw new KeepInterruptedError(
+      "Scene changed while reading the saved version",
+    );
+  }
+  observeTreeNodeMutationTimestamp(row.updatedAt);
+  return {
+    version,
+    contentJson: row.content ?? "",
+    unplacedBeatsDoc: row.unplacedBeatsDoc ?? "[]",
+  };
+}
 
 export interface EditorCursorState {
   from: number;
