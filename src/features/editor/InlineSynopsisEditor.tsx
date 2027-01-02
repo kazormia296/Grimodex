@@ -12,6 +12,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import {
   cancelPendingSynopsisSave,
   flushPendingSynopsisSave,
+  INTENT_SAVE_KEY,
   schedulePendingSynopsisSave,
 } from "./pendingSynopsisSaves";
 
@@ -71,10 +72,9 @@ export const InlineSynopsisEditor = forwardRef<
     },
     [onSave, updateSynopsis, nodeId],
   );
-  const saveKey = [
-    onSave ? "custom-inline-synopsis" : "tree-synopsis",
-    nodeId,
-  ].join("\u0000");
+  const saveKey = [onSave ? INTENT_SAVE_KEY : "tree-synopsis", nodeId].join(
+    "\u0000",
+  );
 
   const [isEditing, setIsEditing] = useState(alwaysEditing);
   const [editText, setEditText] = useState(synopsis ?? "");
@@ -183,6 +183,8 @@ export const InlineSynopsisEditor = forwardRef<
         value: trimmed,
         persist,
         onError: reportSaveFailure,
+        isOpen: () =>
+          mountedRef.current && activeSaveKeyRef.current === saveKey,
       });
     },
     [persist, reportSaveFailure, saveKey],

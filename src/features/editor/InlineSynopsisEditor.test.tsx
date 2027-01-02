@@ -14,7 +14,12 @@ import {
 } from "./InlineSynopsisEditor";
 import { createRef } from "react";
 import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
-import { _resetPendingSynopsisSavesForTests } from "./pendingSynopsisSaves";
+import {
+  _resetPendingSynopsisSavesForTests,
+  flushPendingSynopsisSavesForNode,
+  hasPendingSynopsisSaveForNode,
+  hasUnsavedOpenSynopsisForNode,
+} from "./pendingSynopsisSaves";
 
 const updateSynopsis = vi.fn().mockResolvedValue(undefined);
 
@@ -299,6 +304,31 @@ describe("InlineSynopsisEditor — alwaysEditing mode", () => {
     );
     expect(updateSynopsis).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["閉じた", "別の場面に替わった"])(
+    "保存できない入力は、欄が%s後は、開いている欄の物として数えない",
+    async (how) => {
+      updateSynopsis.mockRejectedValue(new Error("disk"));
+      const view = render(
+        <InlineSynopsisEditor nodeId="s1" synopsis="Original" alwaysEditing />,
+      );
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "Typed" },
+      });
+      const save = () => flushPendingSynopsisSavesForNode("s1");
+      await expect(save()).rejects.toThrow("disk");
+      expect(hasUnsavedOpenSynopsisForNode("s1")).toBe(true);
+
+      if (how === "閉じた") view.unmount();
+      else
+        view.rerender(
+          <InlineSynopsisEditor nodeId="s2" synopsis="Other" alwaysEditing />,
+        );
+      await expect(save()).rejects.toThrow("disk");
+      expect(hasPendingSynopsisSaveForNode("s1")).toBe(true);
+      expect(hasUnsavedOpenSynopsisForNode("s1")).toBe(false);
+    },
+  );
 
   it("keeps a newer local edit when an older save updates the prop", async () => {
     const firstWrite = deferred<void>();
