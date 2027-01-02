@@ -33,18 +33,13 @@ export function buildChronicleTemporalViewLayout(
   showCausalEdges: boolean,
 ) {
   const eventById = new Map(events.map((event) => [event.id, event]));
-  // 読み直し中も、日付を外した場面に古い線を残さない。
-  const sections: TemporalViewSection[] = layout.sections
-    .map((section) => ({
-      ...section,
-      eventId:
-        section.kind === "scene"
-          ? `${SCENE_EVENT_PREFIX}${section.id.replace(/^scene:/, "")}`
-          : section.id.replace(/^event:/, ""),
-    }))
-    .filter(
-      (section) => section.kind !== "scene" || eventById.has(section.eventId),
-    );
+  const sections: TemporalViewSection[] = layout.sections.map((section) => ({
+    ...section,
+    eventId:
+      section.kind === "scene"
+        ? `${SCENE_EVENT_PREFIX}${section.id.replace(/^scene:/, "")}`
+        : section.id.replace(/^event:/, ""),
+  }));
   const laneKey = (lane: LayoutLane) =>
     lane.unassigned
       ? lane.groupId
@@ -111,7 +106,6 @@ export function buildChronicleTemporalViewLayout(
     laneTop.set(laneId, contentHeight);
     laneHeight.set(laneId, height);
     for (const sameStage of byStage.values()) {
-      sameStage.sort((a, b) => a.id.localeCompare(b.id));
       sameStage.forEach((section, index) =>
         nodeY.set(`${section.id}:${laneId}`, contentHeight + 16 + index * 32),
       );
