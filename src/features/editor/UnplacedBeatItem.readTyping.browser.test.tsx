@@ -120,6 +120,19 @@ async function invoke(
       return ok({ rows: [] });
     }
   }
+  // 本物の tree_node_patch は TreeNode（version を含む）を返す。予告の補填はその版を使うので、
+  // 版の無い応答を返すと読込みの版が消え、保存が版の無い形で送られる。
+  if (command === "tree_node_patch") {
+    db.run("UPDATE tree_nodes SET version=version+1 WHERE id=?", [id]);
+    const [result] = db.exec("SELECT version FROM tree_nodes WHERE id=?", [id]);
+    const payload = (args as { payload?: { projectId?: string } }).payload;
+    return ok({
+      id,
+      projectId: payload?.projectId,
+      version: Number(result!.values[0]![0]),
+      updatedAt: "",
+    });
+  }
   if (command === "save_scene_body_bundle") {
     if (failSave) {
       failSave = false;
@@ -556,7 +569,8 @@ describe("保存できなかった画面を開き直し、本文から外した�
     );
     await save();
     const saved = {
-      body: ["old body"],
+      // 読込み後の編集で本文の末尾に空の段落が付く（master でも同じ）。打った字は本文に入らない。
+      body: ["old body", ""],
       placed: [["x", "moved"]],
       unplaced: [
         ["b", "seed"],
