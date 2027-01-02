@@ -1310,9 +1310,6 @@ describe("チャット比較の実行直前の照合", () => {
     ["畳んだ返答がある", 1],
     ["畳んだ返答がない", 0],
   ])("項目の会話で文脈を組めない時（%s）", (_, isSummarized) => {
-    const failed = new Error("読取失敗");
-    let log: ReturnType<typeof vi.spyOn>;
-
     beforeEach(() => {
       const before = useChatStore.getState();
       useChatStore.setState({
@@ -1346,13 +1343,10 @@ describe("チャット比較の実行直前の照合", () => {
           createdAt: "2026-01-02T00:00:00.000Z",
         },
       ]);
-      mocks.entries.mockRejectedValue(failed);
-      log = vi.spyOn(console, "error").mockImplementation(() => {});
+      mocks.entries.mockRejectedValue(new Error("読取失敗"));
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
       return () => {
-        expect(log).toHaveBeenCalledWith(
-          "[buildPromptForCopy] context fetch failed:",
-          failed,
-        );
+        const logged = [...log.mock.calls];
         log.mockRestore();
         mocks.summaries.mockResolvedValue([]);
         useChatStore.setState({
@@ -1361,6 +1355,14 @@ describe("チャット比較の実行直前の照合", () => {
           ragEnabled: before.ragEnabled,
           messages: before.messages,
         });
+        // 項目の読取りで止まり、別の理由で失敗していない。
+        expect(logged).toContainEqual([
+          "[buildPromptForCopy] context fetch failed:",
+          expect.objectContaining({
+            name: "ContextPlanningError",
+            message: "読取失敗",
+          }),
+        ]);
       };
     });
 
