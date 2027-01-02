@@ -1,4 +1,6 @@
+import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import i18next from "@/lib/i18n";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import * as api from "./api";
 import { useCodexStore } from "./codexStore";
@@ -129,10 +131,17 @@ it.each(["作成", "作成のやり直し", "削除の取り消し"])(
       create = history().past.at(-1)!.undo;
     }
     const before = stamp();
+    const notice = vi.spyOn(toast, "error").mockReturnValue(1);
     read.mockRejectedValue(failure);
     read.mockClear();
     await expect(create()).rejects.toThrow();
     expect(read).toHaveBeenCalled();
+    if (route === "作成") {
+      expect(notice).toHaveBeenCalledTimes(1);
+      expect(notice.mock.calls[0][0]).toBe(i18next.t("phase.updateFailed"));
+    } else {
+      expect(notice).not.toHaveBeenCalled();
+    }
     expect.soft(shouldBlockCodexSend(before, stamp())).toBe(true);
     vi.spyOn(api, "listCodexEntries").mockResolvedValue([]);
     vi.spyOn(typeApi, "listCodexTypes").mockResolvedValue([]);
@@ -181,6 +190,26 @@ it.each(["削除の取り消し", "作成のやり直し"])(
     expect(history().canRedo).toBe(true);
   },
 );
+
+it("作成後に行が読めた時は失敗を知らせない", async () => {
+  const notice = vi.spyOn(toast, "error").mockReturnValue(1);
+  await store().createPhase(phase);
+  expect(notice).not.toHaveBeenCalled();
+});
+
+it("同じ項目の作成後に読み直しが続けて失敗しても、通知は一件にまとめる", async () => {
+  const start = toast.getHistory().length;
+  const draft = { entryId: entry.id, label: phase.label };
+  read.mockRejectedValue(failure);
+  await expect(store().createPhase(draft)).rejects.toThrow();
+  await expect(store().createPhase(draft)).rejects.toThrow();
+  expect(toast.getHistory().slice(start)).toEqual([
+    expect.objectContaining({
+      type: "error",
+      title: i18next.t("phase.updateFailed"),
+    }),
+  ]);
+});
 
 it("作成が確定しても行が返らなければ未確認のままにする", async () => {
   read.mockResolvedValue([]);

@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { PhaseEntryWriteUnverifiedError } from "../phaseExclusion";
 import { PhaseDialog } from "./PhaseDialog";
 import { readUiState } from "@/help/uiState";
 
@@ -120,6 +121,31 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
         }),
       );
     });
+  });
+
+  it("作成後に読み直せない時は入力を残し、保存を押し直しても二重に作成しない", async () => {
+    mockCreatePhase.mockRejectedValueOnce(
+      new PhaseEntryWriteUnverifiedError("phase", 1, new Error("read")),
+    );
+    const onClose = vi.fn();
+    render(<PhaseDialog entryId="entry-1" onClose={onClose} />);
+    fireEvent.change(screen.getByPlaceholderText(/追放後/), {
+      target: { value: "死亡" },
+    });
+    fireEvent.change(document.querySelectorAll("select")[0], {
+      target: { value: "scene-1" },
+    });
+    fireEvent.change(screen.getByTestId("phase-dialog-ai-exposure-select"), {
+      target: { value: "hidden" },
+    });
+    const save = screen.getByRole("button", { name: "保存" });
+    fireEvent.click(save);
+    await waitFor(() => expect(save).toHaveTextContent(/^保存$/));
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(mockCreatePhase).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue("死亡")).toBeInTheDocument();
   });
 
   it("AI 露出デフォルト + summary/content 上書きなし → submit ブロック", () => {

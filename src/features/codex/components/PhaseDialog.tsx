@@ -8,6 +8,7 @@ import {
   summaryPlainOrNull,
 } from "@/../electron/shared/summaryDocument";
 import type { CodexEntryPhase } from "../phaseApi";
+import { PhaseEntryWriteUnverifiedError } from "../phaseExclusion";
 import { usePhaseStore } from "../phaseStore";
 import { SceneSelector } from "./SceneSelector";
 import type { PhaseEditState } from "../context/resolveApplicablePhases";
@@ -138,7 +139,9 @@ export function PhaseDialog({
     (contentChoice?.sourceId !== source.id ||
       contentChoice.content !== seed.content);
 
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitState, setSubmitState] = useState<
+    "idle" | "saving" | "unverified"
+  >("idle");
 
   const hasOverride =
     summaryEnabled ||
@@ -151,7 +154,8 @@ export function PhaseDialog({
 
   const handleSubmit = async () => {
     if (!canSubmit || !anchorNodeId) return;
-    setIsSubmitting(true);
+    setSubmitState("saving");
+    let unverified = false;
     try {
       const data = {
         label: label.trim(),
@@ -236,8 +240,14 @@ export function PhaseDialog({
         });
       }
       onClose();
+    } catch (error) {
+      if (isEditing || !(error instanceof PhaseEntryWriteUnverifiedError)) {
+        throw error;
+      }
+      // 行は作成済み。入力は残すが、同じ窓から新しい ID で作り直さない。
+      unverified = true;
     } finally {
-      setIsSubmitting(false);
+      setSubmitState(unverified ? "unverified" : "idle");
     }
   };
 
@@ -428,10 +438,10 @@ export function PhaseDialog({
           <button
             type="button"
             onClick={() => void handleSubmit()}
-            disabled={!canSubmit || isSubmitting}
+            disabled={!canSubmit || submitState !== "idle"}
             className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
-            {isSubmitting ? t("phase.saving") : t("common.save")}
+            {submitState === "saving" ? t("phase.saving") : t("common.save")}
           </button>
         </div>
       </div>
