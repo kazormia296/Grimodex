@@ -1681,6 +1681,7 @@
     }
   },
   "kouetsu": {
+    "emptySceneNotSent": "この場面には本文が無いため、AI に送りませんでした",
     "triage": {
       "openSuffix": "件の指摘がOpenです",
       "noOpen": "Open の指摘はありません",

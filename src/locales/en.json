@@ -1695,6 +1695,7 @@
     }
   },
   "kouetsu": {
+    "emptySceneNotSent": "This scene has no text, so it wasn't sent to the AI.",
     "triage": {
       "openSuffix": "open issues",
       "noOpen": "No open issues",

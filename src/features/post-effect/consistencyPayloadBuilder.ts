@@ -30,6 +30,7 @@ import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { detailValueToPlainText } from "@/features/codex/detailCleanup";
 import { getCodexSemanticLinkEntryIds } from "@/features/codex/semanticLinks";
 import { prosemirrorToText } from "@/lib/prosemirror";
+import { withoutSceneBeats } from "@/lib/withoutSceneBeats";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
 import {
   computeInputHash,
@@ -433,12 +434,14 @@ interface SceneBodySnapshot {
 
 async function getSceneBodySnapshot(
   sceneId: string,
+  skipBeats = false,
 ): Promise<SceneBodySnapshot> {
   const rows = await db
     .select({ content: treeNodes.content })
     .from(treeNodes)
     .where(eq(treeNodes.id, sceneId));
-  const contentJson = rows[0]?.content ?? "{}";
+  const content = rows[0]?.content ?? "{}";
+  const contentJson = skipBeats ? await withoutSceneBeats(content) : content;
   return {
     sceneText: prosemirrorToText(contentJson),
     semanticEntryIds: getCodexSemanticLinkEntryIds(contentJson),
@@ -584,7 +587,10 @@ export async function buildMultiPayload(
   const payloadIds = new Set<string>();
   const scenes: MultiSceneEntry[] = [];
   for (const sceneId of sceneIds) {
-    const { sceneText, semanticEntryIds } = await getSceneBodySnapshot(sceneId);
+    const { sceneText, semanticEntryIds } = await getSceneBodySnapshot(
+      sceneId,
+      effectType === "typo_detection",
+    );
     if (effectType === "consistency") {
       const codexPayload = await buildCodexPayload(
         projectId,

@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
+import { SceneBeatNode } from "@/features/editor/SceneBeatNode";
+import { GeneratedProseBlockNode } from "@/features/editor/GeneratedProseBlockNode";
 import { renderHook } from "@testing-library/react";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useInlineAiDiff } from "@/features/editor/inlineAi/useInlineAiDiff";
@@ -18,6 +20,10 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { seedWritableProject } from "@/test-utils/writableProject";
 import { useAnnotationStore } from "./annotationStore";
+import {
+  buildLivePseudoCommentPayload,
+  resolvePersonaBrief,
+} from "./pseudoCommentPayloadBuilder";
 import {
   startLiveReaderComments,
   stopLiveReaderComments,
@@ -163,7 +169,9 @@ describe("live reader document target", () => {
       scenes: [{ id: SCENE.id, title: "場面", sortOrder: "a0" }],
     });
     useAnnotationStore.setState({ liveReaderEnabled: true });
-    editor = new Editor({ extensions: [StarterKit] });
+    editor = new Editor({
+      extensions: [StarterKit, SceneBeatNode, GeneratedProseBlockNode],
+    });
     registerEditorDocument(editor, () => encodeDocumentKey(loadedKey));
   });
 
@@ -237,6 +245,89 @@ describe("live reader document target", () => {
         }),
       ],
     ]);
+  });
+
+  it("ビートなしでは従来の改行・送信文・ハッシュ入力を保つ", async () => {
+    showDocument(SCENE);
+    editor.commands.setContent(
+      "<blockquote><p>先頭</p><p></p></blockquote><p>本文</p>",
+    );
+    startLiveReaderComments();
+    insert(added, editor.state.doc.content.size - 1);
+    await advance();
+    const { doc } = editor.state;
+    const digest = vi.mocked(crypto.subtle.digest);
+    const sent = digest.mock.lastCall;
+    const expected = await buildLivePseudoCommentPayload(
+      doc.textBetween(0, doc.content.size, "\n"),
+      added,
+      "",
+      "一般読者",
+      resolvePersonaBrief("一般読者", {}, "ja"),
+    );
+    expect(readerStarts()[0][1]).toMatchObject({
+      args: { scene_text: expected.sceneText, input_hash: expected.inputHash },
+    });
+    expect(sent).toEqual(digest.mock.lastCall);
+  });
+
+  it("ビートの打鍵を数えず、生成文と追記だけを送り、生成中のビート編集でも結果を捨てる", async () => {
+    showDocument(SCENE);
+    editor.commands.setContent({
+      type: "doc",
+      content: [
+        {
+          type: "blockquote",
+          content: [
+            { type: "sceneBeat", content: [{ type: "text", text: "構成" }] },
+          ],
+        },
+        {
+          type: "generatedProseBlock",
+          content: [
+            { type: "paragraph", content: [{ type: "text", text: "生成文" }] },
+          ],
+        },
+        { type: "paragraph", content: [{ type: "text", text: "本文" }] },
+      ],
+    });
+    startLiveReaderComments();
+    insert("構成".repeat(100), 2);
+    await expectWaiting();
+    insert(added, editor.state.doc.content.size - 1);
+    await advance();
+    expect(readerStarts()).toHaveLength(1);
+    expect(readerStarts()[0][1]).toMatchObject({
+      args: {
+        scene_text: `生成文\n本文[RECENTLY_ADDED]\n${added}\n[/RECENTLY_ADDED]`,
+      },
+    });
+    insert("変更", 2);
+    const set = vi.spyOn(useAnnotationStore.getState(), "setAnnotations");
+    handlers.get("post_effect:partial")!({
+      run_id: "run",
+      annotation_id: "a",
+      live_comment: { content: "感想", found_text: "本文" },
+    });
+    handlers.get("post_effect:done")!({
+      run_id: "run",
+      annotation_count: 1,
+      from_cache: true,
+    });
+    await advance();
+    expect(set).not.toHaveBeenCalled();
+    expect(
+      invoke.mock.calls.some(([cmd]) => cmd === "list_annotations_for_scene"),
+    ).toBe(false);
+    expect(readerStarts()).toHaveLength(1);
+  });
+
+  it("空白だけの追記は送らない", async () => {
+    showDocument(SCENE);
+    editor.commands.clearContent();
+    startLiveReaderComments();
+    insert("　".repeat(180), 1);
+    await expectWaiting();
   });
 
   describe("差分の決着", () => {

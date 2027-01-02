@@ -2,6 +2,7 @@ import type { Mark, Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { Transaction } from "@tiptap/pm/state";
 import {
   allAnnotationOccurrences,
+  beatOverlap,
   type ResolvedRange,
 } from "./resolveAnnotationRange";
 
@@ -107,23 +108,22 @@ export function sameQuote(plain: string, quote: string): boolean {
   return plain === quote || plain === quote.replace(/\n/g, "");
 }
 
-/**
- * 印が付いていない注釈の場所。保存位置が引用と一致すればそこ。
- * 一度付けた id（inSet）は、引用が文書に一つだけの時だけ保存位置へ戻す（二か所の元を再び付けない）。
- * 初めての id は、保存位置が一致しなければ、引用の一致が一つの時にそこ。
- */
-export function placementSpanFor(
+export function skipsSceneBeats(category: string): boolean {
+  return category === "typo_anchor" || category === "pseudo_comment";
+}
+
+interface SavedQuote {
+  rangeStart: number | null;
+  rangeEnd: number | null;
+  textSnapshot: string | null;
+}
+
+export function matchingSavedSpan(
   doc: ProseMirrorNode,
-  ann: {
-    rangeStart: number | null;
-    rangeEnd: number | null;
-    textSnapshot: string | null;
-  },
-  inSet: boolean,
+  ann: SavedQuote,
 ): ResolvedRange | null {
-  const quote = ann.textSnapshot;
+  const { rangeStart, rangeEnd, textSnapshot: quote } = ann;
   if (!quote) return null;
-  const { rangeStart, rangeEnd } = ann;
   if (
     rangeStart != null &&
     rangeEnd != null &&
@@ -132,11 +132,39 @@ export function placementSpanFor(
     rangeEnd <= doc.content.size &&
     sameQuote(plainBetween(doc, rangeStart, rangeEnd), quote)
   ) {
-    if (inSet && allAnnotationOccurrences(doc, quote).length !== 1) return null;
     return { from: rangeStart, to: rangeEnd };
   }
+  return null;
+}
+
+/** 一度付けた id は、引用が一つだけの時だけ保存位置へ戻す。 */
+export function placementSpanFor(
+  doc: ProseMirrorNode,
+  ann: SavedQuote,
+  inSet: boolean,
+  skipBeats = false,
+): ResolvedRange | null {
+  const quote = ann.textSnapshot;
+  if (!quote) return null;
+  const saved = matchingSavedSpan(doc, ann);
+  if (saved) {
+    const beat = skipBeats && beatOverlap(doc, saved.from, saved.to);
+    if (beat === "inside" && !inSet) {
+      // 初回のバイト位置が偶然ビートに当たった時だけ、本文の一意な一致を優先する。
+      const body = allAnnotationOccurrences(doc, quote, true);
+      if (body.length === 1) return body[0];
+    }
+    if (beat !== "crossing") {
+      if (
+        inSet &&
+        allAnnotationOccurrences(doc, quote, skipBeats && !beat).length !== 1
+      )
+        return null;
+      return saved;
+    }
+  }
   if (inSet) return null;
-  const occurrences = allAnnotationOccurrences(doc, quote);
+  const occurrences = allAnnotationOccurrences(doc, quote, skipBeats);
   return occurrences.length === 1 ? occurrences[0]! : null;
 }
 
@@ -149,6 +177,7 @@ export function appliedSpanFor(
   doc: ProseMirrorNode,
   id: string,
   quote: string | null,
+  skipBeats = false,
 ): ResolvedRange | null {
   if (!quote) return null;
   const spans = markSpansOf(doc, id);
@@ -159,7 +188,9 @@ export function appliedSpanFor(
   // 印が引用以上に長い時は（文字が挿入された）、広げずに断る。広げるのは、打ち直しで短くなった時だけ。
   if (plain.replace(/\n/g, "").length >= quote.replace(/\n/g, "").length)
     return null;
-  const overlapping = allAnnotationOccurrences(doc, quote).filter(
+  const outside =
+    skipBeats && beatOverlap(doc, span.from, span.to) !== "inside";
+  const overlapping = allAnnotationOccurrences(doc, quote, outside).filter(
     (o) => o.from < span.to && span.from < o.to,
   );
   return overlapping.length === 1 ? overlapping[0]! : null;

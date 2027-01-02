@@ -39,6 +39,10 @@ export async function runTypoCheck(
   if (scope.type === "scene") {
     await flushPendingSceneSaves(scope.sceneId);
     const payload = await buildTypoPayload(scope.sceneId, model, customKouetsu);
+    if (!payload.sceneText.trim()) {
+      if (hooks?.canDispatch && !hooks.canDispatch(projectId)) return SKIPPED;
+      return { ok: true, skipped: true, emptyScene: true };
+    }
     return launchSingle(
       {
         project_id: projectId,

@@ -11,6 +11,7 @@ import { db } from "@/db/client";
 import { treeNodes } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { prosemirrorToText } from "@/lib/prosemirror";
+import { withoutSceneBeats } from "@/lib/withoutSceneBeats";
 import { computeInputHash, normalizeText } from "./canonicalize";
 import { kouetsuScopeSuffix } from "./customInstruction";
 
@@ -27,7 +28,8 @@ async function getScenePlainText(sceneId: string): Promise<string> {
     .from(treeNodes)
     .where(eq(treeNodes.id, sceneId));
   if (!rows[0]) return "";
-  return prosemirrorToText(rows[0].content ?? "{}");
+  const content = rows[0].content ?? "{}";
+  return prosemirrorToText(await withoutSceneBeats(content));
 }
 
 export async function buildTypoPayload(

@@ -98,6 +98,12 @@ export function usePseudoCommentRun({
         customKouetsu,
         { provider: ov.provider, endpointId: ov.endpointId },
       );
+      if (!payload.sceneText.trim()) {
+        if (projectId === useTreeStore.getState().projectId) {
+          toast.info(t("kouetsu.emptySceneNotSent"));
+        }
+        return;
+      }
       const prompts = await loadPostEffectPrompts(lang);
       if (await blockHiddenNote(sceneId)) return;
       const outcome = await new Promise<{
