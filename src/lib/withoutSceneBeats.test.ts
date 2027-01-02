@@ -91,9 +91,14 @@ it.each([
     "生成文\n",
   ],
   [
-    "コメントの中の閉じ",
-    `<p>前</p>${htmlBeat("メモ<!-- </div> -->メモ")}<p>後</p>`,
+    "コメントと script の中の閉じ",
+    `<p>前</p>${htmlBeat("メモ<!-- > </div> -->メモ<script>'</div>'</script>メモ")}<p>後</p>`,
     "前\n後\n",
+  ],
+  [
+    "HTML として読まない本文",
+    `前\n\n${htmlBeat("メモ")}\n\n後`,
+    "前\n\n\n\n後",
   ],
   [
     "ビートに関わらない閉じ忘れ",
@@ -113,6 +118,23 @@ it.each([
   [
     "外側の div の閉じで終わる",
     '<div data-type="generated-prose-block"><div data-type="scene-beat">メモ<p>生成文</p></div>',
+  ],
+  [
+    "何段も外側の div の閉じで終わる",
+    '<div><div><div data-type="scene-beat">メモ<p>後</p></div></div>',
+  ],
+  [
+    "中の引用符が後ろの本文を飲む",
+    '<p>前</p><div data-type="scene-beat">メモ<span title="a></span></div><p>本文</p><div class="scene-break">* * *</div><p>後</p>',
+  ],
+  [
+    "data-type の引用符が壊れている",
+    `<p>前</p><div data-type='"scene-beat" class="scene-beat">メモ</div><p>後</p>`,
+  ],
+  ["場面区切りの中", `<div class="scene-break">${htmlBeat("メモ")}</div>`],
+  [
+    "閉じタグに余分な字がある",
+    '<p>前</p><div data-type="scene-beat">メモ</div x><p>後</p>',
   ],
   ["早い閉じ", `${htmlBeat("メモ")}メモ</div><p>後</p>`],
   ["閉じタグが途中で切れる", '<div data-type="scene-beat">メモ</div'],

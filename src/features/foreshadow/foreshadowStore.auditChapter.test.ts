@@ -249,6 +249,48 @@ describe("本文中のビート", () => {
       expect(unreadable()).toEqual([]);
     });
 
+    it.each([
+      ["どの場面でも見せられる", null, true],
+      ["読み取れない場面でだけ見せられない", "broken", false],
+    ])(
+      "項目の名前は、渡さない場面も含めて見せてよいかを決める: %s",
+      async (_, hiddenAt, shown) => {
+        const mention =
+          '意図<span data-type="mention" data-id="entry">@旧名</span>';
+        useForeshadowStore.setState({
+          items: [item("visible", "題", mention)],
+        });
+        useCodexStore.setState({
+          entries: [{ id: "entry", name: "言及の現名", summary: "項目の概要" }],
+        } as never);
+        h.mentioned.mockImplementation(async (_text, entries) => entries);
+        h.codex.mockImplementation(async (ids, { sceneId }) => ({
+          ids: sceneId === hiddenAt ? [] : ids,
+          suppressed: [],
+          summaries: new Map(),
+        }));
+        h.bodies.mockResolvedValue(
+          new Map([
+            ["scene", "<p>読める本文</p>"],
+            ["broken", broken],
+          ]),
+        );
+        await audit();
+        const text = prompt();
+        expect(text.includes("intent=意図@言及の現名")).toBe(shown);
+        expect(text.includes("- 言及の現名: 項目の概要")).toBe(shown);
+        expect(text.includes("言及の現名")).toBe(shown);
+      },
+    );
+
+    it("作品を替えると、確認していない場面の名前を消す", async () => {
+      h.bodies.mockResolvedValue(new Map([["scene", broken]]));
+      await audit();
+      expect(unreadable()).toEqual(["場面名"]);
+      useForeshadowStore.getState().resetForProject();
+      expect(unreadable()).toBeUndefined();
+    });
+
     it("全部の場面を読み取れなければ送らず、名前だけを残す", async () => {
       h.bodies.mockResolvedValue(
         new Map([

@@ -1474,14 +1474,15 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       const scenes: Parameters<typeof auditChapterApi>[0]["scenes"] = [];
       const unreadable: string[] = [];
       for (const [orderIndex, scene] of sceneNodes.entries()) {
-        let content: string;
+        // 読み取れない場面は本文を空にする。空の場面は題名も ID も AI に渡らず、
+        // 名前を見せてよいかの判定には章の全部の場面が残る。
+        let content = "";
         try {
           // 監査は読者の読む本文だけを見る。ビートの構成メモは外す。
           content = await withoutSceneBeats(sceneContents.get(scene.id) ?? "");
         } catch (error) {
           if (!(error instanceof UnreadableSceneBodyError)) throw error;
           unreadable.push(scene.title);
-          continue;
         }
         scenes.push({
           sceneId: scene.id,
@@ -1494,7 +1495,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       // 章の中のどれかの場面で hidden（Phase 解決後）なら落とす（作者の印を守る側に倒す）。
       const relatedCodex = await detectRelatedCodex(
         scenes.map((s) => s.bodyText).join("\n"),
-        { sceneIds: sceneNodes.map((scene) => scene.id) },
+        { sceneIds: scenes.map((s) => s.sceneId) },
       );
 
       if (!canSend()) throw new Error("send-authority-lost");

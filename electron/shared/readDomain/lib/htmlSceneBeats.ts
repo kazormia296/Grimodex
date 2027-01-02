@@ -7,17 +7,22 @@ const BEAT_TAG = /<div\s[^<>]*data-type\s*=\s*["']?scene-beat/gi;
 
 interface OpenDiv {
   beat: boolean;
+  sceneBreak: boolean;
   /** この div の中にビートがあった。 */
   holdsBeat: boolean;
 }
 
 /**
  * 旧形式の HTML の本文から `<div data-type="scene-beat">` を中身ごと外す。
- * div の対応が壊れていて、ビートの終わりを決められない時は null。
- * HTML として読まない本文（平文、`{` で始まる本文）はそのまま返す。
+ * タグが壊れていて、ビートの終わりを決められない時は null。
+ * HTML として読まれずタグごと平文になる本文からも、同じ範囲を外す。
  */
 export function htmlWithoutSceneBeats(html: string): string | null {
-  if (!html.includes("scene-beat") || !isHtmlBody(html)) return html;
+  if (!html.includes("scene-beat")) return html;
+  // 平文は、ビートの属性の形がある時だけ調べる。
+  if (!isHtmlBody(html) && !/data-type\s*=\s*["']?scene-beat/i.test(html)) {
+    return html;
+  }
   const open: OpenDiv[] = [];
   const kept: string[] = [];
   let depth = 0;
@@ -50,6 +55,8 @@ export function htmlWithoutSceneBeats(html: string): string | null {
     const tagName = name.toLowerCase();
     if (tagName !== "div") {
       if (end < 0) break;
+      // ビートの中の壊れた引用符は、ビートの閉じと後ろの本文を飲み込み得る。
+      if (depth > 0 && readTag(html, i)?.end !== end) return null;
       i = end + 1;
       if (!slash && (tagName === "script" || tagName === "style")) {
         i = skipThrough(html, i, tagName);
@@ -61,10 +68,16 @@ export function htmlWithoutSceneBeats(html: string): string | null {
     if (!tag.closing) {
       const beat = tag.attrs.get("data-type") === "scene-beat";
       if (beat) {
+        // 平文にする側は、場面区切りを最初の閉じまで飛ばす。
+        if (open.some(({ sceneBreak }) => sceneBreak)) return null;
         read += 1;
         if (depth++ === 0) kept.push(html.slice(keptFrom, i));
       }
-      open.push({ beat, holdsBeat: false });
+      open.push({
+        beat,
+        sceneBreak: html.slice(i, end).includes("scene-break"),
+        holdsBeat: false,
+      });
     } else {
       const div = open.pop();
       if (!div) {
@@ -86,6 +99,7 @@ export function htmlWithoutSceneBeats(html: string): string | null {
   if ((html.match(BEAT_TAG)?.length ?? 0) > read) return null;
   if (!removed) return html;
   kept.push(html.slice(keptFrom));
+  if (!isHtmlBody(html)) return kept.join("");
   const rest = kept.join("").trim();
   // 先頭のビートを外した残りも HTML として読まれる形に保つ。
   return rest === "" || isHtmlBody(rest) ? rest : `<div>${rest}</div>`;
