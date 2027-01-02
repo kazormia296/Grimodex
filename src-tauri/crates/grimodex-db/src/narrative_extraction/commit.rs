@@ -217,13 +217,12 @@ pub fn narrative_extraction_prepare_commit_with_control(
                 control.check(GraphWorkStage::Source)?;
             }
             require_narrative_apply_allowed(conn)?;
-            d4_native::populate_operations(conn, &mut payload)?;
+            let existing = load_commit_by_request(conn, &payload.project_id, &payload.request_id)?;
+            let native = d4_native::populate_operations(conn, &mut payload, existing.as_ref())?;
             let mut sealed_plan = sealed_plan_json(&payload)?;
-            let plan_digest = commit_plan_digest(&payload, d4_native::is_native_plan(conn, &payload)?);
+            let plan_digest = commit_plan_digest(&payload, native);
             sealed_plan["planDigest"] = Value::String(plan_digest.clone());
-            if let Some(existing) =
-                load_commit_by_request(conn, &payload.project_id, &payload.request_id)?
-            {
+            if let Some(existing) = existing {
                 if existing.plan_digest != plan_digest {
                     anyhow::bail!(
                         "NEX_COMMIT_IDEMPOTENCY_CONFLICT: request id reused with different planDigest"
@@ -3099,7 +3098,7 @@ fn d4_cited_storage(
     Ok(storage)
 }
 
-fn compile_d4_foreshadow_create(
+pub(super) fn compile_d4_foreshadow_create(
     conn: &Connection,
     project_id: &str,
     run_id: &str,

@@ -22,6 +22,8 @@ const QUOTE: &str = "private quote";
 const TITLE: &str = "private title";
 const PLOT: &str = "plot-thread";
 const FORESHADOW: &str = "foreshadow";
+const MARK: &str = "foreshadowOperationKind";
+const CREATE: &str = "foreshadow.aggregate.create@1";
 const NOW: &str = "2026-08-19T00:00:01.000Z";
 const UNKNOWN_NODE_CONTENT: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"private quote"},{"type":"customInline"}]},{"type":"sceneBeat","content":[{"type":"text","text":"beat"}]}]}"#;
 
@@ -251,8 +253,72 @@ fn saves_closed_reviews_and_preserves_inference_ids_in_order() {
         assert_eq!(saved["originKind"], "enveloped");
         let (body, envelope) = stored(&db, &saved);
         assert_eq!(body, input.proposals[0].payload_json);
+        if domain == FORESHADOW {
+            env(&mut input)[MARK] = json!(CREATE);
+        }
         assert_eq!(&envelope, with_empty_scene_digests(env(&mut input)));
         assert_eq!(counts(&db)[3], 2);
+    }
+}
+
+#[test]
+fn foreshadow_mark_is_sealed_before_approval_and_preserved_on_inheritance() {
+    let db = database(FORESHADOW);
+    let mut input = set(FORESHADOW);
+    input.proposals[0].payload_json["links"] = json!([]);
+    let saved = save(&db, input).unwrap();
+    let (body, envelope) = stored(&db, &saved);
+    assert_eq!(envelope[MARK], CREATE);
+    assert_eq!(
+        saved["reconciliationEnvelopeDigest"],
+        grimodex_core::canonical_json_digest(&envelope).unwrap()
+    );
+    decide(&db, &saved, true, "approved").unwrap();
+    let revised = nx::narrative_extraction_append_revision(&db, edit(&saved, body)).unwrap();
+    assert_eq!(stored(&db, &revised).1, envelope);
+    assert_eq!(
+        revised["reconciliationEnvelopeDigest"],
+        saved["reconciliationEnvelopeDigest"]
+    );
+}
+
+#[test]
+fn foreshadow_mark_is_not_added_to_sealed_seeds_or_replacement_revisions() {
+    let db = database(FORESHADOW);
+    let mut input = set(FORESHADOW);
+    let raw = env(&mut input).clone();
+    let previous = with_empty_scene_digests(env(&mut input)).clone();
+    let saved = save(&db, input).unwrap();
+    let mut next = edit(&saved, foreshadow());
+    next.inherit_reconciliation_envelope = None;
+    next.reconciliation_envelope = Some(raw);
+    let mut marked = next.clone();
+    marked.reconciliation_envelope.as_mut().unwrap()[MARK] = json!(CREATE);
+    reject(&db, ENV, || {
+        nx::narrative_extraction_append_revision(&db, marked)
+    });
+    let revised = nx::narrative_extraction_append_revision(&db, next).unwrap();
+    for revision in [&saved, &revised] {
+        assert_eq!(stored(&db, revision).1, previous);
+        assert_eq!(
+            revision["reconciliationEnvelopeDigest"],
+            "sha256:65241ec6d9d7498d28b552235a28df9213b56e81e4cd93bcf8908f4d7f848104"
+        );
+    }
+}
+
+#[test]
+fn foreshadow_mark_rejects_other_values_types_and_review_kinds() {
+    for (domain, value) in [
+        (FORESHADOW, json!("foreshadow.aggregate.create")),
+        (FORESHADOW, json!(1)),
+        (FORESHADOW, Value::Null),
+        (PLOT, json!(CREATE)),
+    ] {
+        let db = database(domain);
+        let mut input = set(domain);
+        env(&mut input)[MARK] = value;
+        reject(&db, ENV, || save(&db, input));
     }
 }
 
@@ -564,7 +630,9 @@ fn cannot_guess_malformed_document_number() {
 #[test]
 fn linked_candidates_cannot_be_approved_or_prepared() {
     let db = database(FORESHADOW);
-    let saved = save(&db, set(FORESHADOW)).unwrap();
+    let mut input = set(FORESHADOW);
+    with_empty_scene_digests(env(&mut input));
+    let saved = save(&db, input).unwrap();
     for human in [false, true] {
         reject(&db, LINKS, || decide(&db, &saved, human, "approved"));
         reject(&db, LINKS, || {
@@ -639,10 +707,36 @@ fn add_beat(db: &Database, id: &str) {
     .unwrap();
 }
 
+// 従来の呼び手の試験には、作成印の導入前に封じた引用元を使う。
+fn legacy_apply_input(mut input: SaveProposalSetPayload) -> SaveProposalSetPayload {
+    for seed in &mut input.proposals {
+        let e = seed.reconciliation_envelope.as_mut().unwrap();
+        for row in e["evidenceSet"].as_array().unwrap().clone() {
+            e["citedSceneDigests"][row["sourceKey"].as_str().unwrap()] =
+                json!(body_digest("private quote\nbeat"));
+        }
+    }
+    input
+}
+
 fn d4_apply_fixture(
+    input: SaveProposalSetPayload,
+    request_id: &str,
+    positioned: bool,
+) -> (Database, PrepareCommitPayload) {
+    apply_fixture(
+        legacy_apply_input(input),
+        request_id,
+        positioned,
+        Some(true),
+    )
+}
+
+fn apply_fixture(
     mut input: SaveProposalSetPayload,
     request_id: &str,
     positioned: bool,
+    human: Option<bool>,
 ) -> (Database, PrepareCommitPayload) {
     let db = database(FORESHADOW);
     add_beat(&db, "a");
@@ -681,7 +775,9 @@ fn d4_apply_fixture(
     let mut applications = Vec::new();
     for (index, seed) in input.proposals.iter().enumerate() {
         let revision = &saved["proposals"][index];
-        decide(&db, revision, true, "approved").unwrap();
+        if let Some(human) = human {
+            decide(&db, revision, human, "approved").unwrap();
+        }
         let operation = d4_operation(
             &seed.payload_json,
             &seed.reconciliation_envelope.as_ref().unwrap()["evidenceSet"],
@@ -1336,6 +1432,156 @@ fn changed_unquoted_reads_do_not_relax_scope_project_or_non_scene_checks() {
     reject(&db, ENV, || save(&db, input));
 }
 
+fn native_plan(
+    input: SaveProposalSetPayload,
+    human: Option<bool>,
+) -> (Database, PrepareCommitPayload) {
+    let (db, mut plan) = apply_fixture(input, "native", true, human);
+    plan.operations.clear();
+    (db, plan)
+}
+
+fn prepare_native(db: &Database, plan: &PrepareCommitPayload) -> ApplyCommitPayload {
+    let prepared = nx::narrative_extraction_prepare_commit(db, plan.clone()).unwrap();
+    assert_eq!(prepared["operationCount"], 1);
+    ApplyCommitPayload {
+        project_id: plan.project_id.clone(),
+        prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().into(),
+        request_id: plan.request_id.clone(),
+        session_id: plan.session_id.clone(),
+        expected_version: prepared["version"].as_i64(),
+    }
+}
+
+#[test]
+fn native_foreshadow_compiles_applications_and_replays_without_creating_twice() {
+    let (db, mut plan) = apply_fixture(set(FORESHADOW), "native", true, Some(true));
+    let expected = std::mem::take(&mut plan.operations);
+    let request = prepare_native(&db, &plan);
+    assert_eq!(
+        prepare_native(&db, &plan).prepared_commit_id,
+        request.prepared_commit_id
+    );
+    let sealed: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT prepared_plan_json FROM narrative_apply_commits",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&sealed).unwrap()["operations"],
+        json!(expected)
+    );
+    let receipt = nx::narrative_extraction_apply_commit(&db, request.clone()).unwrap();
+    assert_eq!(
+        prepare_native(&db, &plan).prepared_commit_id,
+        request.prepared_commit_id
+    );
+    let replay = nx::narrative_extraction_apply_commit(&db, request).unwrap();
+    assert_eq!(replay["idempotentReplay"], true);
+    assert_eq!(replay["created"], receipt["created"]);
+    let mut supplied = plan.clone();
+    supplied.proposal_set_id = "other".into();
+    supplied.operations = expected;
+    reject(&db, "NEX_D4_FORESHADOW_NATIVE_PLAN_REQUIRED", || {
+        nx::narrative_extraction_prepare_commit(&db, supplied)
+    });
+    let mut changed = plan.clone();
+    changed.surface = None;
+    reject(&db, "NEX_COMMIT_IDEMPOTENCY_CONFLICT", || {
+        nx::narrative_extraction_prepare_commit(&db, changed)
+    });
+    plan.request_id = "again".into();
+    reject(&db, "NEX_PROPOSAL_ALREADY_APPLIED", || {
+        nx::narrative_extraction_prepare_commit(&db, plan)
+    });
+    db.with_conn(|conn| {
+        for table in [
+            "foreshadows",
+            "foreshadow_setups",
+            "foreshadow_payoffs",
+            "narrative_proposal_applications",
+            "narrative_apply_commits",
+        ] {
+            let count: i64 =
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 1, "{table}");
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn native_foreshadow_refuses_operations_bindings_and_duplicates() {
+    let (db, mut plan) = apply_fixture(set(FORESHADOW), "native", true, Some(true));
+    let code = "NEX_D4_FORESHADOW_NATIVE_PLAN_REQUIRED";
+    reject(&db, code, || {
+        nx::narrative_extraction_prepare_commit(&db, plan.clone())
+    });
+    plan.operations.clear();
+    plan.entity_bindings =
+        serde_json::from_value(json!([{"narrativeEntityId":"a","codexEntryId":"b"}])).unwrap();
+    reject(&db, code, || {
+        nx::narrative_extraction_prepare_commit(&db, plan.clone())
+    });
+    plan.entity_bindings.clear();
+    plan.applications.push(plan.applications[0].clone());
+    reject(&db, "NEX_COMMIT_APPLICATIONS_MISMATCH", || {
+        nx::narrative_extraction_prepare_commit(&db, plan)
+    });
+}
+
+#[test]
+fn native_foreshadow_requires_human_approval_of_current_revision() {
+    for human in [None, Some(false)] {
+        let (db, plan) = native_plan(set(FORESHADOW), human);
+        reject(&db, "NEX_PROPOSAL_NOT_APPROVED", || {
+            nx::narrative_extraction_prepare_commit(&db, plan)
+        });
+    }
+    let (db, plan) = native_plan(set(FORESHADOW), Some(true));
+    let revision = json!({"revisionId":plan.applications[0].revision_id});
+    let (body, envelope) = stored(&db, &revision);
+    let saved = json!({"revisionId":revision["revisionId"],
+        "reconciliationEnvelopeDigest":grimodex_core::canonical_json_digest(&envelope).unwrap()});
+    nx::narrative_extraction_append_revision(&db, edit(&saved, body)).unwrap();
+    reject(&db, "NEX_PROPOSAL_REVISION_MISMATCH", || {
+        nx::narrative_extraction_prepare_commit(&db, plan)
+    });
+}
+
+#[test]
+fn native_foreshadow_requires_unblocked_create_new() {
+    for (binding, blocked) in [
+        (json!({"kind":"create-new"}), true),
+        (json!({"kind":"bind-existing","foreshadowRef":"FS1"}), false),
+    ] {
+        let mut input = set(FORESHADOW);
+        input.proposals[0].payload_json["thread"]["binding"] = binding;
+        input.proposals[0].payload_json["blocked"] = json!(blocked);
+        let (db, plan) = native_plan(input, Some(true));
+        reject(
+            &db,
+            "NEX_PROPOSAL_PAYLOAD_MISMATCH: only unblocked create-new",
+            || nx::narrative_extraction_prepare_commit(&db, plan),
+        );
+    }
+}
+
+#[test]
+fn native_foreshadow_rechecks_revision_content_on_apply() {
+    let (db, plan) = native_plan(set(FORESHADOW), Some(true));
+    let request = prepare_native(&db, &plan);
+    sql(&db, "UPDATE narrative_proposal_revisions SET payload_json=json_set(payload_json,'$.thread.title','別')");
+    reject(&db, "NEX_PROPOSAL_PAYLOAD_MISMATCH", || {
+        nx::narrative_extraction_apply_commit(&db, request)
+    });
+}
+
 #[test]
 fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create() {
     let db = database(FORESHADOW);
@@ -1347,7 +1593,8 @@ fn approved_unlinked_d4_candidate_prepares_and_applies_derived_foreshadow_create
         evidence["fromPos"] = json!(0);
         evidence["toPos"] = json!(13);
     }
-    let saved = save(&db, input).unwrap();
+    let saved = save(&db, legacy_apply_input(input)).unwrap();
+    assert!(stored(&db, &saved).1.get(MARK).is_none());
     decide(&db, &saved, false, "approved").unwrap();
     let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
     set_narrative_runtime_policy(
@@ -1548,7 +1795,7 @@ fn d4_apply_rejects_unknown_node_in_apply_with_payload_mismatch_code() {
         evidence["fromPos"] = json!(0);
         evidence["toPos"] = json!(13);
     }
-    let saved = save(&db, input).unwrap();
+    let saved = save(&db, legacy_apply_input(input)).unwrap();
     decide(&db, &saved, true, "approved").unwrap();
     let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
     set_narrative_runtime_policy(
@@ -1879,7 +2126,7 @@ fn d4_apply_allows_hidden_or_deleted_unquoted_scenes() {
             .retain(|row| row["sourceKey"] == "project:scene:a");
         env(&mut input)["evidenceSet"][0]["fromPos"] = json!(0);
         env(&mut input)["evidenceSet"][0]["toPos"] = json!(13);
-        let saved = save(&db, input).unwrap();
+        let saved = save(&db, legacy_apply_input(input)).unwrap();
         decide(&db, &saved, true, "approved").unwrap();
         let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
         set_narrative_runtime_policy(
@@ -2010,7 +2257,7 @@ fn d4_apply_rejects_same_proposal_and_author_overlaps_before_writing() {
         .retain(|row| row["sourceKey"] == "project:scene:a");
     env(&mut input)["evidenceSet"][0]["fromPos"] = json!(0);
     env(&mut input)["evidenceSet"][0]["toPos"] = json!(13);
-    let saved = save(&db, input).unwrap();
+    let saved = save(&db, legacy_apply_input(input)).unwrap();
     decide(&db, &saved, true, "approved").unwrap();
     let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
     set_narrative_runtime_policy(
@@ -2156,7 +2403,7 @@ fn d4_apply_ignores_unquoted_scene_body_edits_but_keeps_cited_scene_fresh() {
         .retain(|row| row["sourceKey"] == "project:scene:a");
     env(&mut input)["evidenceSet"][0]["fromPos"] = json!(0);
     env(&mut input)["evidenceSet"][0]["toPos"] = json!(13);
-    let saved = save(&db, input).unwrap();
+    let saved = save(&db, legacy_apply_input(input)).unwrap();
     sql(&db, CHANGE_BODY_B);
     decide(&db, &saved, true, "approved").unwrap();
     let policy = load_narrative_runtime_policy_from_db(&db).unwrap();
@@ -2242,7 +2489,7 @@ fn d4_apply_ignores_unquoted_scene_body_edits_but_keeps_cited_scene_fresh() {
         .retain(|row| row["sourceKey"] == "project:scene:a");
     env(&mut input)["evidenceSet"][0]["fromPos"] = json!(0);
     env(&mut input)["evidenceSet"][0]["toPos"] = json!(13);
-    let saved = save(&db, input).unwrap();
+    let saved = save(&db, legacy_apply_input(input)).unwrap();
     decide(&db, &saved, true, "approved").unwrap();
     let proposal_id = "prop";
     let revision_id = saved["revisionId"].as_str().unwrap().to_owned();

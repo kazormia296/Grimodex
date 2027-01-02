@@ -5760,6 +5760,7 @@ fn insert_proposal_seed(
             conn,
             project_id,
             envelope,
+            Some(&seed.kind),
             validated_envelope.as_mut(),
             validation_owner,
         )?;
@@ -6339,6 +6340,7 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
             conn,
             &payload.project_id,
             envelope,
+            None,
             validated_envelope.as_mut(),
             validation_owner,
         )?;

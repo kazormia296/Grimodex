@@ -31,6 +31,8 @@ use super::{
 
 const SURFACE: &str = "d4.review";
 const DIGESTS: &str = "citedSceneDigests";
+const OPERATION_KIND: &str = "foreshadowOperationKind";
+const FORESHADOW_CREATE: &str = "foreshadow.aggregate.create@1";
 const PLOT_SET: &str = "d4.plot-thread.review@1";
 const FORESHADOW_SET: &str = "d4.foreshadow.review@1";
 const PLOT: &str = "plot.thread.review";
@@ -193,6 +195,12 @@ pub(super) fn check_revision(
             let current: Value =
                 serde_json::from_str(current_envelope_json.ok_or_else(|| anyhow!(READ))?)
                     .map_err(|_| anyhow!(READ))?;
+            // 印のない既存の版を差し替えで Native 経路に切り替えない。
+            ensure!(
+                next.get(OPERATION_KIND).is_none()
+                    || next[OPERATION_KIND] == current[OPERATION_KIND],
+                ENVELOPE
+            );
             ensure!(
                 next["readSet"] == current["readSet"]
                     && next["readSetDigest"] == current["readSetDigest"],
@@ -240,6 +248,14 @@ fn text<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow!(ENVELOPE))
 }
 
+pub(super) fn foreshadow_create_marked(kind: &str, envelope: &Value) -> Result<bool> {
+    let Some(mark) = envelope.get(OPERATION_KIND) else {
+        return Ok(false);
+    };
+    ensure!(kind == FORESHADOW && mark == FORESHADOW_CREATE, ENVELOPE);
+    Ok(true)
+}
+
 fn check_review(
     conn: &Connection,
     run: &str,
@@ -264,6 +280,9 @@ fn check_review(
     ];
     if e.get(DIGESTS).is_some() {
         fields.push(DIGESTS);
+    }
+    if foreshadow_create_marked(kind, e)? {
+        fields.push(OPERATION_KIND);
     }
     closed(e, &fields)?;
     ensure!(
@@ -495,6 +514,7 @@ pub(super) fn seal_cited_scenes(
     conn: &Connection,
     project: &str,
     e: &Value,
+    seed_kind: Option<&str>,
     validated: Option<&mut ValidatedReconciliationEnvelope>,
     control: &mut dyn GraphWorkControl,
 ) -> Result<()> {
@@ -522,6 +542,9 @@ pub(super) fn seal_cited_scenes(
     } else {
         let mut sealed = e.clone();
         sealed[DIGESTS] = digests;
+        if seed_kind == Some(FORESHADOW) {
+            sealed[OPERATION_KIND] = Value::from(FORESHADOW_CREATE);
+        }
         validated.canonical_json = grimodex_core::canonical_json_string(&sealed)?;
         validated.digest = grimodex_core::canonical_json_digest(&sealed)?;
     }
@@ -743,6 +766,8 @@ pub(super) fn check_approval(
     let body = body.ok_or_else(|| anyhow!(PAYLOAD))?;
     let envelope = raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
     check_keys(true, &set, &kind, envelope.as_ref())?;
+    let envelope = envelope.as_ref().ok_or_else(|| anyhow!(ENVELOPE))?;
+    foreshadow_create_marked(&kind, envelope)?;
     if kind == FORESHADOW {
         ensure!(
             body["links"].as_array().is_some_and(Vec::is_empty),
@@ -750,7 +775,6 @@ pub(super) fn check_approval(
         );
     }
     if !revised {
-        let envelope = envelope.as_ref().ok_or_else(|| anyhow!(ENVELOPE))?;
         ensure!(
             digest == Some(grimodex_core::canonical_json_digest(envelope)?),
             ENVELOPE
