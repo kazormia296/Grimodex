@@ -25,6 +25,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { registerCleanup } from "./cleanup.mjs";
+import { assertNoFakeAiEnv } from "./launcher-common.mjs";
 import { safeErrorSummary } from "./lib.mjs";
 import {
   assertRealBusEnv,
@@ -37,6 +38,7 @@ const ROOT = path.resolve(import.meta.dirname, "../../..");
 
 /** 隔離した launcher の env を組む（純関数）。本物の bus・Wayland の変数は外し、TMPDIR を出力 dir の下にする。 */
 export function buildIsolatedLauncherEnv(env, output) {
+  assertNoFakeAiEnv(env);
   const out = { ...env };
   for (const name of [
     "WAYLAND_DISPLAY",
@@ -86,6 +88,7 @@ export function parseLaunchArgs(args) {
 
 async function main() {
   const { output, passthrough } = parseLaunchArgs(process.argv.slice(2));
+  const env = buildIsolatedLauncherEnv(process.env, output);
   // 本物の bus が無ければ、何も起動せずに止まる。
   const realEnv = assertRealBusEnv(pickRealEnv(process.env));
   mkdirSync(path.join(path.resolve(output), "tmp"), {
@@ -98,7 +101,7 @@ async function main() {
     const [command, argv] = buildLauncherCommand({ output, passthrough, fifo });
     const child = spawn(command, argv, {
       cwd: ROOT,
-      env: buildIsolatedLauncherEnv(process.env, output),
+      env,
       stdio: "inherit",
     });
     let done = false;

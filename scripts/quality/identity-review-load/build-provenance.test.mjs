@@ -652,6 +652,7 @@ test("F4(f)：記録の exemptedInputs は例外の path 1 件の clean だけ�
 test("guard の file（renderer・起動 script など）が記録の後に変わった・増減したら止まる（F3a の m5）", async () => {
   assert.ok(GUARD_FILES.some((f) => f.endsWith("renderer.ts")));
   assert.ok(GUARD_FILES.some((f) => f.endsWith("electron-observer-b.mjs")));
+  assert.ok(GUARD_FILES.some((f) => f.endsWith("mastra-observation.mjs")));
   assert.ok(GUARD_FILES.some((f) => f.endsWith("plain-text-keystore.mjs")));
   assert.ok(
     GUARD_FILES.some((f) => f.endsWith("nir1-retrieval/electron-observer.mjs")),
@@ -898,6 +899,7 @@ test("runCell：cell の後にも出所を照合し、変わっていれば reco
       realCellStatus(
         {
           ipc: { commandNames: [], commandCounts: {} },
+          mastraRoundTrips: 0,
           egress,
           buildProvenance: cell.buildProvenance,
         },
@@ -1154,6 +1156,63 @@ function fakeElectron({
   };
 }
 
+test("本測定は鍵の前に起動を照合し、IPC が二件でも観測した一往復だけを記録する", async () => {
+  await withRoot(async (root) => {
+    for (const fault of [null, "env", "observer", "directory", "packaged"]) {
+      const { cell, events } = await runFakeCell(root, {
+        cellId: "B-test",
+        provenance: () => PROV_A,
+        runOptions: { plainTextKeyStore: true },
+        launch: async ({ env }) => ({
+          ...fakeElectron(),
+          async evaluate(fn, names) {
+            const source = String(fn);
+            if (source.includes("Object.keys(process.env)")) {
+              const seam = Object.fromEntries(names.map((n) => [n, env[n]]));
+              if (fault === "env") seam.CI = "false";
+              return { names: Object.keys(env), seam };
+            }
+            if (source.includes("app.isPackaged"))
+              return {
+                isPackaged: fault === "packaged",
+                homeDir: root,
+                appDataDir: root,
+                userDataDir:
+                  fault === "directory" ? root : env.GRIMODEX_USER_DATA_DIR,
+                roundTrips: fault === "observer" ? undefined : 0,
+              };
+            if (source.includes("idlMastraRoundTrips")) return 1;
+            if (source.includes("idlDispatchBlock")) return false;
+            if (source.includes("nir1IpcTrace"))
+              return [
+                { command: "send_chat_message", completed: true, ok: true },
+                { command: "send_chat_message", completed: true, ok: true },
+              ];
+            return "0.0.0";
+          },
+        }),
+      });
+      assert.equal(events.includes("body"), !fault, fault);
+      assert.equal(cell.status, fault ? "failed" : "completed", fault);
+      assert.equal(cell.mastraRoundTrips, fault ? undefined : 1);
+      if (!fault) {
+        assert.equal(cell.ipc.commandCounts.send_chat_message, 2);
+        const egress = {
+          policyApplied: true,
+          sampleCount: 1,
+          socketCountMax: 1,
+          tcpSocketCountMax: 1,
+        };
+        assert.equal(
+          realCellStatus({ ...cell, egress }, { requestsSent: 2 }),
+          "mastra-count-mismatch",
+        );
+      }
+      assert.ok(!JSON.stringify(cell).includes("GRIMODEX_MASTRA"));
+    }
+  });
+});
+
 test("F5 M1c：main の process.env に key を出しうる env（debug 系・NODE_OPTIONS）があれば、body（key を使う処理）に進まず cell を止める", async () => {
   await withRoot(async (root) => {
     for (const mainEnv of [
@@ -1278,7 +1337,7 @@ test("runCell：失敗した cell に、落ちた段の印（failedPhase）を�
 test("runCell：乾いた実行（blockDispatch）の、本体の後の処理の失敗に限り、メッセージの先頭を ASCII の識別子の形に落として残す（key のある cell・他の段・他の cell には付けない）", async () => {
   await withRoot(async (root) => {
     // post-body の最初の処理（main への evaluate）が、非 ASCII を含むメッセージで落ちる fake。
-    const failingElectron = ({ failIpc = true } = {}) => ({
+    const failingElectron = ({ failIpc = true, env } = {}) => ({
       process: () => ({ pid: 0 }),
       evaluate: async (fn) => {
         const text = String(fn);
@@ -1288,7 +1347,7 @@ test("runCell：乾いた実行（blockDispatch）の、本体の後の処理の
             "electronApplication.evaluate: Target closed \u7269\u8a9e with /tmp/x and 'quotes'",
           );
         if (text.includes("Object.keys(process.env)"))
-          return { names: [], rustLog: "", nodeOptions: "" };
+          return { names: [], rustLog: "", nodeOptions: "", seam: env };
         if (text.includes("process.versions.electron")) return "0.0.0";
         return [];
       },
@@ -1311,7 +1370,7 @@ test("runCell：乾いた実行（blockDispatch）の、本体の後の処理の
     });
     const dry = await runFakeCell(root, {
       provenance: () => PROV_A,
-      launch: async () => failingElectron(),
+      launch: async ({ env }) => failingElectron({ env }),
       runOptions: { blockDispatch: true },
     });
     assert.equal(dry.cell.status, "failed");
@@ -1343,7 +1402,7 @@ test("runCell：乾いた実行（blockDispatch）の、本体の後の処理の
     // 乾いた実行でも、本体（body）の中の失敗には付けない（製品の例外に、原稿の文字列が入りうる）。
     const inBody = await runFakeCell(root, {
       provenance: () => PROV_A,
-      launch: async () => failingElectron({ failIpc: false }),
+      launch: async ({ env }) => failingElectron({ failIpc: false, env }),
       body: async () => {
         throw new Error("product said \u7269\u8a9e");
       },
