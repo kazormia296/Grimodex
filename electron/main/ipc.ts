@@ -2391,9 +2391,9 @@ export function registerIpcRouter(
     secrets,
     profileEgress,
   });
-  // Mastra agent turn (MP-3b, gate L, DR-MP3-17): Main's gate is open only for
-  // the journey seam; it reads the same launch facts, once, as the seam above
-  // and has no Native entry to open.
+  // Mastra agent turn (MP-3b, gate L, DR-MP3-17): Main's gate follows the product
+  // setting or the journey seam; the seam reads the same launch facts, once, as
+  // the seam above. There is no Native entry to open.
   const mastraAgentTurn = createMastraAgentTurnRoute({
     // The owner's own flag when there is one (index.ts reads the seam once and
     // the owner, the loader and this route share that answer).
