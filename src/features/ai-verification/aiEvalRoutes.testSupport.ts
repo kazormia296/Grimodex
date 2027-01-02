@@ -94,7 +94,7 @@ export const AI_EVAL_ROUTES: readonly AiEvalRoute[] = [
       "inline_ai_stream:continue": matched,
       "inline_ai_stream:rewrite": matched,
     },
-    note: "伏線の章監査・過去の仕込み提案：題名は空で照合。会話の要約は選別済みの入力で照合（自動選別では assistant のみ）。インラインの続き・書き換えは製品のみ stream で送る。",
+    note: "伏線の章監査・過去の仕込み提案：題名は空で照合。会話の要約は選別済みの入力で照合（自動選別では assistant のみ）。インラインの続き・書き換えは製品のみ stream で送る。\n会話の題と要約はモデルの能力情報がない状態で照合。提供元から推論対応の情報があると製品は推論指定（low）を送りうる。要約の送信条件の根拠は自動要約の試験。",
   },
   {
     sourceRef: "src/features/codex/candidateJudgment.live.test.ts",

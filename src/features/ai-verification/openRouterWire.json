@@ -52,6 +52,27 @@
     "models": ["openai/gpt-6-luna"],
     "messages": [{ "role": "user", "content": "質問" }],
     "reasoningEnabled": true,
+    "reasoningEffort": "minimal",
+    "wire": { "max_tokens": 32000, "reasoning": { "effort": "minimal" } }
+  },
+  {
+    "models": ["openai/gpt-6-luna"],
+    "messages": [{ "role": "user", "content": "質問" }],
+    "reasoningEnabled": true,
+    "reasoningEffort": "medium",
+    "wire": { "max_tokens": 32000, "reasoning": { "effort": "medium" } }
+  },
+  {
+    "models": ["openai/gpt-6-luna"],
+    "messages": [{ "role": "user", "content": "質問" }],
+    "reasoningEnabled": true,
+    "reasoningEffort": "high",
+    "wire": { "max_tokens": 32000, "reasoning": { "effort": "high" } }
+  },
+  {
+    "models": ["openai/gpt-6-luna"],
+    "messages": [{ "role": "user", "content": "質問" }],
+    "reasoningEnabled": true,
     "reasoningEffort": "max",
     "wire": { "max_tokens": 32000, "reasoning": { "effort": "xhigh" } }
   }

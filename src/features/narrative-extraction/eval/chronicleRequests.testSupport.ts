@@ -47,33 +47,52 @@ async function observationInput() {
   });
 }
 
-// 合成に渡す観測はモデルの返答に依存するので、同じ窓から一件だけ固定する。
+async function productionInput() {
+  const { cases } = await loadProductionCases();
+  return prepareProductionChronicleEvalCase(cases[0]!, {
+    evidenceMode: evidenceModeFromEnv(),
+  });
+}
+
+// 観測の返答は実際の窓の引用 ID に結び、製品と live の両方でパーサを通す。
+export async function productionObservationReply(
+  input?: Awaited<ReturnType<typeof productionInput>>,
+) {
+  const prepared = input ?? (await productionInput());
+  const alias = prepared.evidenceSpanCatalogBinding?.aliases[0]?.alias;
+  if (!alias) throw new Error("年表の観測に必要な引用 ID がありません");
+  return JSON.stringify({
+    observations: [
+      {
+        localId: "obs",
+        evidenceRefs: [alias],
+        assertion: { attribution: "narrator", narrativeFrame: "story-world" },
+        payload: {
+          predicate: prepared.windows[0]!.text,
+          actuality: "actual",
+          participants: [],
+          temporalExpressions: [],
+          durationKind: "instant",
+        },
+      },
+    ],
+  });
+}
+
 async function productionStage(
   synthesis: boolean,
   send?: ObservationExtractionSend,
 ) {
-  const { cases } = await loadProductionCases();
-  const prepared = await prepareProductionChronicleEvalCase(cases[0]!, {
-    evidenceMode: evidenceModeFromEnv(),
-  });
+  const prepared = await productionInput();
   return runProductionChroniclePipeline(prepared, {
     observeWithAi: async (input) => {
       if (!synthesis) return runObservationExtractionTask({ ...input, send });
-      const window = input.windows[0]!;
-      return [
-        {
-          localId: "obs",
-          evidence: [{ sourceRef: window.sourceRef, quote: window.text }],
-          assertion: { attribution: "narrator", narrativeFrame: "story-world" },
-          payload: {
-            predicate: window.text,
-            actuality: "actual",
-            participants: [],
-            temporalExpressions: [],
-            durationKind: "instant",
-          },
-        },
-      ];
+      return runObservationExtractionTask({
+        ...input,
+        send: async () => ({
+          text: await productionObservationReply(prepared),
+        }),
+      });
     },
     synthesizeWithAi: (input) => runEventSynthesisTask({ ...input, send }),
   });

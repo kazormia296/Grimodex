@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
+import { isDeepStrictEqual } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { captureLive, cardTitles, liveFiles } from "./captureLive.testSupport";
 import { invoke } from "@/lib/tauri";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -33,6 +35,9 @@ import type { RequestCase } from "./requestCase.testSupport";
 import {
   singleShotRequests,
   inlineCodex,
+  streamingProbe,
+  vsJudge,
+  vsThemes,
 } from "./singleShotRequests.testSupport";
 import {
   automaticSummary,
@@ -235,26 +240,29 @@ async function productRequest(
   };
 }
 
+// live は user も含むが、自動選別は assistant のみ。送信条件の根拠はこの実際の呼び手。
+const automatic = {
+  surface: "自動要約",
+  product: () =>
+    automaticSummary(
+      () =>
+        !vi
+          .mocked(invoke)
+          .mock.calls.some(([command]) => command === "send_chat_message"),
+    ),
+  live: automaticSummaryArgs,
+};
+
 it("自動要約で選別された返答も、製品の呼び手から本文・予算・推論を照合する", async () => {
   vi.stubGlobal("fetch", async () => Response.error());
-  const wire = await productRequest({
-    surface: "summarization",
-    product: () =>
-      automaticSummary(
-        () =>
-          !vi
-            .mocked(invoke)
-            .mock.calls.some(([command]) => command === "send_chat_message"),
-      ),
-  });
-  checkBody(wire, await liveRequest(automaticSummaryArgs));
+  checkBody(await productRequest(automatic), await liveRequest(automatic.live));
 });
 
 // 静的な能力表に Luna の推論指定はない。提供元が対応を返した場合も同じ入力で確かめる。
-it.each(chatRequests)(
+it.each([...chatRequests, automatic])(
   "推論対応の $surface は製品の effort を送る",
   async (test) => {
-    vi.stubGlobal("fetch", vi.fn());
+    vi.stubGlobal("fetch", async () => Response.error());
     registerDynamicModelCaps("openrouter", [
       {
         id: DEFAULT_LIVE_MODEL,
@@ -309,6 +317,44 @@ async function liveRequest(live: RequestCase["live"]) {
   expect(bodies).toHaveLength(1);
   return bodies[0];
 }
+
+it.each(Object.keys(liveFiles) as (keyof typeof liveFiles)[])(
+  "%s の実送信は照合済みか対象外の依頼と過不足なく一対一で一致する",
+  async (file) => {
+    const expected = requests.filter((request) => request.file === file);
+    const bodies: Args[] = [];
+    for (const request of expected)
+      bodies.push(await liveRequest(request.live));
+    if (file === "singleShot.live.test.ts") {
+      const matches = AI_EVAL_ROUTES.find((row) =>
+        row.sourceRef.endsWith(`/${file}`),
+      )!.requestMatch!;
+      expect(matches.chat_stream_non_agent).toMatchObject({
+        status: "照合の対象外",
+      });
+      bodies.push(await liveRequest(async () => [...streamingProbe]));
+      expect(matches["map_branch:vs-judge"]).toMatchObject({
+        status: "照合の対象外",
+      });
+      const cards = cardTitles.map((title) => `${title} `);
+      for (const theme of vsThemes) {
+        bodies.push(
+          await liveRequest(async () => [...vsJudge(theme, cards, cards)]),
+        );
+      }
+    }
+    const actual = await captureLive(file);
+    expect(actual).toHaveLength(bodies.length);
+    for (const [index, body] of actual.entries()) {
+      const matches = bodies.filter((candidate) =>
+        isDeepStrictEqual(candidate, body),
+      );
+      expect(matches, `送信 ${index + 1}`).toHaveLength(1);
+      bodies.splice(bodies.indexOf(matches[0]), 1);
+    }
+    expect(bodies).toHaveLength(0);
+  },
+);
 
 it.each(requests)(
   "$file / $surface の製品 IPC と直接送信を照合する",

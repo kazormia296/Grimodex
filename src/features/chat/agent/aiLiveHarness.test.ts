@@ -5,6 +5,7 @@ import {
   openRouterReasoning,
   runLiveSingleShot,
   DEFAULT_LIVE_MAX_TOKENS,
+  OPENROUTER_REASONING_EFFORTS,
   liveRequestConditions,
 } from "./aiLiveHarness";
 
@@ -80,12 +81,21 @@ describe("runLiveSingleShot — 空応答ガード", () => {
 });
 
 describe("createOpenRouterSendToLLM — 既定 max_tokens", () => {
+  it("明示できる推論指定をすべて Rust との共通 fixture で照合する", () => {
+    const efforts = wireCases
+      .filter((row) => row.reasoningEnabled)
+      .map((row) => row.reasoningEffort);
+    expect(efforts).toEqual(
+      expect.arrayContaining([...OPENROUTER_REASONING_EFFORTS]),
+    );
+  });
+
   it.each(
     wireCases.flatMap(({ models, ...row }) =>
       models.map((model) => ({ model, ...row })),
     ),
   )(
-    "単発は Rust が捕捉した body と一致する: $model / $wire",
+    "単発は Rust が捕捉した body と一致する: $model / $reasoningEffort / $wire",
     async ({
       model,
       messages,
