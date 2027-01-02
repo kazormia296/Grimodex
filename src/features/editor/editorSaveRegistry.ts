@@ -470,12 +470,14 @@ export function discardAllRegisteredEditorDrafts(): void {
  * Explicitly discard every mounted draft for one canonical document. External
  * reload uses this only after the user selected the disk version, so clearing
  * all split/linear instances of that exact file is intentional while unrelated
- * documents remain untouched. A draft retained from a closed editor is kept:
- * the next open of this document offers it.
+ * documents remain untouched. A draft retained from a closed editor is kept
+ * when the next open of this document can offer it, which needs its base. A
+ * draft without one comes from a screen that closed while it was reloading.
+ * Returns the editor instances whose drafts are kept.
  */
 export function discardRegisteredDocumentDrafts(
   reference: DocumentReference,
-): void {
+): ReadonlySet<string> {
   const { encoded } = referenceIdentity(reference);
   const bucket = discardHandlers.get(encoded);
   if (bucket) {
@@ -483,6 +485,14 @@ export function discardRegisteredDocumentDrafts(
       registered.handler();
     }
   }
+  const kept = new Set<string>();
+  const prefix = `${encoded}\u0000`;
+  for (const [key, draft] of [...retainedRecoveryDrafts]) {
+    if (!key.startsWith(prefix)) continue;
+    if (draft.base) kept.add(draft.instanceId);
+    else retainedRecoveryDrafts.delete(key);
+  }
+  return kept;
 }
 
 export function _resetRetainedEditorRecoveryDraftsForTests(): void {

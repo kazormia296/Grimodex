@@ -465,10 +465,12 @@ export function discardAllAutoSaves(): void {
 
 /**
  * 「ファイルから再読み込み」を選んだ時に、この文書の開いている画面の保存をやめる。
- * 閉じた画面に残る下書きは、次に開いた時に選ばれるまで、保存しない状態で持つ。
+ * 閉じた画面のうち `keptOwners` の下書きは、次に開いた時に選ばれるまで、保存しない
+ * 状態で持つ。
  */
 export function discardOpenAutoSavesForDocument(
   documentKey: DocumentKey,
+  keptOwners: ReadonlySet<string>,
 ): void {
   const target = encodeDocumentKey(documentKey);
   const instances = new Set([
@@ -477,8 +479,13 @@ export function discardOpenAutoSavesForDocument(
   ]);
   for (const autoSave of instances) {
     if (!autoSaveTargetsDocument(autoSave, target)) continue;
-    if (retiringAutoSaves.has(autoSave)) autoSave.pause();
-    else autoSave.cancel();
+    const owner = autoSaveDetachedOwners.get(autoSave)?.();
+    if (retiringAutoSaves.has(autoSave) && owner && keptOwners.has(owner)) {
+      autoSave.pause();
+      continue;
+    }
+    autoSave.cancel();
+    finalizeRetiringAutoSave(autoSave);
   }
 }
 

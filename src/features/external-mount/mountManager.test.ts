@@ -2423,10 +2423,12 @@ describe("reload conflict queue", () => {
         .enqueueConflict(conflictFor("external\n"));
       useEditorSessionStore.getState().setDocumentDirty(key, true);
       registerDiscardHandler(key, live, clearDirty);
-      retainEditorRecoveryDraft(key, closed, {
-        plainText: "draft",
-        prosemirror: markdownToPmJson("draft"),
-      });
+      retainEditorRecoveryDraft(
+        key,
+        closed,
+        { plainText: "draft", prosemirror: markdownToPmJson("draft") },
+        { scope: "workspace", version: 1 },
+      );
       const hook = renderHook(() =>
         useAutoSave(async () => clearDirty(), 2000, { documentKey: () => key }),
       );

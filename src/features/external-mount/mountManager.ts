@@ -2987,6 +2987,12 @@ async function findNodeByUri(
 /** @internal Exported for unit tests. */
 export { applyExternalContent, confirmedAbsent };
 
+/** 開いている画面の入力を捨てる。閉じた画面の下書きは、次に開いた時に選べるように持つ。 */
+function discardOpenEdits(documentKey: DocumentKey): void {
+  const kept = discardRegisteredDocumentDrafts(documentKey);
+  discardOpenAutoSavesForDocument(documentKey, kept);
+}
+
 export async function resolveReloadConflict(
   choice: "keep-local" | "reload",
 ): Promise<void> {
@@ -3087,15 +3093,13 @@ export async function resolveReloadConflict(
           );
         } catch (error) {
           if (databaseReplaced) {
-            discardOpenAutoSavesForDocument(documentKey);
-            discardRegisteredDocumentDrafts(documentKey);
+            discardOpenEdits(documentKey);
           } else if (pendingContent !== undefined) {
             scheduleWriteBack(sceneId, uri, pendingContent);
           }
           throw error;
         }
-        discardOpenAutoSavesForDocument(documentKey);
-        discardRegisteredDocumentDrafts(documentKey);
+        discardOpenEdits(documentKey);
       },
       { didMutate: () => false },
     );

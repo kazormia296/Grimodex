@@ -101,6 +101,10 @@ let release: () => void;
 let failDraft: boolean;
 let file: string;
 let fileWrites: string[];
+/** 立てると、ファイルの本文を場面に入れた後の、場面の読みを `finishRead` まで止める。 */
+let holdRead: boolean;
+let reading: Promise<void> | undefined;
+let finishRead: () => void;
 function delaySave() {
   gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -136,6 +140,8 @@ beforeEach(async () => {
   failDraft = false;
   file = original;
   fileWrites = [];
+  holdRead = false;
+  reading = undefined;
   for (const table of [
     changeEvents,
     codexEntries,
@@ -218,6 +224,7 @@ beforeEach(async () => {
         } = {},
       ) => {
         if (command === "db_execute") {
+          if (reading && args.sql!.includes("tree_nodes")) await reading;
           try {
             const [result] = db.exec(args.sql!, args.params ?? []);
             const rows = result?.values ?? [];
@@ -337,11 +344,16 @@ beforeEach(async () => {
         const replaced = (
           args.payload?.patch as { content?: string } | undefined
         )?.content;
-        if (command === "tree_node_patch" && replaced)
+        if (command === "tree_node_patch" && replaced) {
           db.run(
             "UPDATE tree_nodes SET content = ?, version = version + 1 WHERE id = ?",
             [replaced, sceneId],
           );
+          if (holdRead)
+            reading = new Promise<void>((resolve) => {
+              finishRead = resolve;
+            });
+        }
         if (command === "tree_node_patch")
           return success({
             ...scene,
@@ -853,8 +865,8 @@ it("external scene asks before replacing a file changed outside", async () => {
   expect(fileWrites).toEqual([]);
 });
 
-it("choosing the file version keeps the closed draft and offers it on each open", async () => {
-  await leaveExternalDraft("failure");
+/** ファイルがほかで変わり、「ファイルから再読み込み」を選ぶ。 */
+function reloadChangedFile() {
   file = "changed outside";
   useExternalRootStore.getState().enqueueConflict({
     sceneId,
@@ -863,7 +875,49 @@ it("choosing the file version keeps the closed draft and offers it on each open"
     incomingContent: file,
     incomingMtime: "mtime",
   });
-  await act(() => resolveReloadConflict("reload"));
+  return resolveReloadConflict("reload");
+}
+
+it("choosing the file version replaces the open edit and keeps the closed draft", async () => {
+  await leaveExternalDraft("failure");
+  await reopen("frame");
+  await choice();
+  await click(screen.getByRole("button", { name: openSavedLabel }));
+  await until(() => wide("tree")?.isEditable, "saved body is editable");
+  await input(wide("tree")!, "open edit");
+  await act(reloadChangedFile);
+  fileWrites = [];
+  const persisted = stored(sceneId);
+  expect(persisted.text).toBe("changed outside");
+  await expectDraftKept(persisted);
+  await leave("frame");
+  await reopen("frame");
+  await choice();
+});
+
+it("choosing the file version keeps no draft of an open edit whose screen closes while reloading", async () => {
+  linkScene(sourceUri);
+  rememberDiskContent(sceneId, sourceUri, file);
+  const editor = await setup("frame", "tree");
+  failDraft = true;
+  await input(editor, draft);
+  holdRead = true;
+  const reloading = reloadChangedFile();
+  await until(() => reading !== undefined, "file body stored");
+  await until(() => wide("tree")?.getText() !== draft, "screen is reloading");
+  await leave("frame");
+  await act(async () => {
+    finishRead();
+    await reloading;
+  });
+  expect(recovery()).toEqual([]);
+  await expect(flushAllAutoSaves()).resolves.toBeUndefined();
+  expect(stored(sceneId).text).toBe("changed outside");
+});
+
+it("choosing the file version keeps the closed draft and offers it on each open", async () => {
+  await leaveExternalDraft("failure");
+  await act(reloadChangedFile);
   const persisted = stored(sceneId);
   expect(persisted.text).toBe("changed outside");
   expect(useExternalRootStore.getState().conflicts).toEqual([]);
