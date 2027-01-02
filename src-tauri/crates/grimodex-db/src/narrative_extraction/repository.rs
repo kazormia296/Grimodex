@@ -5078,12 +5078,7 @@ pub fn get_run_review_bundle(
             let mut stored_rows = proposal_stmt.query(params![proposal_set_id])?;
             while let Some(row) = stored_rows.next()? {
                 if d4_run {
-                    let code = d4_revision_unreadable_code(
-                        row.get("revision_found")?,
-                        row.get_ref("payload_json")?,
-                        row.get_ref("reconciliation_envelope_json")?,
-                    );
-                    if let Some(code) = code {
+                    if let Some(code) = d4_revision_unreadable_code(row)? {
                         // A row whose id cannot be read cannot be named. It
                         // stays uncounted and fails the count check below.
                         if let Ok(id) = row.get::<_, String>("id") {
@@ -5259,27 +5254,35 @@ fn stored_json(value: ValueRef<'_>) -> Option<Value> {
 /// Why the current revision of a D4 proposal cannot be read, or `None` when it
 /// can. The codes are fixed and carry no stored content. The review bundle and
 /// the discard writer both judge with this one function.
-fn d4_revision_unreadable_code(
-    revision_found: bool,
-    body: ValueRef<'_>,
-    envelope: ValueRef<'_>,
-) -> Option<&'static str> {
+fn d4_revision_unreadable_code(row: &Row<'_>) -> rusqlite::Result<Option<&'static str>> {
     const MISSING: &str = "NEX_D4_UNREADABLE_ENVELOPE_MISSING";
     const BROKEN: &str = "NEX_D4_UNREADABLE_ENVELOPE_BROKEN";
-    if !revision_found {
-        return Some("NEX_D4_UNREADABLE_REVISION");
+    if !row.get::<_, bool>("revision_found")? {
+        return Ok(Some("NEX_D4_UNREADABLE_REVISION"));
     }
-    if super::d4_save_check::readable_body(body).is_none() {
-        return Some("NEX_D4_UNREADABLE_PAYLOAD");
+    if super::d4_save_check::readable_body(row.get_ref("payload_json")?).is_none() {
+        return Ok(Some("NEX_D4_UNREADABLE_PAYLOAD"));
     }
-    match envelope {
+    Ok(match row.get_ref("reconciliation_envelope_json")? {
         ValueRef::Null => Some(MISSING),
         stored => match stored_json(stored) {
-            Some(Value::Object(_)) => None,
+            Some(envelope @ Value::Object(_)) => {
+                let digest = match row.get_ref("reconciliation_envelope_digest")? {
+                    ValueRef::Text(bytes) => bytes,
+                    _ => &[],
+                };
+                super::d4_save_check::PlotEvidence::check_envelope(
+                    &row.get::<_, String>("kind")?,
+                    digest,
+                    &envelope,
+                )
+                .err()
+                .map(|_| BROKEN)
+            }
             Some(Value::Null) => Some(MISSING),
             _ => Some(BROKEN),
         },
-    }
+    })
 }
 
 /// The one writer that removes an unreadable D4 proposal. Readability is judged
@@ -5291,88 +5294,91 @@ pub(super) fn discard_unreadable_d4_proposal(
 ) -> anyhow::Result<Value> {
     db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
-            require_narrative_extraction_allowed(conn)?;
-            let owner: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT s.project_id, s.run_id
+            discard_unreadable_in_tx(conn, requested_project_id, proposal_id)
+        })
+    })
+}
+
+fn discard_unreadable_in_tx(
+    conn: &mut Connection,
+    requested_project_id: String,
+    proposal_id: String,
+) -> anyhow::Result<Value> {
+    require_narrative_extraction_allowed(conn)?;
+    let owner: Option<(String, String)> = conn
+        .query_row(
+            "SELECT s.project_id, s.run_id
                        FROM narrative_proposals p
                        JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id
                        JOIN narrative_extraction_runs run
                          ON run.id = s.run_id AND run.project_id = s.project_id
                       WHERE p.id = ?1",
-                    [&proposal_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            let Some((project_id, run_id)) = owner else {
-                anyhow::bail!("NEX_D4_DISCARD_TARGET_INVALID: proposalId");
-            };
-            anyhow::ensure!(
-                project_id == requested_project_id,
-                "NEX_D4_DISCARD_TARGET_INVALID: proposalId"
-            );
-            // Other surfaces store proposals without an envelope by design.
-            anyhow::ensure!(
-                super::d4_save_check::review_run(conn, &run_id)?,
-                "NEX_D4_DISCARD_TARGET_INVALID: proposalId"
-            );
-            let applied: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM narrative_proposal_applications
+            [&proposal_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((project_id, run_id)) = owner else {
+        anyhow::bail!("NEX_D4_DISCARD_TARGET_INVALID: proposalId");
+    };
+    anyhow::ensure!(
+        project_id == requested_project_id,
+        "NEX_D4_DISCARD_TARGET_INVALID: proposalId"
+    );
+    // Other surfaces store proposals without an envelope by design.
+    anyhow::ensure!(
+        super::d4_save_check::review_run(conn, &run_id)?,
+        "NEX_D4_DISCARD_TARGET_INVALID: proposalId"
+    );
+    let applied: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM narrative_proposal_applications
                                 WHERE proposal_id = ?1)",
-                [&proposal_id],
-                |row| row.get(0),
-            )?;
-            anyhow::ensure!(!applied, "NEX_D4_DISCARD_APPLIED: proposalId");
-            let code = conn.query_row(
-                "SELECT r.id IS NOT NULL, r.payload_json, r.reconciliation_envelope_json
+        [&proposal_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(!applied, "NEX_D4_DISCARD_APPLIED: proposalId");
+    let code = conn.query_row(
+        "SELECT r.id IS NOT NULL AS revision_found, r.payload_json, p.kind,
+                        r.reconciliation_envelope_json, r.reconciliation_envelope_digest
                    FROM narrative_proposals p
                    LEFT JOIN narrative_proposal_revisions r
                           ON r.id = p.current_revision_id AND r.proposal_id = p.id
                   WHERE p.id = ?1",
-                [&proposal_id],
-                |row| {
-                    Ok(d4_revision_unreadable_code(
-                        row.get(0)?,
-                        row.get_ref(1)?,
-                        row.get_ref(2)?,
-                    ))
-                },
-            )?;
-            let Some(code) = code else {
-                anyhow::bail!("NEX_D4_DISCARD_NOT_UNREADABLE: proposalId");
-            };
+        [&proposal_id],
+        d4_revision_unreadable_code,
+    )?;
+    let Some(code) = code else {
+        anyhow::bail!("NEX_D4_DISCARD_NOT_UNREADABLE: proposalId");
+    };
 
-            // Derived rows keyed by a revision go before the revisions they name.
-            for table in ["narrative_consumer_freshness", "narrative_dependency_edges"] {
-                conn.execute(
-                    &format!(
-                        "DELETE FROM {table}
+    // Derived rows keyed by a revision go before the revisions they name.
+    for table in ["narrative_consumer_freshness", "narrative_dependency_edges"] {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table}
                           WHERE project_id = ?1 AND consumer_kind = ?3
                             AND consumer_key IN (
                               SELECT id FROM narrative_proposal_revisions WHERE proposal_id = ?2)"
-                    ),
-                    params![
-                        project_id,
-                        proposal_id,
-                        super::consumer_identity::PROPOSAL_REVISION_CONSUMER_KIND
-                    ],
-                )?;
-            }
-            for sql in [
-                "DELETE FROM narrative_proposal_decisions WHERE proposal_id = ?1",
-                "DELETE FROM narrative_revision_source_basis
+            ),
+            params![
+                project_id,
+                proposal_id,
+                super::consumer_identity::PROPOSAL_REVISION_CONSUMER_KIND
+            ],
+        )?;
+    }
+    for sql in [
+        "DELETE FROM narrative_proposal_decisions WHERE proposal_id = ?1",
+        "DELETE FROM narrative_revision_source_basis
                   WHERE revision_id IN (
                     SELECT id FROM narrative_proposal_revisions WHERE proposal_id = ?1)",
-                "DELETE FROM narrative_proposal_revisions WHERE proposal_id = ?1",
-                "DELETE FROM narrative_proposals WHERE id = ?1",
-            ] {
-                conn.execute(sql, [&proposal_id])?;
-            }
-            super::nir1_chronicle_index::invalidate::suspend_project_in_tx(conn, &project_id)?;
-            append_d4_discard_record(conn, &project_id, &run_id, &proposal_id, code)?;
-            Ok(json!({ "proposalId": proposal_id, "code": code }))
-        })
-    })
+        "DELETE FROM narrative_proposal_revisions WHERE proposal_id = ?1",
+        "DELETE FROM narrative_proposals WHERE id = ?1",
+    ] {
+        conn.execute(sql, [&proposal_id])?;
+    }
+    super::nir1_chronicle_index::invalidate::suspend_project_in_tx(conn, &project_id)?;
+    append_d4_discard_record(conn, &project_id, &run_id, &proposal_id, code)?;
+    Ok(json!({ "proposalId": proposal_id, "code": code }))
 }
 
 /// One canonical Change Event and one Feed row for a discard. IDs and the fixed
@@ -7814,6 +7820,65 @@ mod unit_tests {
             Ok(())
         })?;
         Ok(db)
+    }
+
+    #[test]
+    fn 筋の封筒が壊れた提案だけを読み飛ばして破棄できる() -> anyhow::Result<()> {
+        let db = current_schema_full_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO narrative_extraction_runs
+                    (id,project_id,surface_path_id,scope_json,spec_json,spec_digest,status,created_at)
+                 VALUES ('r','project-1','d4.review','{}','{}','test','completed',datetime('now'));
+                 INSERT INTO narrative_proposal_sets (id,run_id,project_id,set_kind,created_at,updated_at)
+                 VALUES ('s','r','project-1','d4.plot-thread.review@1',datetime('now'),datetime('now'));
+                 INSERT INTO narrative_semantic_epochs(id,project_id,epoch_number,reason,created_at)
+                 VALUES ('epoch','project-1',0,'initial',datetime('now'));",
+            )?;
+            let valid = json!({"proposalSchemaId":"narrative.plot-thread.review", "evidenceSet":[{
+                "sourceKey":"project:scene:a","documentRef":"D000001","evidenceRef":"e","quote":"旅"
+            }]});
+            for (id, envelope) in [("bad", json!({})), ("good", valid)] {
+                conn.execute(
+                    "INSERT INTO narrative_proposals
+                        (id,proposal_set_id,proposal_key,kind,payload_json,current_revision_id,created_at,updated_at)
+                     VALUES (?1,'s',?1,'plot.thread.review','{}',?1,datetime('now'),datetime('now'))",
+                    [id],
+                )?;
+                conn.execute(
+                    "INSERT INTO narrative_proposal_revisions
+                        (id,proposal_id,revision_number,payload_json,created_at,created_by,
+                         reconciliation_envelope_json,reconciliation_envelope_digest)
+                     VALUES (?1,?1,1,'{}',datetime('now'),'system',?2,?3)",
+                    params![id, envelope.to_string(), grimodex_core::canonical_json_digest(&envelope)?],
+                )?;
+            }
+            Ok(())
+        })?;
+        let reopen = || get_run_review_bundle(&db, "r".into(), "project-1".into());
+        let discard = |id: &str| {
+            db.with_conn_mut(|conn| {
+                with_immediate_transaction(conn, |conn| {
+                    discard_unreadable_in_tx(conn, "project-1".into(), id.into())
+                })
+            })
+        };
+        let before = reopen()?;
+        assert_eq!(before["proposals"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            before["plotEvidenceByRevision"]["good"]["quotes"][0]["quote"],
+            "旅"
+        );
+        assert_eq!(
+            before["unreadable"],
+            json!([{"proposalId":"bad","code":"NEX_D4_UNREADABLE_ENVELOPE_BROKEN"}])
+        );
+        assert!(discard("good").is_err());
+        assert_eq!(discard("bad")?, before["unreadable"][0]);
+        let after = reopen()?;
+        assert_eq!(after["unreadable"], json!([]));
+        assert_eq!(after["proposals"], before["proposals"]);
+        Ok(())
     }
 
     fn phase_patch(phase_id: &str) -> Value {

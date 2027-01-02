@@ -265,6 +265,32 @@ it("同じ候補でも旧版の引用を現行版の根拠には使わない", a
   );
 });
 
+it("三つの筋のうち名前が空の一件だけを外し、二件を保存する", async () => {
+  saved();
+  const input = await reply();
+  const [a, b] = input.parse.candidates;
+  const blank = { ...a, name: "　" };
+  const save = (candidates: typeof input.parse.candidates) =>
+    saveD4PlotReview(
+      { ...input, parse: { ...input.parse, candidates } },
+      binding,
+    );
+  expect(await save([blank])).toMatchObject({
+    outcome: "all-dropped",
+    drops: [{ index: 0, reason: "blank-name" }],
+  });
+  expect(invoke).not.toHaveBeenCalled();
+  expect(await save([a, blank, b])).toMatchObject({
+    outcome: "saved",
+    drops: [{ index: 1, reason: "blank-name" }],
+  });
+  const payload: SaveProposalSetPayload = invoke.mock.calls[2][1].payload;
+  expect(payload.proposals).toMatchObject([
+    { payloadJson: { thread: { name: a.name } } },
+    { payloadJson: { thread: { name: b.name } } },
+  ]);
+});
+
 it("候補がない返事では作業も提案も作らない", async () => {
   const input = await reply();
   expect(
