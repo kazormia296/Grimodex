@@ -230,6 +230,7 @@ vi.mock("@/features/editor/document/sceneSidecars", () => ({
     foreshadowAnchors: [],
   })),
   applySceneSidecars: vi.fn(),
+  addMissingForeshadowMarks: vi.fn(),
 }));
 
 // Grid の本物の書込みを通す試験だけが、場面の読み書きを差し替える。
@@ -605,6 +606,8 @@ function installBridge() {
     shell: "electron",
     invoke: async (cmd: string, args?: Record<string, unknown>) => {
       // 提案の適用は、同じ本文の書込みと確定を 1 度に行う命令。本文の側は同じに扱う。
+      if (cmd === "foreshadow_load_anchors_for_scene")
+        return { ok: true, value: [] };
       if (cmd === "agent_apply_prose_stage") {
         const { body } = args!.payload as { body: unknown };
         cmd = "save_scene_body_bundle";

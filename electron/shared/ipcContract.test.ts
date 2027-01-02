@@ -5889,6 +5889,123 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     );
   });
 
+  describe("removedForeshadowMarks", () => {
+    const body = {
+      sceneId: "s1",
+      projectId: "p1",
+      requestId: "removed-request-1",
+      sessionId: "scene-session-1",
+      eventUid: "removed-event-1",
+      origin: "human",
+      includeSidecars: true,
+      updatedAt: "2026-07-28T00:00:00.000Z",
+      baseVersion: 0,
+      contentJson: '{"type":"doc"}',
+      charCount: 0,
+      docContentSize: 0,
+      unplacedBeatsDoc: "[]",
+      placedBeatPreview: null,
+      unplacedBeatPreview: null,
+      authorshipSpans: [],
+      foreshadowSetups: [],
+      foreshadowPayoffs: [],
+      foreshadowBaseVersions: {},
+      annotationAnchors: [],
+      beatMentions: [],
+      beatPovOverrides: [],
+    };
+    const none = { setupIds: [], foreshadowIds: [] };
+    const ids = (count: number) =>
+      Array.from({ length: count }, (_, i) => `${i}`);
+    const save = async (patch: Record<string, unknown>) => {
+      const { backend, calls } = fakeBackend();
+      const payload = { ...body, ...patch };
+      const env = await dispatchInvoke(
+        "save_scene_body_bundle",
+        { payload },
+        { backend, shell: noShell },
+      );
+      return { env, calls, payload };
+    };
+
+    it.each([
+      ["欄が無い", {}],
+      ["空の一覧", { removedForeshadowMarks: none }],
+      [
+        "上限ちょうど",
+        {
+          removedForeshadowMarks: {
+            setupIds: ids(10_000),
+            foreshadowIds: ["x".repeat(512)],
+          },
+        },
+      ],
+    ])("作者の保存は、そのまま native へ渡す：%s", async (_name, patch) => {
+      const { env, calls, payload } = await save(patch);
+      expect(env.ok).toBe(true);
+      expect(calls).toEqual([
+        { method: "saveSceneBodyBundle", args: [payload] },
+      ]);
+    });
+
+    it.each([
+      ["null", { removedForeshadowMarks: null }],
+      ["配列", { removedForeshadowMarks: [] }],
+      ["片方が無い", { removedForeshadowMarks: { setupIds: [] } }],
+      ["知らない欄", { removedForeshadowMarks: { ...none, sceneId: "s2" } }],
+      ["文字列でない", { removedForeshadowMarks: { ...none, setupIds: [1] } }],
+      ["空の文字列", { removedForeshadowMarks: { ...none, setupIds: [""] } }],
+      ["重複", { removedForeshadowMarks: { ...none, setupIds: ["a", "a"] } }],
+      [
+        "件数の上限を超える",
+        { removedForeshadowMarks: { ...none, foreshadowIds: ids(10_001) } },
+      ],
+      [
+        "長さの上限を超える",
+        { removedForeshadowMarks: { ...none, setupIds: ["x".repeat(513)] } },
+      ],
+      ["AI の反映", { origin: "ai-apply", removedForeshadowMarks: none }],
+      [
+        "外部の file の場面",
+        { includeSidecars: false, removedForeshadowMarks: none },
+      ],
+    ])("native の前に断る：%s", async (_name, patch) => {
+      const { env, calls } = await save(patch);
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(
+          /removedForeshadowMarks|foreshadowIds|sceneId/,
+        ),
+      });
+      expect(calls).toEqual([]);
+    });
+
+    it.each([
+      ["agent_apply_prose_stage", "agentApplyProseStage"],
+      ["agent_revert_prose_stage", "agentRevertProseStage"],
+    ])("%s は、作者の反映と取り消しでも受けない", async (command, method) => {
+      const native = vi.fn();
+      const env = await dispatchInvoke(
+        command,
+        {
+          payload: {
+            stagingId: "stage-1",
+            body: { ...body, removedForeshadowMarks: none },
+          },
+        },
+        {
+          backend: { ...fakeBackend().backend, [method]: native },
+          shell: noShell,
+        },
+      );
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("removedForeshadowMarks"),
+      });
+      expect(native).not.toHaveBeenCalled();
+    });
+  });
+
   describe("agent_apply_prose_stage", () => {
     const command = "agent_apply_prose_stage";
     const body = {

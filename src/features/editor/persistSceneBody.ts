@@ -99,6 +99,7 @@ import type {
   TimelapseCoverageProof,
   TimelapseDocumentRef,
 } from "@/features/timelapse/documentCoverage";
+import type { RemovedForeshadowMarks } from "@/../electron/shared/removedForeshadowMarks";
 
 export interface BodyMentionScanRequest {
   projectId: string;
@@ -115,6 +116,8 @@ export interface PersistedSceneBody {
   rebasedBaseVersion?: number;
   proseReverted?: true;
   foreshadowRows: ForeshadowRow[];
+  /** この保存で伝えた、消した伏線の印。伝えない保存では付かない。 */
+  removedForeshadowMarks?: RemovedForeshadowMarks;
 }
 
 export interface PersistSceneBodyOptions {
@@ -143,6 +146,8 @@ export interface PersistSceneBodyOptions {
    * （推測した identity では hold の key が step の key と食い違いうるため）。
    */
   writer?: "editor-autosave";
+  /** 作者がその画面で消した伏線の印。作者の通常の保存でだけ送る。 */
+  removedForeshadowMarks?: RemovedForeshadowMarks;
   /**
    * 未配置ビート（`tree_nodes.unplaced_beats_doc` の値そのもの）。読めない列は原文を
    * 渡し、更新しない。通常は editor の保存は呼ぶ時点の共有の置き場から、
@@ -579,6 +584,15 @@ export async function persistSceneBody(
   // 非チェーンの saveSceneContentInner を使う — 公開 saveSceneContent を呼ぶと
   // 同一チェーンへの自己 await でデッドロックする。file-backed scene は
   // schema 依存 cascade をスキップする既存挙動を維持 (単位は content のみ)。
+  const removedForeshadowMarks =
+    nativeSnapshot &&
+    options.writer === "editor-autosave" &&
+    options.origin !== "ai-apply" &&
+    options.proseStagingId === undefined &&
+    !options.proseRevertStagingId &&
+    !isFileBacked
+      ? options.removedForeshadowMarks
+      : undefined;
   const commitScene = (coverage?: TimelapseCoverageProof) =>
     serializeSceneWrite<SceneCommit>(id, async () => {
       if (canDispatch && !canDispatch()) return SCENE_BODY_NOT_DISPATCHED;
@@ -619,6 +633,7 @@ export async function persistSceneBody(
           ...(options.baseVersion !== undefined && {
             baseVersion: options.baseVersion,
           }),
+          ...(removedForeshadowMarks && { removedForeshadowMarks }),
         };
         options.beforeStagedProseSend?.();
         let bundledPreviews;
@@ -937,5 +952,6 @@ export async function persistSceneBody(
     ...(rebasedBaseVersion !== undefined && { rebasedBaseVersion }),
     ...(proseReverted && { proseReverted }),
     foreshadowRows,
+    ...(removedForeshadowMarks && { removedForeshadowMarks }),
   };
 }

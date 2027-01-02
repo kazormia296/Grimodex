@@ -106,6 +106,11 @@ import {
   registerReloadPane,
   startReloadBodySave,
 } from "./document/reloadGuard";
+import {
+  forgetRemovedForeshadowMarks,
+  removedForeshadowMarks,
+} from "./document/shownForeshadowMarks";
+import type { RemovedForeshadowMarks } from "@/../electron/shared/removedForeshadowMarks";
 import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import {
   createDocumentSaveSession,
@@ -243,6 +248,7 @@ export function useEditorPaneSave({
     async (
       snapshot: SaveSnapshot,
       doc: ProseMirrorNode,
+      removedMarks: RemovedForeshadowMarks,
       context: DocumentSaveContext = {},
       stagedProse?: StagedProseSave,
     ) => {
@@ -254,6 +260,7 @@ export function useEditorPaneSave({
           defaultEditorDocumentServices,
           {
             sceneBodyBaseline: sceneBodyBaselineRef.current ?? undefined,
+            removedForeshadowMarks: removedMarks,
             ...(stagedProse && { stagedProse }),
             timelapseDocument: loadedTimelapseDescriptorRef.current?.document,
             timelapseDocumentIdentity:
@@ -383,12 +390,19 @@ export function useEditorPaneSave({
         heldKey.kind === "tree" ? null : getCurrentWorkspaceIdentity();
       // 取り消し・やり直しの返事を待つ間の拒否は、返事の後に版を取り直して通る。帯は出さない。
       const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
+      const removedMarks = removedForeshadowMarks(editorRef.current, doc);
       let result: Awaited<ReturnType<typeof coreSave>>;
       const finishWrite = staged
         ? undefined
         : startReloadBodySave(mutationGate, doc);
       try {
-        result = await coreSave(snapshot, doc, context, staged?.payload);
+        result = await coreSave(
+          snapshot,
+          doc,
+          removedMarks,
+          context,
+          staged?.payload,
+        );
         finishWrite?.(true);
         splitLineage.noteSaveResult(true);
       } catch (error) {
@@ -501,6 +515,11 @@ export function useEditorPaneSave({
           mutationGate.captureSave()?.binding === result.binding
         ) {
           recordReloadBody(mutationGate, doc);
+          if (currentEditor)
+            forgetRemovedForeshadowMarks(
+              currentEditor,
+              result.persistedSceneBody?.removedForeshadowMarks,
+            );
         }
         if (committed) {
           splitLineage.markSaved();
