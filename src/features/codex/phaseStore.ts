@@ -188,6 +188,11 @@ async function createStoredPhase(
     if (usePhaseStore.getState().projectEpoch === epoch) {
       if (error instanceof PhaseEntryWriteUnverifiedError) {
         markPhaseListUnverified(entryId);
+        if (!options?.replay) {
+          toast.error(i18next.t("phase.updateFailed"), {
+            id: `phase-create-readback:${epoch}:${entryId}`,
+          });
+        }
       } else if (!options?.replay && !notifyIfWorkspaceQuarantined(error)) {
         toast.error(i18next.t("phase.updateFailed"));
       }
