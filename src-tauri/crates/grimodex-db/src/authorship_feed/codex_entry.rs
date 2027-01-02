@@ -1,14 +1,9 @@
-use super::{read_feed_head_state, FeedHeadState, FeedTarget};
+use super::{read_feed_head_state, ExclusionReason, FeedHeadState, FeedTarget};
 use crate::authorship_fields::{read_projected_field, FieldState, ProjectedField};
 use rusqlite::{Connection, OptionalExtension};
 
 /// （元の保存値、投影済みの値）。
 type Values<'a> = (&'a str, &'a str);
-
-pub(super) enum ExclusionReason {
-    ChainBroken,
-    UnsupportedNode,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SummarySkip {
