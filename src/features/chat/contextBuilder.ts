@@ -1828,8 +1828,8 @@ function buildSystemPromptWithActiveTokenMode(
   };
 
   let trimmedLayers: string[] | undefined;
+  let sceneDecisions: ContextDecision[] = [];
 
-  // Apply trimToFit if contextWindow and conversationTokens are both provided
   if (
     input.contextWindow !== undefined &&
     input.conversationTokens !== undefined
@@ -1837,9 +1837,8 @@ function buildSystemPromptWithActiveTokenMode(
     const responseReservation =
       input.outputReservationTokens ??
       computeResponseReservation(input.contextWindow, input.maxOutputTokens);
-    // タグラッパーと境界リマインダーは trim 後に付加されるため、その分を
-    // 予算から先に差し引く。定数文字列なので countTokens はキャッシュヒットする。
-    // 空レイヤーはラッパーを出さないので非空レイヤーぶんだけ予約する。
+    // タグラッパーと境界リマインダーは trim 後に付加されるため、予算から先に差し引く。
+    // 定数文字列なので countTokens はキャッシュヒットする。空レイヤーの分は予約しない。
     const wrapperOverhead = (tag: string) =>
       countTokens(`\n<${tag}>\n\n</${tag}>`);
     // Every rendered route is measured again below. Reserve fixed wrappers for
@@ -1912,13 +1911,12 @@ function buildSystemPromptWithActiveTokenMode(
               1,
           )
         : undefined;
-    bodies.capture?.(
-      l3Text,
-      l3Text.length - sectionEnd,
-      result.trimmedTexts.l3Text,
-      threadEnd,
-    );
-    effectiveL3 = trimActiveTabMark(result.trimmedTexts.l3Text, tab);
+    const keptL3 = result.trimmedTexts.l3Text;
+    const tabLength = l3Text.length - sectionEnd;
+    bodies.capture?.(l3Text, tabLength, keptL3, threadEnd);
+    sceneDecisions =
+      bodies.trimmed?.(effectiveL3, tabLength, keptL3, countTokens) ?? [];
+    effectiveL3 = trimActiveTabMark(keptL3, tab);
     effectiveL5 = result.trimmedTexts.l5Text;
     effectiveL6 = result.trimmedTexts.l6Text;
     effectiveRag = result.trimmedTexts.ragText ?? "";
@@ -1926,9 +1924,7 @@ function buildSystemPromptWithActiveTokenMode(
     effectiveChronicle = result.trimmedTexts.chronicleSnapshotText ?? "";
     effectiveEpisodic = result.trimmedTexts.episodicText ?? "";
     effectiveAuthorPolicyText = result.trimmedTexts.authorPolicyText ?? "";
-    if (result.trimmedLayers.length > 0) {
-      trimmedLayers = result.trimmedLayers;
-    }
+    if (result.trimmedLayers.length > 0) trimmedLayers = result.trimmedLayers;
   }
 
   /** Materialize the exact provider-facing representation for one selected L4
@@ -2129,7 +2125,11 @@ function buildSystemPromptWithActiveTokenMode(
   const contextPlan = createContextPlan({
     requestId: input.contextRequestId ?? "context-builder:l4",
     items: selectedL4Items,
-    decisions: [...(input.contextDecisions ?? []), ...l4Decisions],
+    decisions: [
+      ...(input.contextDecisions ?? []),
+      ...sceneDecisions,
+      ...l4Decisions,
+    ],
     usage: l4PlanUsage,
   });
 

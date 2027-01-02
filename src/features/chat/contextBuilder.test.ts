@@ -23,6 +23,7 @@ import {
   PROMPT_DATA_TAGS,
   escapeReservedTags,
   wrapDataLayer,
+  type BuildSystemPromptInput,
 } from "./contextBuilder";
 import { resolveOutputBudgetPlan } from "@/features/ai-context/outputBudget";
 import { JA_CHAT_SYSTEM } from "../../prompts/ja/chatSystem";
@@ -3026,6 +3027,97 @@ describe("prompt injection hardening", () => {
       expect(result.prompt).toContain("</current_scene>");
       expect(result.prompt).toContain("## 現在のシーン");
     });
+
+    describe.each(["exact", "live-estimate"] as const)(
+      "切った場面の記録（%s）",
+      (tokenCountingMode) => {
+        const content = "長い本文。".repeat(600);
+        const long = "ほかの文。".repeat(3000);
+        const build = (input: Partial<BuildSystemPromptInput>) => {
+          const result = buildSystemPrompt({
+            scene: { id: "s1", title: "夜明け前", content },
+            contextWindow: 14_000,
+            maxOutputTokens: 100,
+            conversationTokens: 0,
+            tokenCountingMode,
+            ...input,
+          });
+          const rows = result.contextPlan!.decisions.filter(({ key }) =>
+            key.startsWith("scene:"),
+          );
+          return { ...result, rows };
+        };
+        const row = (tokensBefore: number, tokensAfter: number) => ({
+          key: "scene:夜明け前",
+          status: "trimmed",
+          reason: "budget-priority",
+          tokensBefore,
+          tokensAfter,
+        });
+
+        it("切った時だけ、本文の前後の量を 1 行で出す", () => {
+          expect(build({}).rows).toEqual([]);
+          const { prompt, rows } = build({ contextWindow: 3000 });
+          const kept = prompt.match(
+            /### シーン本文\n([\s\S]*?)\n<\/current/,
+          )![1];
+          expect(content.endsWith(kept!)).toBe(true);
+          expect(kept!.length).toBeLessThan(content.length);
+          const [shown, ...rest] = rows;
+          expect(rest).toEqual([]);
+          expect(shown).toEqual(row(shown!.tokensBefore, shown!.tokensAfter));
+          expect(shown!.tokensAfter).toBeGreaterThan(0);
+          expect(shown!.tokensAfter / shown!.tokensBefore).toBeCloseTo(
+            kept!.length / content.length,
+            1,
+          );
+        });
+
+        it("挙げた場面か開いているタブだけが送られる時は、本文を 0 と出す", () => {
+          for (const input of [
+            { mentionedScenes: [{ id: "s2", title: "次", content: long }] },
+            {
+              activeTabContent: {
+                type: "snippet" as const,
+                title: "断片",
+                content: long,
+              },
+            },
+          ]) {
+            const bodyTokens = build({ contextWindow: 3000 }).rows[0]!
+              .tokensBefore;
+            const { prompt, rows } = build(input);
+            expect(prompt).not.toContain("長い本文");
+            expect(prompt).toContain("ほかの文");
+            expect(rows).toEqual([row(bodyTokens, 0)]);
+          }
+        });
+
+        it("本文を切っていない時は出さない", () => {
+          const other = { id: "s2", title: "次", content: long };
+          for (const scene of [
+            { id: "s1", title: "", content: "" },
+            { id: "s1", title: "夜明け前", content: "" },
+            { id: "", title: "", content: "" },
+          ]) {
+            const { rows, trimmedLayers } = build({
+              scene,
+              mentionedScenes: [other],
+            });
+            expect(trimmedLayers).toContain("L3");
+            expect(rows).toEqual([]);
+          }
+          const { rows, trimmedLayers, prompt } = build({
+            contextWindow: 5000,
+            noteEntries: [{ id: "n1", title: "資料", content: long }],
+          });
+          expect(trimmedLayers).toEqual(["L4"]);
+          expect(prompt).toContain(content);
+          expect(rows).toEqual([]);
+          expect(build({ excludeLayers: ["L3"] }).rows).toEqual([]);
+        });
+      },
+    );
 
     it("produces byte-identical output across repeated builds", () => {
       const a = buildSystemPrompt(fullInput());

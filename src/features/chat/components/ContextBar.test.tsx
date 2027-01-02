@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
 import React from "react";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, onTestFinished } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ContextBar } from "./ContextBar";
+import i18next, { ensureLocale } from "@/lib/i18n";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import {
@@ -736,7 +737,7 @@ describe("ContextBar グループ化", () => {
     );
 
     const summary = screen.getByTestId("context-decision-summary");
-    expect(summary).toHaveAccessibleName("3 件を非注入");
+    expect(summary).toHaveAccessibleName("3 件を除外・一部省略");
     const contextHeader = screen.getByTestId("context-bar-toggle");
     expect(contextHeader).toHaveAttribute("aria-expanded", "true");
     summary.focus();
@@ -756,6 +757,83 @@ describe("ContextBar グループ化", () => {
     ).toBeInTheDocument();
     expect(within(popover).getByText(/42 → 0 tokens/)).toBeInTheDocument();
   });
+
+  it.each([
+    [
+      "前を切って末尾を送った",
+      "ja",
+      60_000,
+      "予算により前を省略",
+      ["取得不可: 1", "予算により前を省略: 1", "予算により除外: 9"],
+    ],
+    [
+      "本文を全部切った",
+      "ja",
+      0,
+      "予算により除外",
+      ["取得不可: 1", "予算により除外: 10"],
+    ],
+    [
+      "英語の画面で、前を切った",
+      "en",
+      60_000,
+      "Trimmed by budget",
+      ["Unavailable: 1", "Trimmed by budget: 10"],
+    ],
+  ])(
+    "%s場面を、削った物が 8 件を超えても先頭に出す",
+    async (_, language, after, label, counts) => {
+      await ensureLocale(language);
+      await i18next.changeLanguage(language);
+      onTestFinished(async () => void (await i18next.changeLanguage("ja")));
+      const user = userEvent.setup();
+      const trimmed = (key: string, tokensAfter: number) => ({
+        key,
+        status: "trimmed",
+        reason: "budget-priority",
+        tokensBefore: 90_000,
+        tokensAfter,
+      });
+      render(
+        <ContextBar
+          {...defaultProps}
+          pinnedEntries={[]}
+          contextPlan={
+            {
+              requestId: "request-scene",
+              items: [],
+              decisions: [
+                ...Array.from({ length: 9 }, (_, n) =>
+                  trimmed(`codex:${n}`, 0),
+                ),
+                { ...trimmed("source:notes", 0), status: "unavailable" },
+                trimmed("scene:夜明け前", after),
+              ],
+              usage: {
+                candidateTokens: 0,
+                selectedTokens: 0,
+                trimmedTokens: 0,
+                budgetTokens: 0,
+              },
+              digest: "ctx-scene",
+            } as never
+          }
+        />,
+      );
+      await user.click(screen.getByTestId("context-decision-summary"));
+      const popover = screen.getByTestId("context-decision-popover");
+      const [first, second] = within(popover).getAllByRole("listitem");
+      expect(first).toHaveTextContent("scene:夜明け前");
+      expect(first).toHaveTextContent(label);
+      expect(first).toHaveTextContent(`90000 → ${after} tokens`);
+      expect(second).toHaveTextContent("source:notes");
+      expect(
+        within(popover)
+          .getAllByText(/: \d+$/)
+          .map(({ textContent }) => textContent),
+      ).toEqual(counts);
+    },
+  );
 
   describe("policy-hidden の補足（DR-MP4-46、Q-G3）", () => {
     const planWith = (reason: string) =>
