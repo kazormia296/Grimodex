@@ -332,7 +332,7 @@ export function GridCardBody({
     return (
       <InlineSynopsisEditor
         nodeId={nodeId}
-        synopsis={null}
+        synopsis={synopsis}
         className="cursor-text rounded text-[10px] text-muted-foreground/60 hover:bg-accent/30"
         placeholder={t("grid.card.addSynopsisPrompt", "＋ シノプシスを追加")}
         triggerOn="doubleClick"
