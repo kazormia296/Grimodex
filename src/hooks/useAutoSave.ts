@@ -372,19 +372,39 @@ export function hasPendingOrFailedAutoSaveForEntity(
     ...activeAutoSaves.keys(),
     ...retiringAutoSaves.keys(),
   ]);
-  return [...instances].some((autoSave) => {
-    let key: DocumentKey | null;
-    try {
-      key = autoSaveDocumentKeyProviders.get(autoSave)?.() ?? null;
-    } catch {
-      return false;
-    }
-    return (
-      key?.kind === kind &&
-      documentIdFromKey(key) === documentId &&
-      (autoSavePendingWorkChecks.get(autoSave)?.() ?? true)
-    );
-  });
+  return [...instances].some((autoSave) =>
+    ownsUnsavedEntityWork(autoSave, kind, documentId),
+  );
+}
+
+/** 上と同じ判定を、開いている画面だけで行う。閉じた画面に残る下書きは数えない。 */
+export function hasUnsavedOpenEditorForEntity(
+  kind: DocumentKey["kind"],
+  documentId: string,
+): boolean {
+  return [...activeAutoSaves.keys()].some(
+    (autoSave) =>
+      !retiringAutoSaves.has(autoSave) &&
+      ownsUnsavedEntityWork(autoSave, kind, documentId),
+  );
+}
+
+function ownsUnsavedEntityWork(
+  autoSave: AutoSave,
+  kind: DocumentKey["kind"],
+  documentId: string,
+): boolean {
+  let key: DocumentKey | null;
+  try {
+    key = autoSaveDocumentKeyProviders.get(autoSave)?.() ?? null;
+  } catch {
+    return false;
+  }
+  return (
+    key?.kind === kind &&
+    documentIdFromKey(key) === documentId &&
+    (autoSavePendingWorkChecks.get(autoSave)?.() ?? true)
+  );
 }
 
 /**

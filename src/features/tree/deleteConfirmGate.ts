@@ -31,6 +31,8 @@ export interface DeleteNodeOptions {
    * 内部の呼出し（APPROVED_BY_GATE）では、確認の時の作品を渡す。
    */
   readonly projectId?: string;
+  /** まとめての削除で、閉じた画面に残る下書きの保存を試し終えている。 */
+  closedDraftsTried?: boolean;
 }
 
 export interface DeleteConfirmRequest {

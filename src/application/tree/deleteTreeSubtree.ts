@@ -190,7 +190,10 @@ function parentsFirst(nodes: readonly TreeNodeData[]): TreeNodeData[] {
 type PendingSavePorts = Pick<
   DeleteTreeSubtreePorts,
   "flushPendingAutoSaves" | "hasPendingOrFailedAutoSave"
->;
+> & {
+  /** 渡すと、開いている画面の入力だけで止める。閉じた画面の下書きは保存を試みて先へ進む。 */
+  hasUnsavedOpenEditor?: (nodeId: string) => boolean;
+};
 
 /** 消す全部（章の中も含む）のうち、編集欄に保存待ちの入力が残る項目。 */
 export function pendingTextIds(
@@ -208,17 +211,21 @@ export async function savePendingText(
   ports: PendingSavePorts,
 ): Promise<boolean> {
   for (const id of ids) {
+    let failed = false;
     try {
       await ports.flushPendingAutoSaves(id);
     } catch (error) {
+      failed = true;
       debugLog.warn(
         "tree",
         "pending text not saved",
         `${id}: ${rootCause(error)}`,
       );
-      return false;
     }
-    if (ports.hasPendingOrFailedAutoSave(id)) return false;
+    const blocked = ports.hasUnsavedOpenEditor
+      ? ports.hasUnsavedOpenEditor(id)
+      : failed || ports.hasPendingOrFailedAutoSave(id);
+    if (blocked) return false;
   }
   return true;
 }

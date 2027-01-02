@@ -791,7 +791,7 @@ function watchDeletion({ invoke, storage }: View) {
   invoke.mockImplementation(async (command, args) => {
     if (command !== "tree_node_delete") return original(command, args);
     bodies.push(docText(storage.row.content));
-    return { ok: true, value: { deletedIds: [id] } };
+    return { ok: true, value: { deletedIds: [id] } as never };
   });
   registerDeleteConfirmGate(async () => true);
   return bodies;

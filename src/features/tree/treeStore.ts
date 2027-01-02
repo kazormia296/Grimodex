@@ -104,6 +104,7 @@ import { tryAcquireTreeTopologyMutationLease } from "@/application/tree/treeTopo
 import {
   flushAutoSavesForEntity,
   hasPendingOrFailedAutoSaveForEntity,
+  hasUnsavedOpenEditorForEntity,
 } from "@/hooks/useAutoSave";
 import { acquireExclusiveDocumentMutationLease } from "@/features/editor/document/documentSaveCoordinator";
 import { flushCreateUndoTrash } from "./flushCreateUndoTrash";
@@ -1149,21 +1150,31 @@ const pendingTreeSaves = {
 function saveTextBeforeDelete(
   get: () => TreeState,
   ids: readonly string[],
+  closedDraftsTried = false,
 ): Promise<boolean> | null {
   const { nodes, projectId } = get();
-  const unsaved = pendingTextIds(nodes, ids, pendingTreeSaves);
+  // 閉じた画面に残る下書きと、待つ間に木から外れた項目では止めない。
+  const hasUnsavedOpenEditor = (id: string) =>
+    get().nodes.some((node) => node.id === id) &&
+    hasUnsavedOpenEditorForEntity("tree", id);
+  const ports = { ...pendingTreeSaves, hasUnsavedOpenEditor };
+  const unsaved = pendingTextIds(nodes, ids, ports).filter(
+    (id) => !closedDraftsTried || hasUnsavedOpenEditor(id),
+  );
   if (unsaved.length === 0) return null;
   // 提案の差分が保留中なら、保存も始めずに今ある案内で止める。
   if (guardInlineAiPending()) return Promise.resolve(false);
   const revision = getWorkspaceBindingRevision();
-  return savePendingText(unsaved, pendingTreeSaves).then((finished) => {
-    // 待つ間に別の項目へ打たれた分も、残っていれば始めない。
+  return savePendingText(unsaved, ports).then((finished) => {
+    // 待つ間に別の項目や、後から中へ移った項目へ打たれた分も、残っていれば始めない。
     const saved =
-      finished && pendingTextIds(nodes, ids, pendingTreeSaves).length === 0;
-    // 待つ間に作品か作業場が変わっていたら、別の作品を消さず、知らせも出さない。
+      finished &&
+      !pendingTextIds(get().nodes, ids, ports).some(hasUnsavedOpenEditor);
+    // 待つ間に作品か作業場が変わったか、対象がもう木に無ければ、消さず、知らせも出さない。
     if (
       get().projectId !== projectId ||
-      getWorkspaceBindingRevision() !== revision
+      getWorkspaceBindingRevision() !== revision ||
+      !get().nodes.some((node) => ids.includes(node.id))
     )
       return false;
     if (!saved) toast.error(i18next.t("tree.errors.deleteFailed"));
@@ -1720,6 +1731,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       const done = await get().deleteNode(id, {
         confirmed: APPROVED_BY_GATE,
         projectId: startProjectId,
+        closedDraftsTried: ids.length > 1,
       });
       if (!done) allDone = false;
     }
@@ -1742,7 +1754,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       });
       if (!ok || get().projectId !== startProjectId) return false;
     }
-    const saved = saveTextBeforeDelete(get, [id]);
+    const saved = saveTextBeforeDelete(get, [id], options?.closedDraftsTried);
     if (saved && !(await saved)) return false;
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
     const projectId = get().projectId;

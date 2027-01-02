@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { renderHook } from "@testing-library/react";
 import { getSchema } from "@tiptap/core";
 import type { Node as ProseMirrorNode, Schema } from "@tiptap/pm/model";
 import { Transform } from "@tiptap/pm/transform";
@@ -192,6 +191,10 @@ interface RendererModules {
       },
     ): Promise<{ contentVersion: number }>;
   };
+  // 型の読込みで DOM の型が混ざらないよう、ここで形だけを書く。
+  "@testing-library/react": {
+    renderHook<T>(hook: () => T): { result: { current: T }; unmount(): void };
+  };
   "@/hooks/useAutoSave": {
     useAutoSave(
       save: () => Promise<void>,
@@ -200,6 +203,9 @@ interface RendererModules {
         documentKey(): { kind: "tree"; id: string; storage: "database" };
       },
     ): { schedule(): boolean; cancel(): void; status(): string };
+    flushAutoSavesForEntity(kind: "tree", id: string): Promise<void>;
+    hasPendingOrFailedAutoSaveForEntity(kind: "tree", id: string): boolean;
+    discardAllAutoSaves(): void;
   };
   "@/features/tree/deleteConfirmGate": {
     registerDeleteConfirmGate(gate: () => Promise<boolean>): void;
@@ -670,6 +676,7 @@ it.each(["場面", "メモ", "章", "まとめて"])(
   async (name) => {
     const tree = await renderer("@/features/tree/api");
     const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { renderHook } = await renderer("@testing-library/react");
     const { useAutoSave } = await renderer("@/hooks/useAutoSave");
     const { useGlobalHistoryStore } = await renderer(
       "@/store/globalHistoryStore",
@@ -738,6 +745,83 @@ it.each(["場面", "メモ", "章", "まとめて"])(
         editor.result.current.cancel();
         editor.unmount();
       }
+    }
+  },
+);
+
+it.each(["版が古い", "一時の失敗"])(
+  "閉じた画面に下書きがある場面（%s）を削除して取り消しても、下書きは本文を置き換えない",
+  async (reason) => {
+    const tree = await renderer("@/features/tree/api");
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { renderHook } = await renderer("@testing-library/react");
+    const autoSave = await renderer("@/hooks/useAutoSave");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const { registerDeleteConfirmGate } = await renderer(
+      "@/features/tree/deleteConfirmGate",
+    );
+    registerDeleteConfirmGate(async () => true);
+    const stale = reason === "版が古い";
+    const id = stale ? "closed-draft-stale" : "closed-draft-failed";
+    await tree.createNode({
+      id,
+      projectId: PROJECT,
+      nodeType: "scene",
+      title: id,
+      sortOrder: "a6",
+    });
+    const loaded = (await load(id, "scene")).binding;
+    const base = stale
+      ? loaded
+      : await saveEditor(loaded, documentWithSource("保存済み"));
+    if (stale) await saveEditor(loaded, documentWithSource("保存済み"));
+    await useTreeStore.getState().reloadTreeOrThrow(PROJECT);
+    useGlobalHistoryStore.getState().clear();
+
+    let offline = !stale;
+    const editor = renderHook(() =>
+      autoSave.useAutoSave(
+        async () => {
+          if (offline) throw new Error("一時の失敗");
+          await saveEditor(base, documentWithSource("下書き"));
+        },
+        60_000,
+        { documentKey: () => ({ kind: "tree", id, storage: "database" }) },
+      ),
+    );
+    const body = async () =>
+      (
+        await rows<{ content: string }>(
+          "SELECT content FROM tree_nodes WHERE id = ?",
+          [id],
+        )
+      ).map(({ content }) => content);
+    const saved = [JSON.stringify(documentWithSource("保存済み").toJSON())];
+    const hasDraft = () =>
+      autoSave.hasPendingOrFailedAutoSaveForEntity("tree", id);
+    try {
+      expect(editor.result.current.schedule()).toBe(true);
+      editor.unmount();
+      await expect(
+        autoSave.flushAutoSavesForEntity("tree", id),
+      ).rejects.toThrow();
+      expect(await body()).toEqual(saved);
+
+      expect(await useTreeStore.getState().deleteNode(id)).toBe(true);
+      expect(await body()).toEqual([]);
+      await useGlobalHistoryStore.getState().undo();
+      expect(await body()).toEqual(saved);
+
+      offline = false;
+      await expect(
+        autoSave.flushAutoSavesForEntity("tree", id),
+      ).rejects.toThrow("scene content conflict");
+      expect(await body()).toEqual(saved);
+      expect(hasDraft()).toBe(true);
+    } finally {
+      autoSave.discardAllAutoSaves();
     }
   },
 );
