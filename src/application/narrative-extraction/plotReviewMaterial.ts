@@ -100,33 +100,6 @@ function treeKey(nodes: Node[]) {
   );
 }
 
-// 章どうしの順序に必要な祖先と選択した部分木だけで、並び順の重複を検査する。
-function chapterTree(
-  nodes: Node[],
-  folders: ReadonlySet<string>,
-  byId: Map<string, Node>,
-) {
-  const children = new Map<string, string[]>();
-  for (const { id, parentId } of nodes) {
-    if (parentId === null) continue;
-    const list = children.get(parentId) ?? [];
-    list.push(id);
-    children.set(parentId, list);
-  }
-  const selected = new Set(folders);
-  for (const id of selected) {
-    for (const child of children.get(id) ?? []) selected.add(child);
-  }
-  for (const id of folders) {
-    let parent = byId.get(id)?.parentId;
-    while (parent && !selected.has(parent)) {
-      selected.add(parent);
-      parent = byId.get(parent)?.parentId;
-    }
-  }
-  return nodes.filter((node) => selected.has(node.id));
-}
-
 async function readTree(
   projectId: string,
   services: PlotReviewMaterialServices,
@@ -187,12 +160,9 @@ export async function collectPlotReviewMaterial(
       const nodes = await readTree(projectId, services);
       if (!current() || nodes.some((n) => n.projectId !== projectId))
         return changed;
-      const byId = new Map(nodes.map((n) => [n.id, n]));
-      const scope = derivePersistedProjectSceneScope(
-        folders ? chapterTree(nodes, folders, byId) : nodes,
-        folders,
-      );
+      const scope = derivePersistedProjectSceneScope(nodes, folders);
       if (!scope.ok) return scope;
+      const byId = new Map(nodes.map((n) => [n.id, n]));
       const scopedNodes = scope.sceneIds
         .map((id) => byId.get(id)!)
         .filter(

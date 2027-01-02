@@ -96,10 +96,16 @@ function visibleNames(
   phases: D4CodexSelectionInput["phases"],
   { sceneTimeIndex, phaseResolutionMode }: PhaseContext,
 ) {
-  const names = new Map(entries.map(({ id, name }) => [id, name]));
-  if (!names.size) return names;
+  const names = new Map<string, string>();
+  if (!entries.length) return names;
   const resolutionMode = resolveAiPhaseMode(phaseResolutionMode);
-  if (resolutionMode.kind !== "resolved") return new Map<string, string>();
+  if (resolutionMode.kind !== "resolved") return names;
+  const context = { entries, phases, sceneTimeIndex, resolutionMode };
+  const base = decideCodexAiVisibility({ ...context, sceneId: null });
+  for (const { id, name } of entries) {
+    if (base.texts.has(id)) names.set(id, name);
+  }
+  if (!names.size) return names;
   const byEntry = new Map<string, (typeof phases)[number][]>();
   for (const phase of phases) {
     const list = byEntry.get(phase.entryId) ?? [];
@@ -107,13 +113,7 @@ function visibleNames(
     byEntry.set(phase.entryId, list);
   }
   for (const sceneId of sceneIds) {
-    const { hidden, anchor } = decideCodexAiVisibility({
-      entries,
-      phases,
-      sceneId,
-      sceneTimeIndex,
-      resolutionMode,
-    });
+    const { hidden, anchor } = decideCodexAiVisibility({ ...context, sceneId });
     for (const id of hidden) names.delete(id);
     // 会話の解決が飛ばす非公開の段階も、筋の項目選別と同じく閉じる。
     for (const [id, list] of byEntry) {
@@ -137,7 +137,13 @@ function visibleNames(
 function projectMentions(content: string, names: ReadonlyMap<string, string>) {
   if (!content.includes('"mention"') && !content.includes("\\u"))
     return content;
-  const doc: JSONContent = JSON.parse(content);
+  let doc: JSONContent;
+  try {
+    doc = JSON.parse(content);
+  } catch {
+    // 壊れた JSON は写しの作成時に元の場面とともに診断する。
+    return content;
+  }
   function visit(node: JSONContent) {
     if (node.type === "mention") {
       const id: unknown = node.attrs?.id;
