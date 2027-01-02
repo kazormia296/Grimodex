@@ -224,6 +224,16 @@ test("段階の投影値の書込みは段階の表と指定の path だけ", ()
   );
 });
 
+test("断片の投影値の書込みは断片の表と指定の path だけ", () => {
+  const src = "src-tauri/crates/grimodex-db/src/";
+  const snippet = src + "authorship_feed/snippet.rs";
+  const allowed = (path) => isAllowedForWriter(path, "snippet.entry", "snippets");
+  assert.ok(allowed(snippet));
+  assert.ok(!allowed(src + "snippet.rs"));
+  assert.ok(!isAllowedForWriter(snippet, "codex.entry", "codex_entries"));
+  assert.ok(allowed(src + "snippet_writes.rs"));
+});
+
 test("サンプルの作成の許可は、Phase の表の 1 path だけ", () => {
   const seed = "src-tauri/crates/grimodex-db/src/sample_seed.rs";
   assert.ok(isAllowedForWriter(seed, "codex.phase", "codex_entry_phases"));

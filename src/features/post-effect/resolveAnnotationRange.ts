@@ -14,12 +14,18 @@ interface TextSegment {
 interface FlatDoc {
   flat: string;
   segments: TextSegment[];
+  breaks: number[];
 }
 
-function buildFlatDoc(doc: ProseMirrorNode): FlatDoc {
+function buildFlatDoc(doc: ProseMirrorNode, skipBeats: boolean): FlatDoc {
   const segments: TextSegment[] = [];
+  const breaks: number[] = [];
   let flat = "";
   doc.descendants((node, pos) => {
+    if (skipBeats && node.type.name === "sceneBeat") {
+      breaks.push(flat.length);
+      return false;
+    }
     if (node.isText && node.text) {
       segments.push({
         startInFlat: flat.length,
@@ -29,7 +35,7 @@ function buildFlatDoc(doc: ProseMirrorNode): FlatDoc {
       flat += node.text;
     }
   });
-  return { flat, segments };
+  return { flat, segments, breaks };
 }
 
 function flatIndexToPm(
@@ -71,17 +77,38 @@ function flatIndexToPm(
 /**
  * Find every occurrence of `needle` in `haystack`. Returns flat-string indices.
  */
-function findAllOccurrences(haystack: string, needle: string): number[] {
+function findAllOccurrences(
+  { flat: haystack, breaks }: FlatDoc,
+  needle: string,
+): number[] {
   const out: number[] = [];
+  let boundary = 0;
   if (!needle) return out;
   let from = 0;
   while (from <= haystack.length - needle.length) {
     const i = haystack.indexOf(needle, from);
     if (i === -1) break;
-    out.push(i);
+    // 空のビートでも、その前後をつないで一つの下線にしない。
+    while (boundary < breaks.length && breaks[boundary] <= i) boundary++;
+    if (boundary === breaks.length || breaks[boundary] >= i + needle.length)
+      out.push(i);
     from = i + 1;
   }
   return out;
+}
+
+export function beatOverlap(
+  doc: ProseMirrorNode,
+  from: number,
+  to: number,
+): "inside" | "crossing" | null {
+  let overlap: "inside" | "crossing" | null = null;
+  doc.nodesBetween(from, to, (node, pos) => {
+    if (node.type.name !== "sceneBeat") return;
+    overlap = pos < from && to < pos + node.nodeSize ? "inside" : "crossing";
+    return false;
+  });
+  return overlap;
 }
 
 /**
@@ -105,6 +132,7 @@ export function resolveAnnotationRange(
     rangeEnd: number | null;
     textSnapshot: string | null;
   },
+  skipBeats = false,
 ): ResolvedRange | null {
   const { rangeStart, rangeEnd, textSnapshot } = args;
   const docSize = doc.content.size;
@@ -116,7 +144,8 @@ export function resolveAnnotationRange(
     rangeStart >= 0 &&
     rangeEnd > rangeStart &&
     rangeEnd <= docSize &&
-    textSnapshot
+    textSnapshot &&
+    (!skipBeats || !beatOverlap(doc, rangeStart, rangeEnd))
   ) {
     try {
       // 段落の境は保存で改行を一つ入れるが、照合は空の段落の分も改行を数えるので、段落の境の改行は数えずに比べる。
@@ -133,7 +162,8 @@ export function resolveAnnotationRange(
   // (2) Search the flat doc text for textSnapshot.
   // 平文には段落の境が無いので、保存の改行は除いて探す。
   if (!textSnapshot) return null;
-  const { flat, segments } = buildFlatDoc(doc);
+  const flat = buildFlatDoc(doc, skipBeats);
+  const { segments } = flat;
   // 本文の中の改行は、平文にもそのまま残っている。見つからない時だけ、保存の段落の境の改行を除いて探す。
   let needle = textSnapshot;
   let occurrences = findAllOccurrences(flat, needle);
@@ -175,9 +205,11 @@ export function resolveAnnotationRange(
 export function allAnnotationOccurrences(
   doc: ProseMirrorNode,
   textSnapshot: string,
+  skipBeats = false,
 ): ResolvedRange[] {
   if (!textSnapshot) return [];
-  const { flat, segments } = buildFlatDoc(doc);
+  const flat = buildFlatDoc(doc, skipBeats);
+  const { segments } = flat;
   let needle = textSnapshot;
   let occurrences = findAllOccurrences(flat, needle);
   const stripped = textSnapshot.replace(/\n/g, "");

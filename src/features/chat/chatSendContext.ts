@@ -37,7 +37,11 @@ export function chatSourcesForSend(prepared: object) {
 
 export interface ChatSendContext extends AiAuditTransportContext {
   sendSources?: ChatSendSources;
-  onRebuilt?: (system: ChatSystem, executionId: string) => void;
+  /** 照合を通った送信の IPC 直前に同期で呼ぶ。組み直さなければ system は未指定。 */
+  onSendAccepted?: (
+    system: ChatSystem | undefined,
+    executionId: string,
+  ) => void;
 }
 
 export function replaceChatSystem(

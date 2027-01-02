@@ -148,7 +148,7 @@ Codexエントリの全詳細を取得する。
 }
 ```
 
-**実行**: `codex_tags` テーブル + `codex_entry_tags` のカウント。
+**実行**: `codex_tags` テーブル + `codex_entry_tags` のカウント。件数は AI から見える項目だけを数える。付いている項目が全部 AI から見えないタグは返さず、どの項目にも付いていないタグは 0 件で返す。
 
 #### search_codex_by_tags
 

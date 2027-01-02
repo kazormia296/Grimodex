@@ -155,12 +155,14 @@ const retainedRecoveryDrafts = new Map<
 export const draftScope = (projectId?: string) =>
   JSON.stringify([getCurrentWorkspaceIdentity(), projectId]);
 
+export type RetainedDraft = EditorRecoveryDraft & { base: RetainedBase };
+
 export function retainedDraftFor(key: DocumentKey, scope: string) {
   const encoded = encodeDocumentKey(key);
   return [...retainedRecoveryDrafts.values()]
     .reverse()
     .find(
-      (draft): draft is EditorRecoveryDraft & { base: RetainedBase } =>
+      (draft): draft is RetainedDraft =>
         draft.documentKey === encoded && draft.base?.scope === scope,
     );
 }

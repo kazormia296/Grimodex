@@ -44,7 +44,6 @@ import type {
   MapNodePositionRecord,
   ColorByAxis,
 } from "./types";
-import { DEFAULT_SHOW } from "./types";
 import { DEFAULT_PALETTE_ID, DEFAULT_COLOR_SLOT } from "@/lib/stickyPalettes";
 import { seedAuthorshipMarksJson } from "@/features/attribution/seedAuthorshipMarks";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
@@ -83,7 +82,7 @@ export function recordMapEvent(
   });
 }
 
-export { DEFAULT_SHOW } from "./types";
+export { DEFAULT_SHOW, parseShowConfig } from "./types";
 
 type MapRowTable =
   | typeof mapBoards
@@ -150,15 +149,6 @@ export function createMapHistoryWriteLease(
     originalTransactionId: receipt.maintenanceTransactionId,
     undoJournalId,
   });
-}
-
-export function parseShowConfig(json: string): ShowFlags {
-  try {
-    const parsed = JSON.parse(json) as Partial<ShowFlags>;
-    return { ...DEFAULT_SHOW, ...parsed };
-  } catch {
-    return { ...DEFAULT_SHOW };
-  }
 }
 
 export function serializeShowConfig(show: ShowFlags): string {

@@ -35,11 +35,11 @@ vi.mock("@/features/tree/treeStore", () => ({
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (key: string, fallback?: string) => {
+    t: (key: string, fallback?: unknown) => {
       const map: Record<string, string> = {
         "scenes.noSynopsis": "No synopsis",
       };
-      return map[key] ?? fallback ?? key;
+      return map[key] ?? (typeof fallback === "string" ? fallback : key);
     },
   }),
 }));
@@ -497,7 +497,7 @@ describe("InlineSynopsisEditor — alwaysEditing mode", () => {
         expect(field()).toHaveValue("Changed");
         await act(async () => fireEvent.blur(field()));
         expect(field()).toHaveValue("Changed");
-        expect(save.mock.calls).toEqual([["Typed", { expected: "Original" }]]);
+        expect(save).not.toHaveBeenCalled();
         expect(kept()).toHaveLength(1);
       });
     },

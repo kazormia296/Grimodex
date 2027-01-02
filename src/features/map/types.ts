@@ -109,6 +109,15 @@ export const DEFAULT_SHOW: ShowFlags = {
   frames: true,
 };
 
+export function parseShowConfig(json: string): ShowFlags {
+  try {
+    const parsed = JSON.parse(json) as Partial<ShowFlags>;
+    return { ...DEFAULT_SHOW, ...parsed };
+  } catch {
+    return { ...DEFAULT_SHOW };
+  }
+}
+
 export interface MapPersistentState {
   activeBoardId: string | null;
   gridSnap: boolean;

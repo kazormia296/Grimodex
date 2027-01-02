@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { ContextDecision } from "@/features/ai-context/types";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import * as chatApi from "@/features/chat/chatApi";
 import type { ChatMessage, ChatSummary } from "@/features/chat/chatTypes";
+import { collectConversationSummary } from "@/features/chat/context/sources/conversationSummarySource";
 import { countTokens } from "@/features/chat/contextBuilder";
+import { computeL5UsedTokens } from "@/features/chat/conversationHistory";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { debugLog } from "@/lib/debugLog";
 import { getPromptCatalog } from "@/prompts/index";
@@ -465,6 +468,57 @@ describe("maybeRunSummarization", () => {
       );
     },
   );
+
+  it("別の窓で、この窓の候補に無い返答まで要約した時は、その要約も次の要約の入力に入れる", async () => {
+    const chat = conversation([
+      {
+        ...savedSummary("other", 1, "別の窓の要約"),
+        sourceMessageIds: ["0-assistant", "3-assistant"],
+        sourceMsgCount: 2,
+      },
+    ]);
+    chat.reply("次の要約");
+    await chat.run();
+    expect(JSON.stringify(chat.ask.mock.calls[0]![0])).toContain(
+      "別の窓の要約",
+    );
+    const [, , sources, options] = chat.add.mock.calls[0]!;
+    expect(sources).toContain("0-assistant");
+    expect(sources).not.toContain("3-assistant");
+    expect(options).toMatchObject({ generation: 2 });
+    // 開き直すと、別の窓で畳んだ返答も畳まれている。内容は次の要約にある。
+    const folded = new Set(
+      chat.summaries.flatMap(({ sourceMessageIds }) => sourceMessageIds),
+    );
+    const reopened = chat
+      .rows()
+      .filter(({ id }) => !id.startsWith("summary-"))
+      .map((row) => ({ ...row, isSummarized: folded.has(row.id) ? 1 : 0 }));
+    const decisions: ContextDecision[] = [];
+    const sent = await collectConversationSummary(
+      { sessionId: "session", messages: reopened },
+      chatApi.listSummaries,
+      [],
+      decisions,
+    );
+    expect(sent).toContain("次の要約");
+    expect(decisions).toEqual([]);
+  });
+
+  it("原文と重なるので送らない要約の分は、要約を頼むかどうかの量に数えない", async () => {
+    const chat = conversation([
+      {
+        ...savedSummary("half", 1, text(1_000)),
+        sourceMessageIds: ["0-assistant"],
+      },
+    ]);
+    const rowsOnly = computeL5UsedTokens(chat.rows(), [], 1_000_000);
+    await chat.run(rowsOnly);
+    expect(chat.ask).not.toHaveBeenCalled();
+    chat.reply("次の要約");
+    await chat.run(rowsOnly - 1);
+    expect(chat.ask).toHaveBeenCalledOnce();
+  });
 
   it("保存の途中で要約が捨てられた時は、元の行をそのまま送る", async () => {
     const chat = conversation();

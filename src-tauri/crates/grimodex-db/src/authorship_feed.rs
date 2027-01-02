@@ -244,5 +244,6 @@ mod base_detail;
 mod codex_entry;
 mod phase;
 mod scene;
+mod snippet;
 #[cfg(test)]
 mod tests;

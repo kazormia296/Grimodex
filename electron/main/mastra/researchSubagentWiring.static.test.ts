@@ -28,7 +28,7 @@ it("import・再 export・動的 import・require を検出する", () => {
   }
 });
 
-it("製品から調べ役の loop を読み込まない", () => {
+it("調べ役の loop を読み込む製品のファイルは Main の調べ役の道具だけ", () => {
   const root = path.resolve(import.meta.dirname, "../../..");
   const references: string[] = [];
   function scan(dir: string) {
@@ -54,5 +54,7 @@ it("製品から調べ役の loop を読み込まない", () => {
   ]) {
     scan(path.join(root, dir));
   }
-  expect(references).toEqual([]);
+  expect(references).toEqual([
+    path.join("electron", "main", "mastraResearchTool.ts"),
+  ]);
 });

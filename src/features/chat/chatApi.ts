@@ -165,7 +165,7 @@ export type { ChatMessageResult };
 export async function sendAgentMessage(
   messages: AgentMessagePayload[],
   tools: AgentToolDefinition[],
-  { sendSources, onRebuilt, ...auditContext }: ChatSendContext,
+  { sendSources, onSendAccepted, ...auditContext }: ChatSendContext,
   thinkingParams?: ThinkingParams,
   systemCacheSegments?: string[],
   apiVariant?: string | null,
@@ -226,7 +226,7 @@ export async function sendAgentMessage(
         signal,
         allowDispatch,
         attempt,
-        onRebuilt,
+        onSendAccepted,
       );
       if (typeof response === "symbol") return response;
       await auditRuntime.completeAiAuditExecution(audit, {

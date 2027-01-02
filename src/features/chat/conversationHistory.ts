@@ -202,6 +202,35 @@ export function repliesMissingFromSummaries<
   );
 }
 
+/**
+ * 履歴の `rows` と一緒に送る要約。元の返答が全部、原文のまま `rows` に並ぶ要約は、重なるので外す。要約を
+ * 保存した後、返答を畳む前に止まった時と、別の窓で要約した時に残る。外すと、前の世代から引き継いだ
+ * 返答の内容がどこにも入らなくなる時は、どの要約も外さない。
+ */
+export function summariesToSendBesideRows<
+  T extends Pick<ChatSummary, "generation" | "summary" | "sourceMessageIds">,
+>(
+  summaries: readonly T[],
+  rows: readonly Pick<ChatMessage, "id" | "isSummarized">[],
+): T[] {
+  const unfolded = new Set(
+    rows.filter((row) => !row.isSummarized).map(({ id }) => id),
+  );
+  const all = summariesToSend(summaries);
+  const others = summariesToSend(
+    summaries.filter(
+      ({ sourceMessageIds }) =>
+        sourceMessageIds.length === 0 ||
+        !sourceMessageIds.every((id) => unfolded.has(id)),
+    ),
+  );
+  const missing = repliesMissingFromSummaries(summaries, all);
+  const losesReplies = [...repliesMissingFromSummaries(summaries, others)].some(
+    (id) => !missing.has(id) && !unfolded.has(id),
+  );
+  return losesReplies ? all : others;
+}
+
 export function computeL5UsedTokens(
   messages: ChatMessage[],
   summaries: string[],

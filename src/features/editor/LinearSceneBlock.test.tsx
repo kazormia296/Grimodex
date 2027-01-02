@@ -293,6 +293,10 @@ vi.mock("@/features/editor/editorSessionStore", () => ({
     getState: () => ({
       setDocumentDirty: mockSetTabDirty,
       dirtyDocumentIds: mockDirtyTabIds,
+      isDocumentDirty: (document: string | { id: string }) =>
+        mockDirtyTabIds.has(
+          typeof document === "string" ? document : document.id,
+        ),
     }),
   },
 }));

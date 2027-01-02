@@ -10,9 +10,10 @@ import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
+import { retainedDraftForLoad } from "@/features/editor/beat/retainedDraftForLoad";
 import {
   beatsBeforeTyping,
-  isUnplacedBeatReadStale,
+  prepareBeatCollation,
   hasUnsavedUnreadableBeats,
   loadUnplacedBeatDoc,
   rereadUnplacedBeatList,
@@ -659,15 +660,19 @@ export function useEditorPaneDocumentLoad({
                 fileBacked: isFileBacked,
               }),
             );
-            if (
-              isUnplacedBeatReadStale(
-                nodeId,
-                beatReadStart,
-                loaded.unplacedBeatsDoc,
-              )
-            ) {
-              // 読んでいる間に置き場が変わった（書込みなど）。読んだ列と基点は採らず、書込みが終わってから
-              // 列と基点だけを読み直す（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
+            const collate = prepareBeatCollation(
+              nextDocumentKey,
+              beatReadStart,
+              loaded.unplacedBeatsDoc,
+              // 外部 file の場面は選ぶ画面を出さないが、字を下書きが持つのは同じ。
+              externalReloadRequested
+                ? undefined
+                : retainedDraftForLoad(nextDocumentKey, scope),
+              () => editor!.getJSON(),
+            );
+            if (collate) {
+              // 読んでいる間に置き場が変わった（書込みなど）か、未保存の編集がある。読んだ列と基点は採らず、
+              // 書込みが終わってから列と基点だけを読み直して照合する（W10r-1）。読み直すまで読込みの保留を持ち、追加は止めたままにする。
               // 本文と版は、この読込みのものをそのまま使う。
               beatLoad?.reread();
               // 読み直すまで、この読込みの版は引き継がせない（既存の期待を保つため。覆い隠しの防止ではない）。
@@ -683,6 +688,7 @@ export function useEditorPaneDocumentLoad({
                   };
                 },
                 isLoadStale,
+                collate,
               )
                 .then((adopted) => {
                   // 帯を出した時は、DB の列が前の基点と違う。「戻す」は出さない。

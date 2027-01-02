@@ -4,7 +4,7 @@ import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { aiAuthorshipAttrs } from "@/features/attribution/aiAuthorship";
 import { replaceableBetween } from "./resolveAnnotationRange";
-import { appliedSpanFor } from "./annotationSpans";
+import { appliedSpanFor, skipsSceneBeats } from "./annotationSpans";
 import { updateAnnotationStatus } from "./api";
 import { useAnnotationStore } from "./annotationStore";
 import { applyAnnotationsToEditor } from "./applyAnnotationsToEditor";
@@ -49,7 +49,12 @@ export async function applyTypoFixAndResolve(
   if (!suggestion) return { applied: false };
 
   // 範囲は文書の印から読む（印が無い、または引用と一致しない時は断る）。
-  const resolved = appliedSpanFor(editor.state.doc, ann.id, ann.textSnapshot);
+  const resolved = appliedSpanFor(
+    editor.state.doc,
+    ann.id,
+    ann.textSnapshot,
+    skipsSceneBeats(ann.category),
+  );
   // 段落をまたぐ・ルビを含む範囲は置換しない（段落が合わさる、ルビが消える）。場所は決まっていても断る。
   if (
     !resolved ||
