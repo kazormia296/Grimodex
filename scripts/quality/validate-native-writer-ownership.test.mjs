@@ -174,6 +174,17 @@ test("UPDATE の追加の許可は、表ごとの完全一致の path だけ", (
   );
 });
 
+test("場面の本文の投影値はツリーの表と指定の path にだけ書ける", () => {
+  const src = "src-tauri/crates/grimodex-db/src/";
+  const scene = src + "authorship_feed/scene.rs";
+  const allowed = (path) => isAllowedForWriter(path, "tree.node", "tree_nodes");
+  assert.ok(allowed(scene));
+  assert.ok(!isAllowedForWriter(scene, "codex.entry", "codex_entries"));
+  assert.ok(!allowed(src + "scene.rs"));
+  assert.ok(allowed(src + "scene_body.rs"));
+  assert.ok(allowed(src + "domain_writes.rs"));
+});
+
 test("Codex の投影値の書込みは本体の表と指定の path だけ", () => {
   const src = "src-tauri/crates/grimodex-db/src/";
   const entry = src + "authorship_feed/codex_entry.rs";
