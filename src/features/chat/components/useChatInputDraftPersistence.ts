@@ -330,23 +330,30 @@ export function useChatInputDraftPersistence(
             doc: doc.toJSON(),
             commandId: draftCommand(binding, pendingCommandRef.current),
           };
-      const content = checking ? withHead(checking.head, tail) : tail;
-      const result = writeChatInputDraft(
-        binding.key,
-        binding.target,
-        binding.purgeIndex,
-        content,
-        Date.now(),
-        !!checking ||
-          binding.protectStored ||
-          !!binding.carry ||
-          !!binding.unsavedHead ||
-          !!getQueuedInput(binding.key)?.queueHead,
-        binding.carry ? { replaceKey } : undefined,
-      );
+      const write = (content: ChatInputDraftContent | null) =>
+        writeChatInputDraft(
+          binding.key,
+          binding.target,
+          binding.purgeIndex,
+          content,
+          Date.now(),
+          !!checking ||
+            binding.protectStored ||
+            !!binding.carry ||
+            !!binding.unsavedHead ||
+            !!getQueuedInput(binding.key)?.queueHead,
+          binding.carry ? { replaceKey } : undefined,
+        );
+      let content = checking ? withHead(checking.head, tail) : tail;
+      let result = write(content);
       if (checking) {
         checking.tail = tail;
         if (result === "saved") checking.stored = content;
+        else if (result === "too-large" && binding.returning) {
+          // 先頭は返却待ちが持つ。一緒に保存できないときは、追記だけを保存する。
+          content = tail;
+          result = write(content);
+        }
       }
       if (result === "purged") {
         // 履歴の全消去で消えた分は、すぐには書き戻さない。新しいチャット（n:）の入力欄に

@@ -754,6 +754,53 @@ describe.each(["直接", "従来の Agent"])("%s の受付待ちの入力欄", (
     expect(sent).not.toHaveBeenCalled();
   });
 
+  it("返す長い文が欄を待つ間に書き足して会話を移っても、追記は元の会話に残る", async () => {
+    const long = "長".repeat(30_000);
+    const { editor, type, finish } = await waitToSend(false, false, {
+      text: long,
+    });
+    type();
+    const composing = vi
+      .spyOn(editor.view, "composing", "get")
+      .mockReturnValue(true);
+    current = false;
+    await finish();
+    act(() => {
+      editor.commands.insertContent("と編集");
+    });
+    act(() =>
+      useChatStore.setState({ activeSessionId: "other", isStreaming: false }),
+    );
+    composing.mockReturnValue(false);
+    expect(editor.isEmpty).toBe(true);
+    act(() => useChatStore.setState({ activeSessionId: session.id }));
+    expect(editor.getText()).toBe("追記と編集");
+    act(() => {
+      editor.commands.clearContent();
+    });
+    await vi.waitFor(() => expect(editor.getText() === long).toBe(true));
+  });
+
+  it("追記だけでも上限を超えるとき、保存済みの文を 1 度ずつ戻す", async () => {
+    const { editor, type, finish, combined } = await waitToSend();
+    type();
+    const composing = vi
+      .spyOn(editor.view, "composing", "get")
+      .mockReturnValue(true);
+    current = false;
+    await finish();
+    window.dispatchEvent(new Event("pagehide"));
+    act(() => {
+      editor.commands.insertContent("長".repeat(30_000));
+    });
+    act(() =>
+      useChatStore.setState({ activeSessionId: "other", isStreaming: false }),
+    );
+    composing.mockReturnValue(false);
+    act(() => useChatStore.setState({ activeSessionId: session.id }));
+    expectReturned(editor, combined);
+  });
+
   it("変換中に長い文を返すとき、確定後の追記は元の会話に残る", async () => {
     const long = "長".repeat(30_000);
     const { editor, type, finish } = await waitToSend(false, false, {
