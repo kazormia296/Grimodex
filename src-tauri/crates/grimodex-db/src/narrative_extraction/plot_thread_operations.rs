@@ -44,6 +44,155 @@ pub(super) fn parse_plot_aggregate(payload: &Value) -> anyhow::Result<PlotAggreg
     })
 }
 
+fn plot_thread_tail(conn: &Connection, project_id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT MAX(sort_order) FROM plot_threads WHERE project_id = ?1",
+        [project_id],
+        |row| row.get(0),
+    )
+}
+
+const REPLAY_CONFLICT: &str = "NEX_PLOT_AGGREGATE_REPLAY_UNSUPPORTED";
+
+// 適用時の写しから、やり直しで変わり得るのは版と筋の並び順だけ。
+fn checked_plot_snapshot<'a>(
+    entity: &'a mut Value,
+    original: &Value,
+    kind: &str,
+) -> anyhow::Result<&'a mut Value> {
+    let version = entity["version"]
+        .as_i64()
+        .filter(|version| *version >= 0)
+        .ok_or_else(|| anyhow::anyhow!(REPLAY_CONFLICT))?;
+    anyhow::ensure!(
+        original["entityKind"] == kind
+            && original["opKind"] == "create"
+            && original["snapshot"].is_object()
+            && original["snapshot"]["id"] == original["entityId"],
+        REPLAY_CONFLICT
+    );
+    let mut expected = original.clone();
+    if version > 0 {
+        expected["version"] = version.into();
+        expected["snapshot"]["version"] = version.into();
+        if kind == "plot_thread" {
+            expected["snapshot"]["sortOrder"] = entity["snapshot"]["sortOrder"].clone();
+        }
+    }
+    anyhow::ensure!(*entity == expected, REPLAY_CONFLICT);
+    Ok(&mut entity["snapshot"])
+}
+
+pub(super) fn preflight_plot_aggregate(
+    conn: &Connection,
+    project_id: &str,
+    receipt: Option<&Value>,
+    entities: &mut [Value],
+    redo: bool,
+) -> anyhow::Result<()> {
+    use anyhow::{anyhow, ensure, Context};
+
+    let groups = receipt
+        .and_then(|r| r["created"].as_array())
+        .filter(|groups| !groups.is_empty())
+        .ok_or_else(|| anyhow!(REPLAY_CONFLICT))?;
+    let mut journal = entities.iter_mut();
+    let mut occupied = Vec::new();
+    let mut tail = None;
+    for group in groups {
+        let recorded = group["entities"]
+            .as_array()
+            .filter(|rows| rows.len() > 1)
+            .ok_or_else(|| anyhow!(REPLAY_CONFLICT))?;
+        let thread_id = group["entityId"]
+            .as_str()
+            .ok_or_else(|| anyhow!(REPLAY_CONFLICT))?;
+        let marker_count: i64 = conn.query_row(
+            "SELECT count(*) FROM plot_thread_scene_links WHERE thread_id = ?1",
+            [thread_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            marker_count == if redo { 0 } else { recorded.len() as i64 - 1 },
+            REPLAY_CONFLICT
+        );
+        let has_branch = conn
+            .prepare_cached(
+                "SELECT 1 FROM plot_thread_branches WHERE from_thread_id = ?1 OR to_thread_id = ?1",
+            )?
+            .exists([thread_id])?;
+        ensure!(
+            !has_branch && !crate::plot_threads::thread_has_plans(conn, thread_id)?,
+            REPLAY_CONFLICT
+        );
+
+        let root = journal.next().ok_or_else(|| anyhow!(REPLAY_CONFLICT))?;
+        let snapshot = checked_plot_snapshot(root, &recorded[0], "plot_thread")?;
+        ensure!(
+            snapshot["id"] == thread_id && snapshot["projectId"] == project_id,
+            REPLAY_CONFLICT
+        );
+        if redo {
+            ensure!(
+                !conn
+                    .prepare_cached("SELECT 1 FROM plot_threads WHERE id = ?1")?
+                    .exists([thread_id])?,
+                REPLAY_CONFLICT
+            );
+            let order = snapshot["sortOrder"]
+                .as_str()
+                .ok_or_else(|| anyhow!(REPLAY_CONFLICT))?;
+            if conn
+                .prepare_cached(
+                    "SELECT 1 FROM plot_threads WHERE project_id = ?1 AND sort_order = ?2",
+                )?
+                .exists([project_id, order])?
+            {
+                occupied.push(snapshot);
+            } else {
+                tail = tail.max(Some(order.to_owned()));
+            }
+        } else {
+            ensure!(
+                collect_plot_thread_snapshot(conn, thread_id).context(REPLAY_CONFLICT)?
+                    == *snapshot,
+                REPLAY_CONFLICT
+            );
+        }
+        for marker in &recorded[1..] {
+            let entity = journal.next().ok_or_else(|| anyhow!(REPLAY_CONFLICT))?;
+            let snapshot = checked_plot_snapshot(entity, marker, "plot_thread_marker")?;
+            ensure!(snapshot["threadId"] == thread_id, REPLAY_CONFLICT);
+            let id = snapshot["id"]
+                .as_str()
+                .ok_or_else(|| anyhow!(REPLAY_CONFLICT))?;
+            if redo {
+                ensure_marker_id_available(conn, id).context(REPLAY_CONFLICT)?;
+                let scene = snapshot["nodeId"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!(REPLAY_CONFLICT))?;
+                ensure_scene_in_project(conn, project_id, scene).context(REPLAY_CONFLICT)?;
+            } else {
+                ensure!(
+                    collect_plot_marker_snapshot(conn, id).context(REPLAY_CONFLICT)? == *snapshot,
+                    REPLAY_CONFLICT
+                );
+            }
+        }
+    }
+    ensure!(journal.next().is_none(), REPLAY_CONFLICT);
+    // 同時にやり直す筋の空いている順も確保してから、衝突分だけを末尾に置く。
+    if !occupied.is_empty() {
+        let tail = tail.max(plot_thread_tail(conn, project_id)?);
+        let orders =
+            crate::domain_writes::generate_n_keys_between(tail.as_deref(), None, occupied.len())?;
+        for (snapshot, order) in occupied.into_iter().zip(orders) {
+            snapshot["sortOrder"] = order.into();
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply_plot_aggregate_in_tx(
     conn: &Connection,
     project_id: &str,
@@ -52,11 +201,7 @@ pub(super) fn apply_plot_aggregate_in_tx(
     now: &str,
 ) -> anyhow::Result<(PlotThreadTxResult, Vec<PlotThreadTxResult>)> {
     // 準備後に増えた筋も含め、この取引で確定した末尾の次に置く。
-    let tail: Option<String> = conn.query_row(
-        "SELECT MAX(sort_order) FROM plot_threads WHERE project_id = ?1",
-        [project_id],
-        |row| row.get(0),
-    )?;
+    let tail = plot_thread_tail(conn, project_id)?;
     let sort_order = crate::domain_writes::generate_n_keys_between(tail.as_deref(), None, 1)?
         .pop()
         .ok_or_else(|| anyhow::anyhow!("missing plot thread order"))?;
