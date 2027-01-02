@@ -12,11 +12,7 @@
  * 古くならないように)。
  */
 
-import { db } from "@/db/client";
-import { treeNodes } from "@/db/schema";
-import { eq } from "drizzle-orm";
-import { prosemirrorToText } from "@/lib/prosemirror";
-import { withoutSceneBeats } from "@/lib/withoutSceneBeats";
+import { requireReaderSceneText } from "./readerSceneText";
 import {
   computeInputHash,
   normalizeText,
@@ -219,16 +215,6 @@ export interface PseudoCommentPayloadResult {
   inputHash: string;
 }
 
-async function getScenePlainText(sceneId: string): Promise<string> {
-  const rows = await db
-    .select({ content: treeNodes.content })
-    .from(treeNodes)
-    .where(eq(treeNodes.id, sceneId));
-  if (!rows[0]) return "";
-  const content = rows[0].content ?? "{}";
-  return prosemirrorToText(await withoutSceneBeats(content));
-}
-
 export async function buildPseudoCommentPayload(
   sceneId: string,
   model: string,
@@ -237,7 +223,7 @@ export async function buildPseudoCommentPayload(
   customInstruction: string = "",
   route?: HashRoute,
 ): Promise<PseudoCommentPayloadResult> {
-  const sceneText = await getScenePlainText(sceneId);
+  const sceneText = await requireReaderSceneText(sceneId);
   const inputHash = await computeInputHash({
     promptVersion: PSEUDO_COMMENT_PROMPT_VERSION,
     model,

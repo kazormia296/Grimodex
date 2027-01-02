@@ -7,11 +7,7 @@
  * 同音異義語・一字脱落)」を LLM に集約する経路 ([[grimodex-typo-detection]])。
  */
 
-import { db } from "@/db/client";
-import { treeNodes } from "@/db/schema";
-import { eq } from "drizzle-orm";
-import { prosemirrorToText } from "@/lib/prosemirror";
-import { withoutSceneBeats } from "@/lib/withoutSceneBeats";
+import { requireReaderSceneText } from "./readerSceneText";
 import { computeInputHash, normalizeText } from "./canonicalize";
 import { kouetsuScopeSuffix } from "./customInstruction";
 
@@ -22,22 +18,12 @@ export interface TypoPayloadResult {
   inputHash: string;
 }
 
-async function getScenePlainText(sceneId: string): Promise<string> {
-  const rows = await db
-    .select({ content: treeNodes.content })
-    .from(treeNodes)
-    .where(eq(treeNodes.id, sceneId));
-  if (!rows[0]) return "";
-  const content = rows[0].content ?? "{}";
-  return prosemirrorToText(await withoutSceneBeats(content));
-}
-
 export async function buildTypoPayload(
   sceneId: string,
   model: string,
   customInstruction: string = "",
 ): Promise<TypoPayloadResult> {
-  const sceneText = await getScenePlainText(sceneId);
+  const sceneText = await requireReaderSceneText(sceneId);
   const inputHash = await computeInputHash({
     promptVersion: TYPO_PROMPT_VERSION,
     model,

@@ -30,7 +30,7 @@ import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { detailValueToPlainText } from "@/features/codex/detailCleanup";
 import { getCodexSemanticLinkEntryIds } from "@/features/codex/semanticLinks";
 import { prosemirrorToText } from "@/lib/prosemirror";
-import { withoutSceneBeats } from "@/lib/withoutSceneBeats";
+import { readReaderSceneText } from "./readerSceneText";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
 import {
   computeInputHash,
@@ -434,14 +434,12 @@ interface SceneBodySnapshot {
 
 async function getSceneBodySnapshot(
   sceneId: string,
-  skipBeats = false,
 ): Promise<SceneBodySnapshot> {
   const rows = await db
     .select({ content: treeNodes.content })
     .from(treeNodes)
     .where(eq(treeNodes.id, sceneId));
-  const content = rows[0]?.content ?? "{}";
-  const contentJson = skipBeats ? await withoutSceneBeats(content) : content;
+  const contentJson = rows[0]?.content ?? "{}";
   return {
     sceneText: prosemirrorToText(contentJson),
     semanticEntryIds: getCodexSemanticLinkEntryIds(contentJson),
@@ -531,6 +529,7 @@ export interface MultiPayloadResult {
   scenes: MultiSceneEntry[];
   inputHash: string;
   excludedCount: number;
+  unreadableSceneTitles?: string[];
 }
 
 export async function getSqliteSourceRevision(): Promise<SqliteSourceRevisionGuard> {
@@ -549,14 +548,22 @@ export function getSceneIdsForScope(
   scopeType: "folder" | "project",
   scopeTargetId: string | null,
 ): string[] {
+  return getScenesForScope(nodes, scopeType, scopeTargetId).map((n) => n.id);
+}
+
+function getScenesForScope(
+  nodes: TreeNodeData[],
+  scopeType: "folder" | "project",
+  scopeTargetId: string | null,
+): TreeNodeData[] {
   if (scopeType === "project") {
-    return nodes.filter((n) => n.nodeType === "scene").map((n) => n.id);
+    return nodes.filter((n) => n.nodeType === "scene");
   }
-  const result: string[] = [];
+  const result: TreeNodeData[] = [];
   function walk(parentId: string) {
     for (const n of nodes) {
       if (n.parentId !== parentId) continue;
-      if (n.nodeType === "scene") result.push(n.id);
+      if (n.nodeType === "scene") result.push(n);
       else if (n.nodeType === "folder") walk(n.id);
     }
   }
@@ -582,15 +589,23 @@ export async function buildMultiPayload(
     effectType === "consistency" ? await readExposureInputs(projectId) : null;
   const temporal = captureTemporalResolution();
   const nodes = useTreeStore.getState().nodes.map((node) => ({ ...node }));
-  const sceneIds = getSceneIdsForScope(nodes, scopeType, scopeTargetId);
+  const targets = getScenesForScope(nodes, scopeType, scopeTargetId);
 
   const payloadIds = new Set<string>();
   const scenes: MultiSceneEntry[] = [];
-  for (const sceneId of sceneIds) {
-    const { sceneText, semanticEntryIds } = await getSceneBodySnapshot(
-      sceneId,
-      effectType === "typo_detection",
-    );
+  const unreadableSceneTitles: string[] = [];
+  for (const { id: sceneId, title } of targets) {
+    const { sceneText, semanticEntryIds } =
+      effectType === "typo_detection"
+        ? {
+            sceneText: await readReaderSceneText(sceneId),
+            semanticEntryIds: [],
+          }
+        : await getSceneBodySnapshot(sceneId);
+    if (sceneText === null) {
+      unreadableSceneTitles.push(title);
+      continue;
+    }
     if (effectType === "consistency") {
       const codexPayload = await buildCodexPayload(
         projectId,
@@ -669,5 +684,10 @@ export async function buildMultiPayload(
     scope: `${scopeType}:${scopeTargetId ?? "all"}${kouetsuScopeSuffix(customInstruction)}${filtered ? crypto.randomUUID() : ""}`,
   });
 
-  return { scenes, inputHash, excludedCount };
+  return {
+    scenes,
+    inputHash,
+    excludedCount,
+    ...(unreadableSceneTitles.length > 0 && { unreadableSceneTitles }),
+  };
 }

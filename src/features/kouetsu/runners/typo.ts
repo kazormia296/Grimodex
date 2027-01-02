@@ -3,6 +3,8 @@
  * scene = 単発 runPostEffect / folder|project = buildMultiPayload + runPostEffectMulti。
  */
 
+import i18next from "i18next";
+import { toast } from "sonner";
 import { loadPostEffectPrompts } from "@/prompts/index";
 import { appendKouetsuGuidance } from "@/features/post-effect/customInstruction";
 import { flushPendingSceneSaves } from "@/features/post-effect/api";
@@ -71,8 +73,22 @@ export async function runTypoCheck(
     "typo_detection",
     customKouetsu,
   );
-  if (payload.scenes.length === 0) return SKIPPED;
-  return launchMulti(
+  const warnUnreadable = () => {
+    const titles = payload.unreadableSceneTitles;
+    if (!titles?.length || hooks?.canDispatch?.(projectId) === false) return;
+    const scenes = new Intl.ListFormat(i18next.language, {
+      style: "narrow",
+    }).format(titles.map((title) => title || i18next.t("common.untitled")));
+    toast.warning(i18next.t("common.unreadableScenes", { scenes }), {
+      duration: Infinity,
+      closeButton: true,
+    });
+  };
+  if (payload.scenes.length === 0) {
+    warnUnreadable();
+    return SKIPPED;
+  }
+  const outcome = await launchMulti(
     {
       project_id: projectId,
       effect_type: "typo_detection",
@@ -86,4 +102,6 @@ export async function runTypoCheck(
     },
     hooks,
   );
+  if (outcome.ok && "count" in outcome) warnUnreadable();
+  return outcome;
 }
