@@ -403,7 +403,7 @@ describe("phaseStore", () => {
       );
     });
 
-    it.each([summaryDocFromPlain("文D"), '{"type": "doc"}'])(
+    it.each([summaryDocFromPlain("文D"), '{"type": "doc"}', '{"type":"doc"}'])(
       "作成のやり直しは段階の概要の保存値をそのまま送る（%#）",
       async (summaryOverride) => {
         mockCreatePhase.mockResolvedValue(

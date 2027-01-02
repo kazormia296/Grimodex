@@ -29,12 +29,16 @@ async function sendSummary(
     maintenanceTransactionId: "tx",
     undoJournalId: "journal",
   };
-  const bridge = vi.mocked(invoke).mockResolvedValue(write);
+  const bridge = vi.mocked(invoke).mockClear().mockResolvedValue(write);
   const payload = () =>
     (bridge.mock.lastCall?.[1] as { payload: Record<string, unknown> }).payload;
   await createCodexEntry({ ...entry, summary }, options);
   const create = payload();
   await updateCodexEntry("p", "e", { summary }, options);
+  expect(bridge.mock.calls.map(([command]) => command)).toEqual([
+    "codex_create",
+    "codex_update",
+  ]);
   return [create, payload()];
 }
 
@@ -49,7 +53,10 @@ it("指定がないときは概要の入力形式の鍵を送らない", async (
 
 it("指定がないとき文書に見える入力も文字として差分を記録する", async () => {
   const [, update] = await sendSummary(summaryDocFromPlain("文A"));
-  expect(update.canonicalPayload).toHaveProperty("diffs.summary");
+  expect(update.canonicalPayload).toMatchObject({
+    fields: ["summary"],
+    diffs: { summary: expect.any(Object) },
+  });
 });
 
 it("概要がなくても明示された指定を契約に渡す", async () => {
@@ -99,6 +106,7 @@ it.each([
     expect(invoke).toHaveBeenLastCalledWith("codex_update", {
       payload: expect.objectContaining({
         summary,
+        ...options,
         canonicalPayload: {
           fields: ["summary"],
           diffs: {
@@ -113,5 +121,17 @@ it.each([
         },
       }),
     });
+  },
+);
+
+const document = summaryDocFromPlain("文A");
+it.each(["stored", "", null, false, 0])(
+  "概要の指定を作成・更新の契約へ渡す（%s）",
+  async (summaryForm) => {
+    const [create, update] = await sendSummary(document, { summaryForm } as {
+      summaryForm: "stored";
+    });
+    expect(create).toMatchObject({ summaryForm, summary: document });
+    expect(update).toMatchObject({ summaryForm, summary: document });
   },
 );

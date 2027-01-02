@@ -2228,11 +2228,33 @@ fn nex_summary_fill_preserves_nonempty_document_and_row() {
     assert_eq!(record_live_times(&db), [RECORD_TIME]);
 }
 
+const PROPOSED_MARK: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"人の印","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}"#;
+
+#[test]
+fn summary_form_create_treats_proposed_document_as_text() {
+    let db = migrated_db();
+    record_create_with_summary(&db, "summary-text", RECORD_ENTRY, PROPOSED_MARK);
+    assert_eq!(
+        record_raw_summary(&db),
+        Some(summary_doc_from_plain(PROPOSED_MARK))
+    );
+}
+
+fn assert_proposed_fill_text(text: &str) {
+    let (db, applied) =
+        apply_summary_patch_case(None, Some(json!({"kind": "fill-if-empty", "value": text})));
+    assert_eq!(applied.unwrap()["status"], "applied");
+    assert_eq!(
+        stored_patch_summary(&db),
+        Some(summary_doc_from_plain(text))
+    );
+}
+
 #[test]
 fn nex_summary_form_create_and_fill_store_document_strings_as_text() {
     let inputs = [
         r#"{"type":"doc"}"#,
-        r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"人の印","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}"#,
+        PROPOSED_MARK,
     ];
     let saved = inputs.map(|text| {
         let created = migrated_db();
@@ -2252,7 +2274,17 @@ fn nex_summary_form_create_and_fill_store_document_strings_as_text() {
 }
 
 #[test]
-fn nex_summary_create_stores_input_as_document_text() {
+fn summary_form_fill_treats_proposed_document_as_text() {
+    assert_proposed_fill_text(PROPOSED_MARK);
+}
+
+#[test]
+fn summary_form_fill_treats_empty_document_as_text() {
+    assert_proposed_fill_text(r#"{"type":"doc"}"#);
+}
+
+#[test]
+fn nex_summary_create_stores_proposed_strings_as_document_text() {
     for text in [
         "補完",
         r#"{"type":"doc","content":[{"type":"heading","content":[{"type":"text","text":"補完","marks":[{"type":"bold"}],"attrs":{"extra":1}}]}]}"#,

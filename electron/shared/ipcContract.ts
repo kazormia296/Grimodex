@@ -5241,6 +5241,13 @@ function requireCodexEntryWrite(
     "history-replay",
     "restore-or-migration",
   ]);
+  return requireCodexEntryFlags(payload, command);
+}
+
+function requireCodexEntryFlags(
+  payload: CommandArgs,
+  command: string,
+): CommandArgs {
   if (
     Object.hasOwn(payload, "summaryForm") &&
     (payload.summaryForm !== "stored" ||
@@ -5248,7 +5255,7 @@ function requireCodexEntryWrite(
       payload.authorityRoute === "history-replay")
   ) {
     throw new Error(
-      `invalid args \`summaryForm\` for command \`${command}\`: expected stored with a string summary outside replay`,
+      `invalid args \`summaryForm\` for command \`${command}\`: expected stored with a string summary outside history replay`,
     );
   }
   return requireScanStagingFlag(payload, command);

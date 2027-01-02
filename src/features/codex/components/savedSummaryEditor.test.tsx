@@ -1276,6 +1276,7 @@ it("応答全体が出典を含む文書の JSON でも文字列として保存�
     { from: 0, to: marked.length, attrs: ai },
   ]);
   expect(writes).toEqual([doc(text(marked, ai))]);
+  expect(summaryPayloads[0].summaryForm).toBe("stored");
 });
 
 it("Phase の表示に替えた後も生成結果は Base にだけ入る", async () => {

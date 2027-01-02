@@ -10,6 +10,7 @@ import {
   CodexEntryWriteUnverifiedError,
   isEntryUnverified,
 } from "./entryExclusion";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { CodexVersionConflictError } from "./occ";
 import { attachWrittenVersion } from "./writtenVersion";
 import type { CodexEntry, CodexEntryWriteResult, CodexMatchRow } from "./api";
@@ -497,7 +498,9 @@ describe("codexStore", () => {
       await useGlobalHistoryStore.getState().undo();
       await useGlobalHistoryStore.getState().redo();
       expect(mockCreateCodexEntry).toHaveBeenCalledTimes(2);
-      const [data, opts] = mockCreateCodexEntry.mock.calls[1];
+      const [initial, [data, opts]] = mockCreateCodexEntry.mock.calls;
+      expect(initial[0]).not.toHaveProperty("summaryForm");
+      expect(initial[1]).toEqual({ summaryForm: "stored" });
       expect(data.summary).toBe(summary);
       expect(data).not.toHaveProperty("summaryForm");
       expect(opts).not.toHaveProperty("summaryForm");
@@ -1176,6 +1179,11 @@ describe("codexStore", () => {
     it.each([
       [pmDoc("文D"), pmDoc("文D"), true],
       [markedSummary("ai"), pmDoc("文D"), true],
+      [
+        markedSummary("ai").replace("甲乙", "文D"),
+        summaryDocFromPlain("文D"),
+        true,
+      ],
       [pmDoc("文D"), "文D", false],
     ] as const)(
       "平文の入力は概要の表示と比べる（%#）",

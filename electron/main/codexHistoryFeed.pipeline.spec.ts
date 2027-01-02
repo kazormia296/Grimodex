@@ -129,7 +129,7 @@ let codex: () => {
   entries: ({ id: string } & Seen)[];
   create: (
     data: { type: string; name: string; summary?: string },
-    options?: { summaryForm: "stored" },
+    options?: { summaryForm?: "stored" },
   ) => Promise<{ id: string }>;
   updateText: (
     id: string,
@@ -364,11 +364,7 @@ async function createStoredSummary(
     summaryForm: "stored",
   };
   ok(await route("codex_create", { payload }));
-  const [row] = await query<{ summary: string }>(
-    "SELECT summary FROM codex_entries WHERE id = ?",
-    [entryId],
-  );
-  return row.summary;
+  return readSummary(entryId);
 }
 
 it("保存値を指定して作成した項目の概要を同じ形で読み戻せる", async () => {
@@ -745,6 +741,56 @@ it("名前の一括変更は、詳細の文書の文字だけを置き換え、�
   for (const [definitionId, value] of Object.entries(values)) {
     expect(await saved(definitionId)).toBe(value);
   }
+});
+
+async function readSummary(id: string) {
+  const [entry] = await query<{ summary: string }>(
+    "SELECT summary FROM codex_entries WHERE id = ?",
+    [id],
+  );
+  return entry.summary;
+}
+
+it("保存値を指定して作成した項目の概要をそのまま読み戻せる", async () => {
+  const summary = summaryDocFromPlain("文D");
+  const { id } = await codex().create(
+    { type: "character", name: "Stored summary", summary },
+    { summaryForm: "stored" },
+  );
+  expect(await readSummary(id)).toBe(summary);
+});
+
+it("項目の複製と別作品からの複写で概要の出典を保つ", async () => {
+  const { createCanonicalWriteContext } = await renderer(
+    "@/features/native-writes/writeContext",
+  );
+  const { createCodexEntry } = await renderer("@/features/codex/api");
+  const marked = markedSummary();
+  const source = await codex().create(
+    { type: "character", name: "Source", summary: marked },
+    { summaryForm: "stored" },
+  );
+  const summary = await readSummary(source.id);
+  expect(summary).toBe(marked);
+  const duplicate = await codex().create(
+    { type: "character", name: "Duplicate", summary },
+    { summaryForm: "stored" },
+  );
+  const imported = await createCodexEntry(
+    {
+      id: crypto.randomUUID(),
+      projectId,
+      type: "character",
+      name: "Import",
+      summary,
+    },
+    {
+      writeContext: createCanonicalWriteContext("import"),
+      summaryForm: "stored",
+    },
+  );
+  expect(await readSummary(duplicate.id)).toBe(marked);
+  expect(await readSummary(imported.id)).toBe(marked);
 });
 
 it("概要の下書きを保存し、文字と出典を同じ下書きに読み戻せる", async () => {

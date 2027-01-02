@@ -21,7 +21,10 @@ import { createScanImportOperations } from "@/features/import/scan/scanImportOpe
 import { restoreCodexEntry } from "@/features/trash-bin/restorers/codex";
 import { seedCodexTypesFromProject } from "./seedCodexTypes";
 import { PROJECT_ID } from "./constants";
-import { createBrowserMock } from "@/lib/browser-mock";
+import {
+  createBrowserMock,
+  type PersistentBrowserMock,
+} from "@/lib/browser-mock";
 import { installBrowserMock } from "@/lib/tauri";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { waitEntryStageWrites } from "@/features/codex/phaseApi";
@@ -37,12 +40,12 @@ vi.mock("@/features/codex/phaseApi", async (original) => {
 
 const SOURCE = PROJECT_ID;
 const TARGET = "seed-target-project";
+let browser: PersistentBrowserMock;
 
 beforeEach(async () => {
   publishCurrentProjectId(TARGET);
-  installBrowserMock(
-    await createBrowserMock({ allowProtectedWriterTestFixtures: true }),
-  );
+  browser = await createBrowserMock({ allowProtectedWriterTestFixtures: true });
+  installBrowserMock(browser);
   const now = new Date().toISOString();
   // This suite intentionally reuses the shared browser database. Clear the
   // fixture's dependent rows explicitly because canonical foreign keys now
@@ -86,6 +89,7 @@ beforeEach(async () => {
 afterEach(() => {
   vi.restoreAllMocks();
   publishCurrentProjectId(null);
+  browser.close();
 });
 
 it("複製先だけ概要を正規化して作成する", async () => {
@@ -198,8 +202,30 @@ describe("seedCodexTypesFromProject", () => {
     },
   );
 
+  it.each(['{"type": "doc"}', "", null])(
+    "複写する概要が文字列の時だけ保存値を指定する: %j",
+    async (summary) => {
+      await db.insert(codexEntries).values({
+        id: "entry-summary",
+        projectId: SOURCE,
+        type: "character",
+        name: "Source",
+        summary,
+      });
+      const invoke = vi.spyOn(browser, "invoke");
+      await seedCodexTypesFromProject(SOURCE, TARGET, ["character"]);
+      const payload = invoke.mock.calls.find(
+        ([command]) => command === "codex_create",
+      )?.[1]?.payload;
+      expect(payload).toMatchObject({ summary });
+      if (summary === null) expect(payload).not.toHaveProperty("summaryForm");
+      else expect(payload).toHaveProperty("summaryForm", "stored");
+    },
+  );
+
   it("通常の取込みと原稿の取込みは保存値の指定を付けない", async () => {
     const create = vi.spyOn(codex, "createCodexEntry");
+    const invoke = vi.spyOn(browser, "invoke");
     const update = vi.spyOn(codex, "updateCodexEntry");
     const entry = {
       id: "entry",
@@ -208,7 +234,7 @@ describe("seedCodexTypesFromProject", () => {
       summary: '{"type":"doc"}',
       aliases: [],
     };
-    await importCodexEntries(captureImportDestination(), [
+    const result = await importCodexEntries(captureImportDestination(), [
       {
         ...entry,
         ncId: "source",
@@ -217,18 +243,16 @@ describe("seedCodexTypesFromProject", () => {
         tagsCache: "[]",
       },
     ]);
+    expect(result.errors).toEqual([]);
     expect(create).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledTimes(1);
-    const created = await create.mock.results[0].value;
-    create.mockResolvedValueOnce(created);
-    update.mockResolvedValueOnce(created);
     await createScanImportOperations().importCodexEntries(TARGET, [
       {
         ...entry,
         id: "scan",
         sourceEntityId: "source",
         parentId: entry.id,
-        evidence: [],
+        evidence: [{ sectionId: "section", paragraphId: "paragraph" }],
         confidence: 1,
       },
     ]);
@@ -243,6 +267,12 @@ describe("seedCodexTypesFromProject", () => {
       expect(data).not.toHaveProperty("summaryForm");
       expect(opts).not.toHaveProperty("summaryForm");
     }
+    const writes = invoke.mock.calls.filter(
+      ([command]) => command === "codex_create" || command === "codex_update",
+    );
+    expect(writes).toHaveLength(4);
+    for (const [, args] of writes)
+      expect(args?.payload).not.toHaveProperty("summaryForm");
   });
 
   it("copies entries and detail values for selected types with remapped ids", async () => {
