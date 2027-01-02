@@ -113,11 +113,21 @@ async function restoreMissingBeats(
       typeof beat === "object" &&
       typeof (beat as { id?: unknown }).id === "string",
   );
-  const missing = toInlineBeats(readable).filter(
-    ({ id }) =>
-      !closedRows.some((row) => row.id === id) &&
-      !current.some((row) => row.id === id),
-  );
+  // 行ごとに直す。1 行が壊れていても、ほかの行は戻す。壊れた行は記録して飛ばす。
+  const missing = readable
+    .filter(
+      ({ id }) =>
+        !closedRows.some((row) => row.id === id) &&
+        !current.some((row) => row.id === id),
+    )
+    .flatMap((beat) => {
+      try {
+        return toInlineBeats([beat]);
+      } catch (error) {
+        debugLog.error("restoreMissingBeats", sceneId, errorDetail(error));
+        return [];
+      }
+    });
   if (missing.length === 0) return;
   useUnplacedBeatsStore
     .getState()

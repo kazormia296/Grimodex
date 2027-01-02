@@ -84,6 +84,39 @@ describe("discardBeatEditsOnClose: 閉じた後に列が変わった時", () => 
     expect(ids().filter((id) => id === "b")).toHaveLength(1);
   });
 
+  it("壊れた行が一つあっても、ほかの本文へ置いた字は列へ戻す", async () => {
+    const broken = {
+      id: "broken",
+      beatType: "free",
+      pov: null,
+      collapsed: false,
+      content: [{ type: "bulletList", content: "not-an-array" }],
+    } as unknown as UnplacedBeat;
+    const healthy = [
+      makeBeat("a", "a"),
+      makeBeat("b", "b"),
+      makeBeat("c", "c"),
+    ];
+    // 基点は健全な行だけで記録する（壊れた行は DB の JSON にだけある）。
+    recordUnplacedBeatBasis(ID, 1, beatDocOf(healthy));
+    const dbRows = [...healthy, broken];
+    vi.mocked(loadSceneFull).mockResolvedValue({
+      content: "",
+      unplacedBeatsDoc: JSON.stringify(dbRows),
+      projectId: "project",
+      version: 2,
+    } as never);
+    setLoadedBeats(ID, [makeBeat("a", "a"), makeBeat("c", "c")]);
+    const finish = holdSave();
+    discardBeatEditsOnClose(KEY, INSTANCE);
+    useUnplacedBeatsStore
+      .getState()
+      .setBeats(ID, [makeBeat("a", "changed"), makeBeat("c", "c")], "user");
+    finish();
+    await vi.waitFor(() => expect(ids()).toContain("b"));
+    expect(ids()).not.toContain("broken");
+  });
+
   it("閉じた時にあった行を消したら、読み直しても消した行を戻さない", async () => {
     const finish = closeWithBeatPlaced();
     useUnplacedBeatsStore.getState().setBeats(ID, [makeBeat("a", "a")], "user");

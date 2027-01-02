@@ -2674,12 +2674,30 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
       const view = render(pane(mode));
       await editable(view.container);
       const editor = editorIn(view.container);
+      // 閉じた時に手元に残る行を足す。閉じた後にその行を変え、列を動かす。
+      act(() =>
+        useUnplacedBeatsStore
+          .getState()
+          .setBeats(ID, [...current(), second, row("third", "third")]),
+      );
       act(() => void change(editor));
       const [target] = current();
       const finish = await holdBodySave(result);
       act(() => void placeBeatAtEnd(editor, ID, target));
       closeWithoutSaving();
       view.unmount();
+      const remaining = current();
+      const kept = remaining[remaining.length - 1];
+      act(() =>
+        useUnplacedBeatsStore.getState().setBeats(
+          ID,
+          remaining.map((beat) =>
+            beat.id === kept.id
+              ? { ...beat, content: [{ type: "text", text: "changed" }] }
+              : beat,
+          ),
+        ),
+      );
       const again = render(pane(mode));
       await finish();
       await editable(again.container);
