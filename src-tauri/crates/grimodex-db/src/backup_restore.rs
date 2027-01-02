@@ -690,7 +690,7 @@ fn sync_path(path: &Path) -> AppResult<()> {
 
 /// Turns a verified candidate into the exact image that becomes current: a new
 /// restore Epoch and lineage, no author declarations, no transient run data.
-pub(crate) fn prepare_staged_image(
+fn prepare_staged_image(
     staged_plain: &Path,
     restore_seed: &str,
     live_c2zc_marker: Option<i64>,
@@ -772,6 +772,45 @@ pub(crate) fn prepare_staged_image(
     hit_restore_failpoint(failpoint, RestoreFailpoint::AfterRestoreEpochMint)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     Ok((installed, sync_state))
+}
+
+/// [`prepare_staged_image`] for a received snapshot that replaces nothing.
+pub(crate) fn prepare_new_workspace_image(
+    staged_plain: &Path,
+    restore_seed: &str,
+) -> AppResult<(
+    crate::migration_supervisor::InstalledImageToken,
+    Option<crate::sync_snapshot::SyncContentState>,
+)> {
+    prepare_staged_image(
+        staged_plain,
+        restore_seed,
+        None,
+        true,
+        #[cfg(feature = "test-failpoints")]
+        None,
+    )
+}
+
+/// A cloud sync install that fails at `failpoint`.
+#[cfg(feature = "test-failpoints")]
+pub fn install_sync_image_with_failpoint(
+    ws_state: &WorkspaceState,
+    open_guard: &std::sync::MutexGuard<'_, crate::open::WorkspaceMaintenanceOwner>,
+    image: crate::sync_install::SyncImage<'_>,
+    expected_live: &crate::write_clock::DbClock,
+    displaced: crate::sync_install::DisplacedDatabase,
+    failpoint: RestoreFailpoint,
+) -> AppResult<crate::sync_install::SyncInstalled> {
+    crate::sync_install::install(
+        ws_state,
+        open_guard,
+        image,
+        expected_live,
+        displaced,
+        || {},
+        |options| options.failpoint = Some(failpoint),
+    )
 }
 
 pub fn install_staged_workspace_db(

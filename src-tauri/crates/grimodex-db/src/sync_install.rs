@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::backup_restore::{
     atomic_replace, copy_path_into, create_unique_sidecar, install_staged_workspace_db,
-    preflight_candidate, prepare_staged_image, reserve_restore_copy_stamp, verify_sqlite_ok,
+    preflight_candidate, prepare_new_workspace_image, reserve_restore_copy_stamp, verify_sqlite_ok,
     CleanupPath, InstallStagedOptions, SyncInstallTerms,
 };
 use crate::error::{AppError, AppResult};
@@ -127,39 +127,19 @@ pub fn install_sync_image(
         expected_live,
         displaced,
         on_reopened,
-        #[cfg(feature = "test-failpoints")]
-        None,
+        |_| {},
     )
 }
 
-#[cfg(feature = "test-failpoints")]
-pub fn install_sync_image_with_failpoint(
-    ws_state: &WorkspaceState,
-    open_guard: &MutexGuard<'_, WorkspaceMaintenanceOwner>,
-    image: SyncImage<'_>,
-    expected_live: &DbClock,
-    displaced: DisplacedDatabase,
-    failpoint: crate::backup_restore::RestoreFailpoint,
-) -> AppResult<SyncInstalled> {
-    install(
-        ws_state,
-        open_guard,
-        image,
-        expected_live,
-        displaced,
-        || {},
-        Some(failpoint),
-    )
-}
-
-fn install(
+/// `adjust` は、途中で失敗させる試験が手順の設定を足すために使う。
+pub(crate) fn install(
     ws_state: &WorkspaceState,
     open_guard: &MutexGuard<'_, WorkspaceMaintenanceOwner>,
     image: SyncImage<'_>,
     expected_live: &DbClock,
     displaced: DisplacedDatabase,
     on_reopened: impl FnOnce(),
-    #[cfg(feature = "test-failpoints")] failpoint: Option<crate::backup_restore::RestoreFailpoint>,
+    adjust: impl FnOnce(&mut InstallStagedOptions<'_>),
 ) -> AppResult<SyncInstalled> {
     open_guard.check_admission()?;
     let workspace = {
@@ -175,10 +155,7 @@ fn install(
 
     let (mut state, mut displaced_path) = (None, None);
     let mut options = InstallStagedOptions::normal_restore(on_reopened);
-    #[cfg(feature = "test-failpoints")]
-    {
-        options.failpoint = failpoint;
-    }
+    adjust(&mut options);
     options.restore_source_digest = Some(image.plain_sha256.to_string());
     options.sync = Some(SyncInstallTerms {
         expected_live,
@@ -279,14 +256,7 @@ pub fn create_workspace_from_sync_image(
     let db_path = target.join("grimodex.db");
     let (staged, mut cleanup) = stage_image(image, &db_path)?;
     preflight_candidate(&staged)?;
-    let (_, state) = prepare_staged_image(
-        &staged,
-        image.plain_sha256,
-        None,
-        true,
-        #[cfg(feature = "test-failpoints")]
-        None,
-    )?;
+    let (_, state) = prepare_new_workspace_image(&staged, image.plain_sha256)?;
     let state = state.ok_or_else(|| anyhow::anyhow!("SYNC_INSTALL_RESULT_MISSING"))?;
     // 空だと確かめた後に置かれた DB を上書きしない。
     if std::fs::symlink_metadata(&db_path).is_ok() {
