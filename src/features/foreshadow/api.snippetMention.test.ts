@@ -15,7 +15,9 @@ vi.mock("@/../electron/shared/readDomain/lib/codexMentionSpans", (load) => {
 vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageWithThinking: h.send,
 }));
-vi.mock("@/features/ai-usage/recordAiUsage", () => ({ recordAiUsage: vi.fn() }));
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
+}));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: () => false,
 }));

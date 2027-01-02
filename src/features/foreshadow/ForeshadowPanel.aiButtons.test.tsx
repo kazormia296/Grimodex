@@ -1,5 +1,11 @@
 // @vitest-environment happy-dom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { normalizeSetupRow } from "@/../electron/shared/readDomain/features/foreshadow/readRows";
@@ -151,8 +157,25 @@ async function click(id = evaluate) {
   await expand();
   const button = screen.getByTestId(id);
   expect(button).toBeEnabled();
-  fireEvent.click(button);
-  await waitFor(() => expect(button).toBeEnabled());
+  // 遅延 import 中も、DOM の再描画でなく実際の処理の完了を待つ。
+  await act(async () => {
+    fireEvent.click(button);
+    const busy = () => {
+      const state = useForeshadowStore.getState();
+      return (
+        state.evaluatingSetupIds.size || state.proposingForForeshadowIds.size
+      );
+    };
+    if (!busy()) return;
+    await new Promise<void>((resolve) => {
+      const unsubscribe = useForeshadowStore.subscribe(() => {
+        if (busy()) return;
+        unsubscribe();
+        resolve();
+      });
+    });
+  });
+  expect(button).toBeEnabled();
 }
 
 function prompt(): string {

@@ -3691,6 +3691,7 @@
     },
     "store": {
       "evaluateFailed": "AI評価の取得に失敗しました",
+      "setupsHidden": "この伏線の Setup は「AI から除外」のノートだけにあるため、AI に送りません。AI を使う時は、そのノートの「AI コンテキスト設定」を変えてください。",
       "createSuccess": "伏線として登録しました",
       "updateFailed": "伏線の更新に失敗しました",
       "adoptDone": "採用しました",
