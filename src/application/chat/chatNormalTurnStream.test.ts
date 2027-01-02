@@ -38,9 +38,11 @@ describe("rebuiltSystemRecorder", () => {
   >;
   const recorded = (next: ChatSystem, segments?: string[]) => {
     const record = vi.fn();
-    const check = rebuiltSystemRecorder(sources, segments, record);
+    const begin = vi.fn();
+    const check = rebuiltSystemRecorder(sources, segments, record, begin);
     expect(check?.sendSources).toBe(sources);
-    check?.onRebuilt(next);
+    check?.onSendAccepted(next);
+    expect(begin).toHaveBeenCalledOnce();
     return record.mock.calls;
   };
 
@@ -55,6 +57,8 @@ describe("rebuiltSystemRecorder", () => {
   });
 
   it("照合する物が無ければ何も足さない", () => {
-    expect(rebuiltSystemRecorder(undefined, [], vi.fn())).toBeUndefined();
+    expect(
+      rebuiltSystemRecorder(undefined, [], vi.fn(), vi.fn()),
+    ).toBeUndefined();
   });
 });

@@ -368,6 +368,8 @@ export interface ChatState {
       _queueTurn?: import("./chatSendQueue").QueueTurn;
       _onQueued?: () => void;
       _prepareQueued?: () => Promise<boolean>;
+      /** 入力欄だけを解放する。照合・IPC 待ちに入ってもまだ受理ではない。 */
+      _onSendCheck?: (sessionId: string) => void;
       /** Internal UI handshake fired exactly when this draft is accepted. */
       _onAccepted?: () => void;
       _onCliNoResponse?: (
