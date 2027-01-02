@@ -534,6 +534,17 @@ function requestReload(source: (typeof sources)[number], view: View) {
   fireEvent.click(within(view.container).getByTestId("external-edit-reload"));
 }
 
+async function confirmMine() {
+  const dialog = within(await screen.findByRole("dialog"));
+  for (const label of dialog.getAllByText(
+    i18n.t("externalWrite.merge.useMine"),
+  ))
+    fireEvent.click(label);
+  await act(async () =>
+    fireEvent.click(dialog.getByText(i18n.t("externalWrite.merge.apply"))),
+  );
+}
+
 async function expectKept({ storage, editor }: View) {
   await waitFor(() => {
     expect(editor.isEditable).toBe(true);
@@ -545,6 +556,7 @@ async function expectKept({ storage, editor }: View) {
   await act(async () =>
     fireEvent.click(screen.getByTestId("external-edit-keep")),
   );
+  await confirmMine();
   await waitFor(() =>
     expect(screen.queryByTestId("external-edit-conflict")).toBeNull(),
   );
@@ -607,6 +619,7 @@ it.each(["外部の通知", "同じ画面の AI"] as const)(
     await act(async () =>
       fireEvent.click(screen.getByTestId("external-edit-keep")),
     );
+    await confirmMine();
     expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
     expect(editor.getText()).toBe(latest + "読取り中");
   },
@@ -751,7 +764,7 @@ it("同じ場面の2行：読取りが保存の結果より先なら本文と帯
   expect(docText(storage.row.content)).toBe("外の文");
 });
 
-function holdRead({ storage, invoke }: View) {
+function holdRead({ storage, invoke }: View, reloads = Infinity) {
   storage.outsideWrite({ content: doc("外の文") });
   const original = invoke.getMockImplementation()!;
   const { wait, release } = barrier();
@@ -762,8 +775,8 @@ function holdRead({ storage, invoke }: View) {
       args?.sql?.includes('from "tree_nodes"') &&
       args.sql.includes('"content"')
     ) {
-      reads++;
-      await wait;
+      // 「保持」の照合は、先に頼んだ読み直しを止めている間にも応答する。
+      if (++reads <= reloads) await wait;
     }
     return result;
   });
@@ -832,6 +845,7 @@ it("食い違いの帯が出ている間は削除を始めず、文を選んだ�
   await act(async () =>
     fireEvent.click(screen.getByTestId("external-edit-keep")),
   );
+  await confirmMine();
   await act(async () => {
     expect(await useTreeStore.getState().deleteNode(id)).toBe(true);
   });
@@ -936,6 +950,7 @@ it.each(["帯の読み直す"] as const)(
     await act(async () =>
       fireEvent.click(screen.getByTestId("external-edit-keep")),
     );
+    await confirmMine();
     await flush();
     expect(view.storage.row.unplacedBeatsDoc).toContain(typed);
   },
@@ -981,13 +996,14 @@ it("分割で先に読み直した側のビート列は、選んだ後の打鍵�
 
 it("帯の読取り中に保持を選んだ時は先に頼んだ読み直しで予約を取り消さない", async () => {
   const view = await tabs("database");
-  const read = holdRead(view);
+  const read = holdRead(view, 1);
   try {
     requestReload("帯の読み直す", view);
     await read.started();
     await act(async () =>
       fireEvent.click(screen.getByTestId("external-edit-keep")),
     );
+    await confirmMine();
     await waitFor(() =>
       expect(screen.queryByTestId("external-edit-conflict")).toBeNull(),
     );
@@ -1011,13 +1027,14 @@ it("読取り中に保持して保存した後も分割の相手の打鍵を受�
     />,
   );
   await waitFor(() => expect(editorIn(right.container).getText()).toBe(latest));
-  const read = holdRead(view);
+  const read = holdRead(view, 2);
   try {
     requestReload("帯の読み直す", view);
     await read.started(2);
     await act(async () =>
       fireEvent.click(within(view.container).getByTestId("external-edit-keep")),
     );
+    await confirmMine();
     expect(screen.queryAllByTestId("external-edit-conflict")).toHaveLength(0);
   } finally {
     await read.finish();

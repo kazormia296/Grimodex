@@ -758,6 +758,9 @@ it.each(
       expect(stored(sceneId)).toEqual({ version: 1, text: "external body" });
       expect(saveCalls()).toHaveLength(count);
       await click(center("tree").getByTestId("external-edit-keep"));
+      await click(
+        await screen.findByText(i18next.t("externalWrite.merge.apply")),
+      );
     } else {
       failDraft = false;
     }
@@ -1050,6 +1053,9 @@ it.each([true, false])(
     await center("tree").findByTestId("external-edit-conflict");
     expect(stored(sceneId)).toEqual(persisted);
     await click(center("tree").getByTestId("external-edit-keep"));
+    await click(
+      await screen.findByText(i18next.t("externalWrite.merge.apply")),
+    );
     await until(
       () => stored(sceneId).text === draft && recovery().length === 0,
       "restored scene saved",

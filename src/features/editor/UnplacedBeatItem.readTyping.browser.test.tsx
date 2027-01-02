@@ -1,4 +1,4 @@
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { getTableColumns, getTableName } from "drizzle-orm";
 import type { Editor } from "@tiptap/core";
 import initSqlJs, { type SqlValue } from "sql.js";
@@ -373,6 +373,13 @@ describe("読み直しの途中に打った未保存の字", () => {
     await settle();
     expect(bandCount()).toBe(1);
     await clickBand("external-edit-keep");
+    const mine = await screen.findByText(
+      i18next.t("externalWrite.merge.useMine"),
+    );
+    await act(async () => mine.click());
+    await act(async () =>
+      screen.getByText(i18next.t("externalWrite.merge.apply")).click(),
+    );
     expect(bandCount()).toBe(0);
     expect(storedText()).toBe("seed追記");
     expect(field.getText()).toContain("追記");

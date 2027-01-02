@@ -34,6 +34,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import {
   externalDocumentStateKey,
+  RETIRED_SAVE_OP_TYPE,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import * as mountApi from "@/features/external-mount/api";
@@ -97,7 +98,9 @@ import {
 } from "./document/documentKey";
 import * as sidecars from "./document/sceneSidecars";
 import { EditorPane } from "./EditorPane";
+import { useCursorSettingsStore } from "./cursorSettingsStore";
 import {
+  announcePersistedBinding,
   clearRetainedEditorRecoveryDraft,
   collectEditorRecoveryDrafts,
   discardDocumentInGroup,
@@ -429,6 +432,270 @@ it.each(["別の場面", "別のタブ"])(
   },
 );
 
+describe("中央の場面の保持", () => {
+  function conflict(opType = "scene.update") {
+    act(() =>
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: key,
+        sceneId: ID,
+        domain: "editor",
+        opType,
+        entityId: ID,
+      }),
+    );
+  }
+  const apply = () => screen.getByText(i18next.t("externalWrite.merge.apply"));
+  const mine = "old body手元";
+  async function reviewing() {
+    const tabs = useTabStore.getState();
+    onTestFinished(() => useTabStore.setState(useTabStore.getInitialState()));
+    tabs.openPinned(other.id);
+    tabs.openPinned(ID);
+    const view = render(<ActivePane />);
+    await ready(view.container);
+    const editor = editorIn(view.container);
+    append(editor, "手元");
+    act(() =>
+      store().updateBeat(ID, saved.id, {
+        content: [{ type: "text", text: "手元のビート" }],
+      }),
+    );
+    db.outsideWrite({
+      content: doc("外の本文"),
+      unplacedBeatsDoc: JSON.stringify([
+        { ...saved, content: [{ type: "text", text: "外のビート" }] },
+      ]),
+    });
+    conflict();
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("external-edit-keep")),
+    );
+    expect(apply()).toBeVisible();
+    return { view, editor };
+  }
+  function untouched() {
+    expect(db.bodyWrites()).toEqual([]);
+    expect(docText(db.row.content)).toBe("外の本文");
+    expect(db.row.unplacedBeatsDoc).toContain("外のビート");
+  }
+
+  it.each([false, true])(
+    "通常の競合と前の画面の保存に合わせて保存する帯を出す（Zen=%s）",
+    async (zenMode) => {
+      const previous = useCursorSettingsStore.getState().zenMode;
+      onTestFinished(() =>
+        useCursorSettingsStore.setState({ zenMode: previous }),
+      );
+      useCursorSettingsStore.setState({ zenMode });
+      const view = render(pane("central"));
+      await ready(view.container);
+      conflict(RETIRED_SAVE_OP_TYPE);
+      expect(screen.getByTestId("external-edit-conflict")).toHaveTextContent(
+        i18next.t("externalWrite.mergeRetiredSaveBody"),
+      );
+      conflict();
+      expect(screen.getByTestId("external-edit-conflict")).toHaveTextContent(
+        i18next.t("externalWrite.mergeConflictBody"),
+      );
+    },
+  );
+
+  it("確認待ちでタブを閉じて中央が外れても下書きから回収でき、保存側は変わらない", async () => {
+    const { view } = await reviewing();
+    view.unmount();
+    await act(async () => {});
+    expect(collectEditorRecoveryDrafts()).toContainEqual(
+      expect.objectContaining({ plainText: mine }),
+    );
+    untouched();
+  });
+
+  it("確認待ちで別の場面のタブへ切り替えても手元の本文が残り、保存側は変わらない", async () => {
+    const { view } = await reviewing();
+    await act(async () => useTabStore.getState().setActiveTab(other.id));
+    expect(useTabStore.getState().activeTabId).toBe(ID);
+    await ready(view.container, mine);
+    untouched();
+  });
+
+  it("確認待ちでアプリを終了すると flush が終了を止め、手元と保存側の本文が残る", async () => {
+    const { editor } = await reviewing();
+    const close = vi.fn(async () => {});
+    const onFailure = vi.fn();
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => false,
+      flush: flushStrictQuiescence,
+      close,
+      onFailure,
+    });
+    try {
+      await act(async () => {
+        for (const phase of ["request", "continue"] as const) {
+          controller.handleCloseRequest({
+            request: { requestId: 1, phase },
+            preventDefault: noop,
+          });
+        }
+        await vi.waitFor(() => expect(onFailure).toHaveBeenCalled());
+      });
+      expect(onFailure.mock.calls[0][0].failures).toContainEqual(
+        expect.objectContaining({ stage: "autosave" }),
+      );
+      expect(close).not.toHaveBeenCalled();
+      expect(editor.getText()).toBe(mine);
+      untouched();
+    } finally {
+      act(() => controller.cancel());
+    }
+  });
+
+  it("確認待ちの flush は手元も保存側も書き換えない", async () => {
+    const { editor } = await reviewing();
+    await expect(flush()).rejects.toThrow();
+    expect(editor.getText()).toBe(mine);
+    expect(apply()).toBeVisible();
+    untouched();
+  });
+
+  it("確認中の直接保存も拒み、やめた後も帯と手元の本文を残す", async () => {
+    const { editor } = await reviewing();
+    await expect(saveDocument(key)).rejects.toThrow();
+    await act(async () =>
+      fireEvent.click(
+        screen.getByText(i18next.t("externalWrite.merge.cancel")),
+      ),
+    );
+    expect(screen.getByTestId("external-edit-keep")).toBeEnabled();
+    expect(editor.getText()).toBe(mine);
+    untouched();
+  });
+
+  it("打鍵のない画面でも確認中に外れた本文は下書きに残す", async () => {
+    const view = render(pane("central"));
+    await ready(view.container);
+    db.outsideWrite({ content: doc("外の本文") });
+    conflict();
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
+    await screen.findByText(i18next.t("externalWrite.merge.apply"));
+    view.unmount();
+    expect(collectEditorRecoveryDrafts()).toContainEqual(
+      expect.objectContaining({ plainText: "old body" }),
+    );
+    expect(docText(db.row.content)).toBe("外の本文");
+    expect(db.bodyWrites()).toEqual([]);
+  });
+
+  it("保存側だけで変わった未配置は確認なしで手元の本文と合わせる", async () => {
+    const view = render(pane("central"));
+    await ready(view.container);
+    append(editorIn(view.container), "手元");
+    const outside = {
+      ...saved,
+      content: [{ type: "text", text: "外のビート" }],
+    };
+    db.outsideWrite({ unplacedBeatsDoc: JSON.stringify([outside]) });
+    conflict();
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("external-edit-keep")),
+    );
+    expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+    await flush();
+    expect(docText(db.row.content)).toBe(mine);
+    expect(current()).toEqual([outside]);
+    expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([outside]);
+  });
+
+  it("保持の読取り中に次の版が届くと、確認も上書きもしない", async () => {
+    const view = render(pane("central"));
+    await ready(view.container);
+    append(editorIn(view.container), "手元");
+    db.outsideWrite({ content: doc("外の本文") });
+    conflict();
+    const read = holdSelect();
+    fireEvent.click(screen.getByTestId("external-edit-keep"));
+    await read.held();
+    db.outsideWrite({ content: doc("後の書込み") });
+    conflict();
+    await read.release();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByTestId("external-edit-keep")).toBeEnabled();
+    expect(docText(db.row.content)).toBe("後の書込み");
+    expect(editorIn(view.container).getText()).toBe(mine);
+    expect(db.bodyWrites()).toEqual([]);
+  });
+
+  it("本文と未配置の選択を同じ版で保存し、元に戻すで保存前に戻らない", async () => {
+    const { editor } = await reviewing();
+    expect(editor.can().undo()).toBe(true);
+    expect(
+      screen.getByText(i18next.t("externalWrite.merge.undoNote")),
+    ).toBeVisible();
+    const choices = screen.getAllByText(
+      i18next.t("externalWrite.merge.useSaved"),
+      { selector: "label" },
+    );
+    expect(choices).toHaveLength(2);
+    fireEvent.click(choices[0]);
+    await act(async () => fireEvent.click(apply()));
+    await flush();
+    expect(db.bodyWrites().map((p) => p.baseVersion)).toEqual([1]);
+    expect(docText(db.row.content)).toBe("外の本文");
+    expect(editor.getText()).toBe("外の本文");
+    expect(current()).toHaveLength(2);
+    expect(current()[0].id).not.toBe(current()[1].id);
+    expect(db.row.unplacedBeatsDoc).toContain("手元のビート");
+    expect(db.row.unplacedBeatsDoc).toContain("外のビート");
+    expect(getUnplacedBeatBasis(ID)).toEqual({
+      version: 2,
+      doc: db.row.unplacedBeatsDoc,
+    });
+    expect(editor.commands.undo()).toBe(false);
+    expect(editor.getText()).toBe("外の本文");
+  });
+
+  it("確認中の次の通知で保持を中止し、帯と手元の本文を残す", async () => {
+    const { editor } = await reviewing();
+    db.outsideWrite({ content: doc("次の外の本文") });
+    conflict();
+    await act(async () => fireEvent.click(apply()));
+    expect(screen.getByTestId("external-edit-keep")).toBeEnabled();
+    expect(editor.getText()).toBe(mine);
+    expect(db.bodyWrites()).toEqual([]);
+    expect(docText(db.row.content)).toBe("次の外の本文");
+  });
+
+  it("別画面が保存した版の引き継ぎで確認した版を進めない", async () => {
+    await reviewing();
+    await act(async () => fireEvent.click(apply()));
+    db.outsideWrite({ title: "次の題" });
+    act(() =>
+      announcePersistedBinding(
+        key,
+        createEditorInstanceId("peer"),
+        { ...key, nodeType: "scene", loadedVersion: db.row.version },
+        undefined,
+        undefined,
+        1,
+      ),
+    );
+    await expect(flush()).rejects.toThrow();
+    expect(screen.getByTestId("external-edit-keep")).toBeEnabled();
+    expect(docText(db.row.content)).toBe("外の本文");
+    expect(db.row.unplacedBeatsDoc).not.toContain("手元のビート");
+  });
+
+  it("保存時に版だけ進んでも再試行せず、元の帯を出す", async () => {
+    await reviewing();
+    await act(async () => fireEvent.click(apply()));
+    db.outsideWrite({});
+    await expect(flush()).rejects.toThrow();
+    expect(db.bodyWrites().map((p) => p.baseVersion)).toEqual([1]);
+    expect(screen.getByTestId("external-edit-keep")).toBeEnabled();
+    expect(docText(db.row.content)).toBe("外の本文");
+    expect(db.row.unplacedBeatsDoc).not.toContain("手元のビート");
+  });
+});
+
 describe.each(modes)("%s: 読めない未配置列", (mode) => {
   const raw = JSON.stringify([saved]).slice(0, -1);
 
@@ -517,6 +784,12 @@ describe.each(modes)("%s: 読めない未配置列", (mode) => {
       });
     });
     fireEvent.click(screen.getByTestId("external-edit-keep"));
+    if (mode === "central") {
+      fireEvent.click(
+        await screen.findByText(i18next.t("externalWrite.merge.useMine")),
+      );
+      fireEvent.click(screen.getByText(i18next.t("externalWrite.merge.apply")));
+    }
     await waitFor(() =>
       expect(screen.queryByTestId("external-edit-keep")).toBeNull(),
     );
@@ -2418,6 +2691,10 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     });
     await reopen();
     fireEvent.click(await screen.findByTestId("external-edit-keep"));
+    if (mode === "central")
+      fireEvent.click(
+        await screen.findByText(i18next.t("externalWrite.merge.apply")),
+      );
     await waitFor(() =>
       expect(useExternalWriteStore.getState().conflicts).toEqual([]),
     );
@@ -3047,6 +3324,10 @@ describe.each(modes)("%s: 保存できなかった画面を開き直す", (mode)
     });
     await reopen();
     fireEvent.click(await screen.findByTestId("external-edit-keep"));
+    if (mode === "central")
+      fireEvent.click(
+        await screen.findByText(i18next.t("externalWrite.merge.apply")),
+      );
     await waitFor(() =>
       expect(useExternalWriteStore.getState().conflicts).toEqual([]),
     );
@@ -3396,6 +3677,14 @@ describe.each(modes)(
         await expectBothKept("typed");
 
         fireEvent.click(screen.getByTestId("external-edit-keep"));
+        if (mode === "central") {
+          fireEvent.click(
+            await screen.findByText(i18next.t("externalWrite.merge.useMine")),
+          );
+          fireEvent.click(
+            screen.getByText(i18next.t("externalWrite.merge.apply")),
+          );
+        }
         await waitFor(() => expect(bands()).toBe(0));
         await flush();
         expect(JSON.parse(db.row.unplacedBeatsDoc)).toEqual([row("typed")]);
