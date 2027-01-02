@@ -94,8 +94,8 @@ function node(
     title: `題${id}`,
     content: doc(`文${id}`),
     storyTimeOrder: null as string | null,
-    archivedAt: null,
-    sourceUri: null,
+    archivedAt: null as string | null,
+    sourceUri: null as string | null,
     version: 1,
     updatedAt: "2026-01-01T00:00:00Z",
   };
@@ -336,6 +336,32 @@ describe("保存済みの作品から筋の確認材料を集める", () => {
     expect(units.snapshot.documents[0].canonical.text).toBe(expected);
     expect(units.sourceViews[0].text).toBe(expected);
   });
+
+  it.each([
+    ["hidden", "mentioned", "a"],
+    ["hidden", "always", "a"],
+    ["unknown", "mentioned", "a"],
+    ["mentioned", "unknown", "c"],
+  ])(
+    "基が%s、段階が%sなら言及の名前を本文と写しに出さない",
+    async (base, override, anchor) => {
+      const f = fixture();
+      f.entries[1].contextMode = base;
+      f.phase.entryId = f.entries[1].id;
+      f.phase.anchorNodeId = anchor;
+      f.phase.contextModeOverride = override;
+      f.scene("a").content = withMentions({
+        id: f.phase.entryId,
+        label: "旧秘密",
+      });
+      const { input, units } = await f.material(chapters("first"));
+      expect(input.codexEntries).toEqual([]);
+      expect(input.scenes[0].bodyText).toBe("道を歩く");
+      expect(units.snapshot.documents[0].canonical.text).toBe("道を歩く");
+      expect(JSON.stringify(units.snapshot)).not.toMatch(/名非公開|旧秘密/);
+      expect(units.sourceViews[0].text).toBe("道を歩く");
+    },
+  );
 
   it("画面の索引に起点がなくても作品の木の先頭から非公開の段階を適用する", async () => {
     const f = fixture();
@@ -680,7 +706,7 @@ describe("保存済みの作品から筋の確認材料を集める", () => {
     expect(f.release).toHaveBeenCalledOnce();
   });
 
-  it.each<[string, (f: Fixture) => void]>([
+  it.each<[string, (f: Fixture) => void, PlotReviewScope?]>([
     ["追加の指示", () => instruction("変更")],
     ["解決モード", () => usePhaseStore.setState({ resolutionMode: "story" })],
     [
@@ -690,12 +716,26 @@ describe("保存済みの作品から筋の確認材料を集める", () => {
       },
     ],
     [
+      "範囲外の場面の索引",
+      (f) => {
+        f.scene("c").storyTimeOrder = "a1";
+      },
+      chapters("first"),
+    ],
+    [
+      "範囲外の場面のアーカイブ",
+      (f) => {
+        f.scene("c").archivedAt = "2026-01-02T00:00:00Z";
+      },
+      chapters("first"),
+    ],
+    [
       "保存待ち",
       (f) => {
         f.save.hasPendingAutoSave.mockReturnValue(true);
       },
     ],
-  ])("最後の読み直し中の変更を拒む：%s", async (_, change) => {
+  ])("最後の読み直し中の変更を拒む：%s", async (_, change, scope) => {
     const f = fixture();
     f.services.listPlotThreadLinks
       .mockResolvedValueOnce(f.links)
@@ -703,7 +743,7 @@ describe("保存済みの作品から筋の確認材料を集める", () => {
         change(f);
         return f.links;
       });
-    expect(await f.collect()).toEqual({ ok: false, reason: "changed" });
+    expect(await f.collect(scope)).toEqual({ ok: false, reason: "changed" });
   });
 
   it.each([
@@ -748,12 +788,42 @@ describe("保存済みの作品から筋の確認材料を集める", () => {
     expect(f.release).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ["言及", '{"type":"mention"'],
+    ["Unicode エスケープ", '{"text":"\\u'],
+  ])("%sを含む壊れた本文は場面付きの診断を返す", async (_, content) => {
+    const f = fixture();
+    f.scene("b").content = content;
+    expect(await f.collect()).toMatchObject({
+      ok: false,
+      reason: "snapshot-invalid",
+      diagnostics: [
+        {
+          code: "SNAPSHOT_INVALID_PM_JSON",
+          documentSourceKey: "project:scene:b",
+        },
+      ],
+    });
+  });
+
+  it("一括で読める900場面は材料の見積もりまで進む", async () => {
+    const f = fixture();
+    f.nodes.length = 0;
+    for (let i = 0; i < 900; i++) f.nodes.push(node(String(i), null, `n${i}`));
+    expect(await f.collect()).toMatchObject({
+      ok: false,
+      reason: "over-estimate",
+      estimate: { scenes: 900 },
+    });
+  });
+
   it("一括で読めない901場面は範囲を絞る理由を返す", async () => {
     const f = fixture();
     f.nodes.length = 0;
     for (let i = 0; i < 901; i++) f.nodes.push(node(String(i), null, `n${i}`));
     f.save.loadSourceRows.mockRejectedValue(new RangeError());
     expect(await f.collect()).toEqual({ ok: false, reason: "scope-too-large" });
+    expect(f.save.loadSourceRows).not.toHaveBeenCalled();
   });
 
   it("全場面が除外なら対象なしを返す", async () => {
@@ -781,14 +851,15 @@ describe("保存済みの作品から筋の確認材料を集める", () => {
     });
   });
 
-  it("選択した章の外の並び順の重複だけを許す", async () => {
+  it("章の並び順の重複は選んだ範囲に関係なく拒む", async () => {
     const f = fixture();
     f.nodes.push(node("another", "last", "a0"));
-    expect((await f.collect(chapters("first"))).ok).toBe(true);
-    expect(await f.collect(chapters("last"))).toEqual({
-      ok: false,
-      reason: "invalid-tree",
-    });
+    for (const id of ["first", "last"]) {
+      expect(await f.collect(chapters(id))).toEqual({
+        ok: false,
+        reason: "invalid-tree",
+      });
+    }
   });
 
   it("除外した場面の保存待ちと外部衝突は対象にしない", async () => {
@@ -803,6 +874,24 @@ describe("保存済みの作品から筋の確認材料を集める", () => {
       "a",
       "b",
       "outside",
+    ]);
+  });
+
+  it("除外場面があっても対象の外部ファイルは確定前と本文取得後に照合する", async () => {
+    const f = fixture();
+    const sourceUri = "external-root://root/a.md";
+    f.scene("first").sourceUri = "external-root://root/.mount";
+    f.scene("hidden").sourceUri = "external-root://root/hidden.md";
+    f.scene("a").sourceUri = sourceUri;
+    const settleExternal = vi.fn(async () => {});
+    const result = await collectPlotReviewMaterial(
+      { projectId, scope: chapters("first"), capsMaxOutputTokens: 8000 },
+      { ...f.services, settleExternal },
+    );
+    expect(result.ok).toBe(true);
+    expect(settleExternal.mock.calls).toEqual([
+      [[sourceUri], [{ sourceUri }]],
+      [[sourceUri], [{ sourceUri, content: f.scene("a").content }]],
     ]);
   });
 
@@ -921,7 +1010,7 @@ describe("保存済みの作品から筋の確認材料を集める", () => {
   ])("別の作品の行を拒む：%s", async (_, change) => {
     const f = fixture();
     change(f);
-    expect((await f.collect()).ok).toBe(false);
+    expect(await f.collect()).toEqual({ ok: false, reason: "changed" });
   });
 
   it.each([
